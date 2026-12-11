@@ -1,0 +1,1 @@
+/usr/bin/c++ -fPIC -flto -Wl,--dependency-file=CMakeFiles/klib_math.dir/link.d -shared  -o klib_math.cpython-313-aarch64-linux-gnu.so CMakeFiles/klib_math.dir/py/math_bindings.cpp.o

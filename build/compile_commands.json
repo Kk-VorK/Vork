@@ -1,0 +1,32 @@
+[
+{
+  "directory": "/srv/{}/{C++}/build",
+  "command": "/usr/bin/c++  -I/srv/{}/{C++}/include -isystem /usr/include/eigen3 -std=gnu++20 -Wall -Wextra -Wpedantic -o CMakeFiles/monitor_cli.dir/src/main.cpp.o -c /srv/{}/{C++}/src/main.cpp",
+  "file": "/srv/{}/{C++}/src/main.cpp",
+  "output": "CMakeFiles/monitor_cli.dir/src/main.cpp.o"
+},
+{
+  "directory": "/srv/{}/{C++}/build",
+  "command": "/usr/bin/c++ -Dklib_sys_EXPORTS -I/srv/{}/{C++}/include -isystem /usr/include/python3.13 -std=gnu++20 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -flto -fno-fat-lto-objects -o CMakeFiles/klib_sys.dir/py/sys_bindings.cpp.o -c /srv/{}/{C++}/py/sys_bindings.cpp",
+  "file": "/srv/{}/{C++}/py/sys_bindings.cpp",
+  "output": "CMakeFiles/klib_sys.dir/py/sys_bindings.cpp.o"
+},
+{
+  "directory": "/srv/{}/{C++}/build",
+  "command": "/usr/bin/c++ -Dklib_math_EXPORTS -I/srv/{}/{C++}/include -isystem /usr/include/python3.13 -isystem /usr/include/eigen3 -std=gnu++20 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -flto -fno-fat-lto-objects -o CMakeFiles/klib_math.dir/py/math_bindings.cpp.o -c /srv/{}/{C++}/py/math_bindings.cpp",
+  "file": "/srv/{}/{C++}/py/math_bindings.cpp",
+  "output": "CMakeFiles/klib_math.dir/py/math_bindings.cpp.o"
+},
+{
+  "directory": "/srv/{}/{C++}/build",
+  "command": "/usr/bin/c++  -I/srv/{}/{C++}/include -std=gnu++20 -Wall -Wextra -Wpedantic -I/usr/local/include -o CMakeFiles/helix.dir/src/helix.cpp.o -c /srv/{}/{C++}/src/helix.cpp",
+  "file": "/srv/{}/{C++}/src/helix.cpp",
+  "output": "CMakeFiles/helix.dir/src/helix.cpp.o"
+},
+{
+  "directory": "/srv/{}/{C++}/build",
+  "command": "/usr/bin/c++  -I/srv/{}/{C++}/include -std=gnu++20 -Wall -Wextra -Wpedantic -I/usr/local/include -o CMakeFiles/vortex_view.dir/src/vortex_view.cpp.o -c /srv/{}/{C++}/src/vortex_view.cpp",
+  "file": "/srv/{}/{C++}/src/vortex_view.cpp",
+  "output": "CMakeFiles/vortex_view.dir/src/vortex_view.cpp.o"
+}
+]

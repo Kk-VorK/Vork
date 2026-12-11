@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/vortex_view.dir/link.d CMakeFiles/vortex_view.dir/src/vortex_view.cpp.o -o vortex_view  -Wl,-rpath,/usr/local/lib /usr/local/lib/libraylib.so -L/usr/local/lib -lraylib

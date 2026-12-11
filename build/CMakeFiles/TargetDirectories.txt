@@ -1,0 +1,7 @@
+/srv/{}/{C++}/build/CMakeFiles/monitor_cli.dir
+/srv/{}/{C++}/build/CMakeFiles/klib_sys.dir
+/srv/{}/{C++}/build/CMakeFiles/klib_math.dir
+/srv/{}/{C++}/build/CMakeFiles/helix.dir
+/srv/{}/{C++}/build/CMakeFiles/vortex_view.dir
+/srv/{}/{C++}/build/CMakeFiles/edit_cache.dir
+/srv/{}/{C++}/build/CMakeFiles/rebuild_cache.dir

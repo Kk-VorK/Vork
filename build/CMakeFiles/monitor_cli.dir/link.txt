@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/monitor_cli.dir/link.d CMakeFiles/monitor_cli.dir/src/main.cpp.o -o monitor_cli

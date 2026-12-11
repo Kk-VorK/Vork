@@ -1,7 +1,7 @@
 #include <raylib.h>
 #include <array>
 #include <string>
-#include "klib/sys/vortice.hpp"
+#include "klib/sys/vortex.hpp"
 
 Vector3 toRaylib(const klib::R3& v) {
     return Vector3{

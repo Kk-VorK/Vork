@@ -1,40 +1,64 @@
-cmake_minimum_required(VERSION 3.16)
-project(raspi_monitor VERSION 0.1.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.18)
+project(klib VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_compile_options(-Wall -Wextra -Wpedantic)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 
-find_package(Eigen3 REQUIRED)
+add_compile_options(-O3 -Wall -Wextra)
 
-# 1. Objetivo C++ puro (CLI + Análisis)
-add_executable(monitor_cli src/main.cpp)
-target_include_directories(monitor_cli PRIVATE include)
-target_link_libraries(monitor_cli PRIVATE Eigen3::Eigen)
+# 1. Cabeceras base + Eigen3 + raylib
+add_library(klib_headers INTERFACE)
+target_include_directories(klib_headers INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    "/usr/include/eigen3"
+)
 
-# 2. Objetivo Python (pybind11)
-find_package(pybind11 CONFIG REQUIRED)
+find_library(RAYLIB_LIB raylib)
+if(RAYLIB_LIB)
+    set(KLIB_RAYLIB_TARGETS ${RAYLIB_LIB} GL m pthread dl rt X11)
+endif()
 
-# Módulo Python 1: Telemetría y Tiempo (ligero, sin Eigen)
-pybind11_add_module(klib_sys py/sys_bindings.cpp)
-target_include_directories(klib_sys PRIVATE include)
+# 2. Módulos Python (pybind11)
+set(PYBIND11_FINDPYTHON ON)
+find_package(pybind11 CONFIG QUIET)
+if(NOT pybind11_FOUND)
+    execute_process(
+        COMMAND python3 -m pybind11 --cmakedir
+        OUTPUT_VARIABLE pybind11_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    find_package(pybind11 CONFIG REQUIRED)
+endif()
 
-# Módulo Python 2: Matemáticas y Análisis Topológico (enlazado a Eigen3)
-pybind11_add_module(klib_math py/math_bindings.cpp)
-target_include_directories(klib_math PRIVATE include)
-target_link_libraries(klib_math PRIVATE Eigen3::Eigen)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/core_bindings.cpp")
+    pybind11_add_module(klib_core py/core_bindings.cpp)
+    target_link_libraries(klib_core PRIVATE klib_headers)
+endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/math_bindings.cpp")
+    pybind11_add_module(klib_math py/math_bindings.cpp)
+    target_link_libraries(klib_math PRIVATE klib_headers)
+endif()
 
-# 3. Objetivo Visual 3D (raylib)
-find_package(raylib REQUIRED)
-add_executable(helix src/helix.cpp)
-target_include_directories(helix PRIVATE include)
-target_link_libraries(helix PRIVATE raylib)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/sys_bindings.cpp")
+    pybind11_add_module(klib_sys py/sys_bindings.cpp)
+    target_link_libraries(klib_sys PRIVATE klib_headers)
+endif()
 
-# 4. Objetivo Dato
-add_executable(vortex_view src/vortex_view.cpp)
-target_include_directories(vortex_view PRIVATE include)
-target_link_libraries(vortex_view PRIVATE raylib)
+# 3. Ejecutables C++ nativos (solo si raylib está instalado)
+if(KLIB_RAYLIB_TARGETS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/helix.cpp")
+        add_executable(helix src/helix.cpp)
+        target_link_libraries(helix PRIVATE klib_headers ${KLIB_RAYLIB_TARGETS})
+    endif()
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/visualizer3d.cpp")
+        add_executable(visor_vorcore src/visualizer3d.cpp)
+        target_link_libraries(visor_vorcore PRIVATE klib_headers ${KLIB_RAYLIB_TARGETS})
+    endif()
+endif()

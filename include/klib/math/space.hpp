@@ -1,12 +1,15 @@
 #pragma once
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <format>
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+#include "../core/traits.hpp"
 
 namespace klib {
 
@@ -195,6 +198,50 @@ struct SpacetimePoint {
 
     std::string toString() const {
         return std::format("[{} | T={} | {}]", r.toString(), t.toString(), tau.toString());
+    }
+};
+
+//Regla de Aduana Espacial: rechazo NaN e infinitos
+template <std::size_t N>
+struct VortexTraits<R<N>> {
+    static bool validar(const R<N>& v) {
+        double n = v.norm().value();
+        return !std::isnan(n) && !std::isinf(n);
+    }
+
+    static std::vector<uint8_t> toBytes(const R<N>& v) {
+        std::vector<uint8_t> buf(sizeof(R<N>));
+        std::memcpy(buf.data(), &v, sizeof(R<N>));
+        return buf;
+    }
+
+    static R<N> fromBytes(const std::vector<uint8_t>& buf) {
+        R<N> v{};
+        if (buf.size() >= sizeof(R<N>)) {
+            std::memcpy(&v, buf.data(), sizeof(R<N>));
+        }
+        return v;
+    }
+};
+
+//Regla Aduana Temporal
+template <std::size_t N>
+struct VortexTraits<SpacetimePoint<N>> {
+    static bool validar(const SpacetimePoint<N>& p) {
+        return VortexTraits<R<N>>::validar(p.r) &&
+               !std::isnan(p.t.value()) && !std::isinf(p.t.value());
+    }
+    static std::vector<uint8_t> toBytes(const SpacetimePoint<N>& p) {
+        std::vector<uint8_t> buf(sizeof(SpacetimePoint<N>));
+        std::memcpy(buf.data(), &p, sizeof(SpacetimePoint<N>));
+        return buf;
+    }
+    static SpacetimePoint<N> fromBytes(const std::vector<uint8_t>& buf) {
+        SpacetimePoint<N> p{};
+        if (buf.size() >= sizeof(SpacetimePoint<N>)) {
+            std::memcpy(&p, buf.data(), sizeof(SpacetimePoint<N>));
+        }
+        return p;
     }
 };
 

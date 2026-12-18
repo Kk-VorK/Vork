@@ -2,4 +2,5 @@ build/
 *.so
 *.o
 __pycache__/
-.cache/
+*.pyc
+vorcore_salida.txt

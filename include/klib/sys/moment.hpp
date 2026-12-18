@@ -1,5 +1,5 @@
 #pragma once
-#include "klib/sys/time.hpp"
+#include "klib/sys/instant.hpp"
 #include "klib/sys/hardware.hpp"
 #include "klib/core/traits.hpp" // <-- Ruta completa desde include/
 #include <cstring>

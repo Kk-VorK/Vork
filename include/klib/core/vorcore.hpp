@@ -102,27 +102,19 @@ private:
     // Registro de actividad del macro-tablero 3x3 (9 celdas: 0-3 Entrada, 4 Núcleo, 5-8 Salida)
     std::array<uint64_t, 9> telemetria_tablero_{};
 
-    // Transición interna hacia la Aduana (Formator + Valor)
-    bool procesarEnAduana(const T& candidato) {
+    // Transición interna hacia la Aduana (Formator + Valor) - Optimizado C++23 (Zero-Copy)
+    bool procesarBytesEnAduana(std::vector<uint8_t>&& crudo) {
         nodo_actual_ = NodoBipiramide::Aduana;
 
-        // 1. Validación semántica delegada al contrato VortexTraits<T>
-        if (!VortexTraits<T>::validar(candidato)) {
-            anulacionNucleo();
-            return false;
-        }
-
-        // 2. Serialización a bytes mediante contrato
-        std::vector<uint8_t> crudo = VortexTraits<T>::toBytes(candidato);
         if (crudo.empty()) {
             anulacionNucleo();
             return false;
         }
 
-        // 3. Cálculo de firma de integridad antes de cifrar
+        // 1. Cálculo de firma de integridad antes de cifrar
         checksum_integridad_ = seguridad::calcularIntegridad(crudo);
 
-        // 4. Limpieza previa de RAM y cifrado del nuevo payload
+        // 2. Limpieza previa de RAM y cifrado del nuevo payload
         if (!payload_cifrado_.empty()) {
             seguridad::borradoFisicoRAM(payload_cifrado_.data(), payload_cifrado_.size());
         }
@@ -133,6 +125,24 @@ private:
         valido_ = true;
         telemetria_tablero_[4]++; // Celda central (1,1): Núcleo activo
         return true;
+    }
+
+    bool procesarEnAduana(const T& candidato) {
+        nodo_actual_ = NodoBipiramide::Aduana;
+
+        // 1. Validación semántica delegada al contrato VortexTraits<T>
+        if (!VortexTraits<T>::validar(candidato)) {
+            anulacionNucleo();
+            return false;
+        }
+
+        // 2. Serialización a bytes mediante contrato (evitando copia si ya es vector<uint8_t>)
+        if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            std::vector<uint8_t> copia = candidato;
+            return procesarBytesEnAduana(std::move(copia));
+        } else {
+            return procesarBytesEnAduana(VortexTraits<T>::toBytes(candidato));
+        }
     }
 
     // Descifra temporalmente en memoria local y verifica integridad antes de entregar
@@ -148,8 +158,12 @@ private:
             return false;
         }
 
-        destino = VortexTraits<T>::fromBytes(copia);
-        seguridad::borradoFisicoRAM(copia.data(), copia.size());
+        if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            destino = std::move(copia);
+        } else {
+            destino = VortexTraits<T>::fromBytes(copia);
+            seguridad::borradoFisicoRAM(copia.data(), copia.size());
+        }
         return true;
     }
 
@@ -210,8 +224,18 @@ public:
                          PuertoEntrada puerto = PuertoEntrada::IngestaBinaria) {
         nodo_actual_ = NodoBipiramide::Setter;
         telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
-        T candidato = VortexTraits<T>::fromBytes(bytes);
-        return procesarEnAduana(candidato);
+
+        if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            if (!VortexTraits<T>::validar(bytes)) {
+                anulacionNucleo();
+                return false;
+            }
+            std::vector<uint8_t> copia = bytes;
+            return procesarBytesEnAduana(std::move(copia));
+        } else {
+            T candidato = VortexTraits<T>::fromBytes(bytes);
+            return procesarEnAduana(candidato);
+        }
     }
 
     // --- ECUADOR V3: Getter (Puerto único de salida con 4 canales del tablero) ---
@@ -226,9 +250,15 @@ public:
         const_cast<VorticeDato*>(this)->nodo_actual_ = NodoBipiramide::Getter;
         const_cast<VorticeDato*>(this)->telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
 
-        T temp{};
-        if (!extraerDesdeGetter(temp)) return {};
-        return VortexTraits<T>::toBytes(temp);
+        if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            std::vector<uint8_t> temp;
+            if (!extraerDesdeGetter(temp)) return {};
+            return temp;
+        } else {
+            T temp{};
+            if (!extraerDesdeGetter(temp)) return {};
+            return VortexTraits<T>::toBytes(temp);
+        }
     }
 
     // --- CONSULTAS DE ESTADO ---

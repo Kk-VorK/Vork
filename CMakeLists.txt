@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
-project(klib VERSION 1.0.0 LANGUAGES CXX)
+project(klib VERSION 1.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -38,9 +38,9 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/module.cpp")
     pybind11_add_module(klib
     py/module.cpp
-    py/math_bindings.cpp
-    py/sys_bindings.cpp
-    py/core_bindings.cpp
+    py/math.cpp
+    py/sys.cpp
+    py/core.cpp
 )
 target_link_libraries(klib PRIVATE klib_headers)
 endif()
@@ -56,4 +56,12 @@ if(KLIB_RAYLIB_TARGETS)
         add_executable(visor_vorcore src/visualizer3d.cpp)
         target_link_libraries(visor_vorcore PRIVATE klib_headers ${KLIB_RAYLIB_TARGETS})
     endif()
+endif()
+
+# 4. Tests unitarios (sin dependencia gráfica)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vordb.cpp")
+    enable_testing()
+    add_executable(test_vordb tests/test_vordb.cpp)
+    target_link_libraries(test_vordb PRIVATE klib_headers)
+    add_test(NAME VorDB_v2_Tests COMMAND test_vordb)
 endif()

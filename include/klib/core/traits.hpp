@@ -57,6 +57,24 @@ struct VortexTraits<std::string> {
 };
 
 // ============================================================================
+// 2B. ESPECIALIZACIÓN DIRECTA PARA BLOBS BINARIOS (std::vector<uint8_t>)
+// ============================================================================
+template <>
+struct VortexTraits<std::vector<uint8_t>> {
+    static bool validar(const std::vector<uint8_t>& blob) {
+        return !blob.empty() && blob.size() <= 64 * 1024 * 1024; // Máx 64 MB
+    }
+
+    static std::vector<uint8_t> toBytes(const std::vector<uint8_t>& blob) {
+        return blob; // Copia directa 1:1 sin sobrecarga por byte
+    }
+
+    static std::vector<uint8_t> fromBytes(const std::vector<uint8_t>& buf) {
+        return buf;
+    }
+};
+
+// ============================================================================
 // 3. CONCEPTO C++20: Contrato que exige VorCore a cualquier tipo T
 // ============================================================================
 template <typename T>

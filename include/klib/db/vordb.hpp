@@ -1,17 +1,21 @@
 #pragma once
 
+#include "../core/memguard.hpp"
 #include "../core/time.hpp"
-#include "../core/vorcore.hpp"
+#include "../core/vor.hpp"
 #include "../math/space.hpp"
 #include "../sys/moment.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -31,9 +35,7 @@ using VorCelda = std::variant<
     std::vector<uint8_t>
 >;
 
-// Utilidad para construir claves ordenables por bytes (Texto o Enteros Big-Endian)
 struct ClaveVortice {
-    // Convierte un entero sin signo a 8 bytes Big-Endian (orden numérico preservado en std::map)
     [[nodiscard]] static std::string desdeUint64(uint64_t id) {
         uint64_t be = (std::endian::native == std::endian::little) ? std::byteswap(id) : id;
         std::string key(sizeof(uint64_t), '\0');
@@ -41,7 +43,6 @@ struct ClaveVortice {
         return key;
     }
 
-    // Construye una clave compuesta: "prefijo" + 8 bytes Big-Endian (ej. "user_" + ID)
     [[nodiscard]] static std::string compuesta(std::string_view prefijo, uint64_t id) {
         std::string key;
         key.reserve(prefijo.size() + sizeof(uint64_t));
@@ -64,15 +65,13 @@ public:
 private:
     struct RegistroSellado {
         uint8_t tipo_id{0};
-        uint32_t nodo_tiempo{core::NODO_NULO}; // Enlace O(1) con core/time.hpp
+        uint32_t nodo_tiempo{core::NODO_NULO};
         VorticeDato<std::vector<uint8_t>> vortice_blob;
     };
 
     struct TablaVortice {
-        // std::map con std::less<> permite búsquedas por std::string_view sin copiar strings
         std::map<std::string, RegistroSellado, std::less<>> registros;
         core::LineaTemporal linea_tiempo;
-        // Índice inverso para recuperar la clave desde un nodo temporal en O(1)
         std::unordered_map<uint32_t, std::string> indice_cronologico;
 
         void limpiarSeguro() noexcept {
@@ -85,6 +84,7 @@ private:
         }
     };
 
+    mutable std::shared_mutex mtx_;
     std::unordered_map<std::string, TablaVortice> tablas_;
 
     template <typename T>
@@ -116,7 +116,13 @@ private:
         }
     }
 
-    // Cifrado de bóveda en reposo para disco (.k) usando flujo XOR derivado (Xorshift64)
+    void clearSinLock() noexcept {
+        for (auto& [_, tabla] : tablas_) {
+            tabla.limpiarSeguro();
+        }
+        tablas_.clear();
+    }
+
     static void aplicarCifradoBoveda(std::vector<uint8_t>& datos, uint64_t semilla) noexcept {
         uint64_t estado = semilla ^ 0x9E3779B97F4A7C15ULL;
         for (std::size_t i = 0; i < datos.size(); ++i) {
@@ -127,7 +133,6 @@ private:
         }
     }
 
-    // Huella de integridad FNV-1a de 64 bits
     [[nodiscard]] static uint64_t calcularChecksum(const std::vector<uint8_t>& datos) noexcept {
         uint64_t hash = 14695981039346656037ULL;
         for (uint8_t b : datos) {
@@ -137,7 +142,6 @@ private:
         return hash;
     }
 
-    // --- Deserializadores internos por versión de esquema ---
     bool cargarEsquemaV1(const std::vector<uint8_t>& cuerpo) {
         if (cuerpo.size() < sizeof(uint32_t)) return false;
         uint32_t count = 0;
@@ -232,16 +236,19 @@ private:
 public:
     VorDB() = default;
 
-    // ------------------------------------------------------------------------
-    // Gestión de Tablas (Espacios de Nombres)
-    // ------------------------------------------------------------------------
+    [[nodiscard]] static seguridad::TelemetriaMemoria estadoSeguridadRAM() noexcept {
+        return seguridad::obtenerTelemetriaMemoria();
+    }
+
     bool createTable(std::string_view nombre_tabla) {
         if (nombre_tabla.empty()) return false;
+        std::unique_lock lock(mtx_);
         auto [_, insertada] = tablas_.try_emplace(std::string(nombre_tabla));
         return insertada;
     }
 
     bool dropTable(std::string_view nombre_tabla) {
+        std::unique_lock lock(mtx_);
         auto it = tablas_.find(std::string(nombre_tabla));
         if (it == tablas_.end()) return false;
         it->second.limpiarSeguro();
@@ -250,19 +257,18 @@ public:
     }
 
     [[nodiscard]] bool hasTable(std::string_view nombre_tabla) const {
+        std::shared_lock lock(mtx_);
         return tablas_.contains(std::string(nombre_tabla));
     }
 
     [[nodiscard]] std::vector<std::string> tables() const {
+        std::shared_lock lock(mtx_);
         std::vector<std::string> lista;
         lista.reserve(tablas_.size());
         for (const auto& [nombre, _] : tablas_) lista.push_back(nombre);
         return lista;
     }
 
-    // ------------------------------------------------------------------------
-    // Operaciones CRUD Multi-Tabla
-    // ------------------------------------------------------------------------
     bool put(std::string_view nombre_tabla,
              std::string_view clave,
              const VorCelda& valor,
@@ -279,10 +285,10 @@ public:
 
         if (!valido) return false;
 
+        std::unique_lock lock(mtx_);
         auto& tabla = tablas_[std::string(nombre_tabla)];
         std::string clave_str(clave);
 
-        // Si ya existía, desenlazar su nodo temporal anterior y destruir RAM previa
         if (auto it = tabla.registros.find(clave_str); it != tabla.registros.end()) {
             tabla.indice_cronologico.erase(it->second.nodo_tiempo);
             tabla.linea_tiempo.desenlazar(it->second.nodo_tiempo);
@@ -308,6 +314,7 @@ public:
              std::string_view clave,
              VorCelda& salida,
              PuertoSalida puerto = PuertoSalida::PythonOut) const {
+        std::shared_lock lock(mtx_);
         auto it_tabla = tablas_.find(std::string(nombre_tabla));
         if (it_tabla == tablas_.end()) return false;
 
@@ -318,6 +325,7 @@ public:
     }
 
     bool erase(std::string_view nombre_tabla, std::string_view clave) {
+        std::unique_lock lock(mtx_);
         auto it_tabla = tablas_.find(std::string(nombre_tabla));
         if (it_tabla == tablas_.end()) return false;
 
@@ -332,15 +340,13 @@ public:
         return true;
     }
 
-    // ------------------------------------------------------------------------
-    // Consultas por Prefijo, Rango y Línea Temporal (Sustituto de SELECT/WHERE)
-    // ------------------------------------------------------------------------
     [[nodiscard]] std::vector<ResultadoConsulta> scanPrefix(
-            std::string_view nombre_tabla,
-            std::string_view prefijo,
-            std::size_t limite = 0,
-            PuertoSalida puerto = PuertoSalida::PythonOut) const {
+        std::string_view nombre_tabla,
+        std::string_view prefijo,
+        std::size_t limite = 0,
+        PuertoSalida puerto = PuertoSalida::PythonOut) const {
 
+        std::shared_lock lock(mtx_);
         std::vector<ResultadoConsulta> resultados;
         auto it_tabla = tablas_.find(std::string(nombre_tabla));
         if (it_tabla == tablas_.end()) return resultados;
@@ -362,12 +368,13 @@ public:
     }
 
     [[nodiscard]] std::vector<ResultadoConsulta> scanRange(
-            std::string_view nombre_tabla,
-            std::string_view inicio_inclusivo,
-            std::string_view fin_exclusivo,
-            std::size_t limite = 0,
-            PuertoSalida puerto = PuertoSalida::PythonOut) const {
+        std::string_view nombre_tabla,
+        std::string_view inicio_inclusivo,
+        std::string_view fin_exclusivo,
+        std::size_t limite = 0,
+        PuertoSalida puerto = PuertoSalida::PythonOut) const {
 
+        std::shared_lock lock(mtx_);
         std::vector<ResultadoConsulta> resultados;
         auto it_tabla = tablas_.find(std::string(nombre_tabla));
         if (it_tabla == tablas_.end()) return resultados;
@@ -388,12 +395,12 @@ public:
         return resultados;
     }
 
-    // Devuelve los últimos N registros insertados/actualizados usando core/time.hpp en O(N)
     [[nodiscard]] std::vector<ResultadoConsulta> ultimosN(
-            std::string_view nombre_tabla,
-            std::size_t n,
-            PuertoSalida puerto = PuertoSalida::PythonOut) const {
+        std::string_view nombre_tabla,
+        std::size_t n,
+        PuertoSalida puerto = PuertoSalida::PythonOut) const {
 
+        std::shared_lock lock(mtx_);
         std::vector<ResultadoConsulta> resultados;
         if (n == 0) return resultados;
 
@@ -420,9 +427,49 @@ public:
         return resultados;
     }
 
-    // ------------------------------------------------------------------------
-    // Sobrecargas de Retrocompatibilidad (Operan sobre TABLA_DEFAULT)
-    // ------------------------------------------------------------------------
+    std::size_t purgarAnterioresA(std::string_view nombre_tabla, int64_t limite_timestamp_ns) {
+        std::unique_lock lock(mtx_);
+        auto it_tabla = tablas_.find(std::string(nombre_tabla));
+        if (it_tabla == tablas_.end()) return 0;
+
+        auto& tabla = it_tabla->second;
+        std::size_t eliminados = 0;
+        uint32_t curr = tabla.linea_tiempo.masAntiguo();
+
+        while (curr != core::NODO_NULO) {
+            const auto& nodo = tabla.linea_tiempo.obtener(curr);
+            if (nodo.timestamp_ns >= limite_timestamp_ns) {
+                break;
+            }
+
+            uint32_t siguiente = nodo.next;
+
+            if (auto it_clave = tabla.indice_cronologico.find(curr);
+                it_clave != tabla.indice_cronologico.end()) {
+                if (auto it_reg = tabla.registros.find(it_clave->second);
+                    it_reg != tabla.registros.end()) {
+                    it_reg->second.vortice_blob.destructorSeguro();
+                    tabla.registros.erase(it_reg);
+                }
+                tabla.indice_cronologico.erase(it_clave);
+            }
+
+            tabla.linea_tiempo.desenlazar(curr);
+            eliminados++;
+            curr = siguiente;
+        }
+
+        return eliminados;
+    }
+
+    std::size_t purgarExpirados(std::string_view nombre_tabla, int64_t ttl_segundos) {
+        if (ttl_segundos <= 0) return 0;
+        const auto ahora = std::chrono::system_clock::now().time_since_epoch();
+        const int64_t ahora_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ahora).count();
+        const int64_t ttl_ns = ttl_segundos * 1'000'000'000LL;
+        return purgarAnterioresA(nombre_tabla, ahora_ns - ttl_ns);
+    }
+
     bool put(const std::string& clave, const VorCelda& valor, PuertoEntrada puerto = PuertoEntrada::PythonIn) {
         return put(TABLA_DEFAULT, clave, valor, puerto);
     }
@@ -436,29 +483,31 @@ public:
     }
 
     void clear() noexcept {
-        for (auto& [_, tabla] : tablas_) {
-            tabla.limpiarSeguro();
-        }
-        tablas_.clear();
+        std::unique_lock lock(mtx_);
+        clearSinLock();
     }
 
     [[nodiscard]] std::size_t size(std::string_view nombre_tabla = TABLA_DEFAULT) const {
+        std::shared_lock lock(mtx_);
         auto it = tablas_.find(std::string(nombre_tabla));
         return (it != tablas_.end()) ? it->second.registros.size() : 0;
     }
 
     [[nodiscard]] std::size_t totalRecords() const noexcept {
+        std::shared_lock lock(mtx_);
         std::size_t total = 0;
         for (const auto& [_, tabla] : tablas_) total += tabla.registros.size();
         return total;
     }
 
     [[nodiscard]] bool contains(std::string_view clave, std::string_view nombre_tabla = TABLA_DEFAULT) const {
+        std::shared_lock lock(mtx_);
         auto it = tablas_.find(std::string(nombre_tabla));
         return (it != tablas_.end()) && it->second.registros.contains(clave);
     }
 
     [[nodiscard]] std::vector<std::string> keys(std::string_view nombre_tabla = TABLA_DEFAULT) const {
+        std::shared_lock lock(mtx_);
         std::vector<std::string> lista;
         auto it = tablas_.find(std::string(nombre_tabla));
         if (it == tablas_.end()) return lista;
@@ -468,11 +517,8 @@ public:
         return lista;
     }
 
-    // ------------------------------------------------------------------------
-    // Serialización 100% cifrada en reposo + Checksum para archivo .k (VORDB002)
-    // Cabecera (24B): [MAGIC "VORDB002" (8B)] [SEMILLA (8B)] [CHECKSUM (8B)] [CARGA_CIFRADA]
-    // ------------------------------------------------------------------------
     [[nodiscard]] std::vector<uint8_t> empaquetarDB() const {
+        std::shared_lock lock(mtx_);
         std::vector<uint8_t> cuerpo;
         uint32_t num_tablas = static_cast<uint32_t>(tablas_.size());
         cuerpo.resize(sizeof(uint32_t));
@@ -511,6 +557,8 @@ public:
             }
         }
 
+        lock.unlock();
+
         std::random_device rd;
         uint64_t semilla = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
         if (semilla == 0) semilla = 0x123456789ABCDEF0ULL;
@@ -543,10 +591,11 @@ public:
 
         if (calcularChecksum(cuerpo) != checksum_esperado) return false;
 
-        clear();
+        std::unique_lock lock(mtx_);
+        clearSinLock();
         const bool ok = es_v2 ? cargarEsquemaV2(cuerpo) : cargarEsquemaV1(cuerpo);
         if (!ok) {
-            clear();
+            clearSinLock();
             return false;
         }
         return true;

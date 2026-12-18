@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "memguard.hpp"
 #include "traits.hpp"
 
 namespace klib {
@@ -94,6 +95,7 @@ template <VortexCompatible T>
 class VorticeDato {
 private:
     std::vector<uint8_t> payload_cifrado_{};
+    seguridad::EstadoBlindaje blindaje_payload_{};
     uint64_t clave_sesion_{0};
     uint64_t checksum_integridad_{0};
     bool valido_{false};
@@ -114,14 +116,20 @@ private:
         // 1. Cálculo de firma de integridad antes de cifrar
         checksum_integridad_ = seguridad::calcularIntegridad(crudo);
 
-        // 2. Limpieza previa de RAM y cifrado del nuevo payload
+        // 2. Desblindaje y limpieza previa de RAM antes de reescribir
         if (!payload_cifrado_.empty()) {
             seguridad::borradoFisicoRAM(payload_cifrado_.data(), payload_cifrado_.size());
+            seguridad::desblindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size(), blindaje_payload_);
+            blindaje_payload_ = {};
         }
+
         clave_sesion_ = seguridad::generarClaveSesion();
         seguridad::aplicarFlujoXOR(crudo, clave_sesion_);
 
         payload_cifrado_ = std::move(crudo);
+        // 3. Blindaje de página en kernel Linux (MADV_DONTDUMP + mlock con degradacion elegante)
+        blindaje_payload_ = seguridad::blindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size());
+
         valido_ = true;
         telemetria_tablero_[4]++; // Celda central (1,1): Núcleo activo
         return true;
@@ -150,19 +158,24 @@ private:
         if (!valido_ || payload_cifrado_.empty()) return false;
 
         std::vector<uint8_t> copia = payload_cifrado_;
+        // Blindar temporalmente el buffer en claro en RAM durante el descifrado
+        auto blindaje_tmp = seguridad::blindarRegionRAM(copia.data(), copia.size());
         seguridad::aplicarFlujoXOR(copia, clave_sesion_);
 
         // Comprobación de integridad en el paso por Getter
         if (seguridad::calcularIntegridad(copia) != checksum_integridad_) {
             seguridad::borradoFisicoRAM(copia.data(), copia.size());
+            seguridad::desblindarRegionRAM(copia.data(), copia.size(), blindaje_tmp);
             return false;
         }
 
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
             destino = std::move(copia);
+            seguridad::desblindarRegionRAM(destino.data(), destino.size(), blindaje_tmp);
         } else {
             destino = VortexTraits<T>::fromBytes(copia);
             seguridad::borradoFisicoRAM(copia.data(), copia.size());
+            seguridad::desblindarRegionRAM(copia.data(), copia.size(), blindaje_tmp);
         }
         return true;
     }
@@ -190,6 +203,8 @@ public:
         if (this != &otro) {
             destructorSeguro();
             payload_cifrado_ = std::move(otro.payload_cifrado_);
+            blindaje_payload_ = otro.blindaje_payload_;
+            otro.blindaje_payload_ = {};
             clave_sesion_ = otro.clave_sesion_;
             checksum_integridad_ = otro.checksum_integridad_;
             valido_ = otro.valido_;
@@ -205,6 +220,8 @@ public:
         nodo_actual_ = NodoBipiramide::Nuller;
         if (!payload_cifrado_.empty()) {
             seguridad::borradoFisicoRAM(payload_cifrado_.data(), payload_cifrado_.size());
+            seguridad::desblindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size(), blindaje_payload_);
+            blindaje_payload_ = {};
             payload_cifrado_.clear();
         }
         seguridad::borradoFisicoRAM(&clave_sesion_, sizeof(clave_sesion_));
@@ -266,6 +283,7 @@ public:
     NodoBipiramide nodoActual() const noexcept { return nodo_actual_; }
     std::size_t bytesEnRAM() const noexcept { return payload_cifrado_.size(); }
     const std::array<uint64_t, 9>& telemetriaTablero() const noexcept { return telemetria_tablero_; }
+    seguridad::EstadoBlindaje estadoBlindaje() const noexcept { return blindaje_payload_; }
 
     // --- POLO SUR (-Z): Destructor ---
     void destructorSeguro() noexcept {

@@ -1,5 +1,5 @@
 #include "raylib.h"
-#include "klib/core/vorcore.hpp"
+#include "klib/core/vor.hpp"
 #include "klib/core/visor_bipiramide.hpp"
 #include "klib/core/visor_tablero.hpp"
 #include <algorithm>

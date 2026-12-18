@@ -1,7 +1,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "klib/core/vorcore.hpp"
+#include "klib/core/memguard.hpp"
+#include "klib/core/vor.hpp"
 #include "klib/db/vordb.hpp"
 #include "klib/fs/vault.hpp"
 #include "klib/math/space.hpp"
@@ -12,7 +13,6 @@ using namespace klib;
 
 namespace {
 
-// Helper para convertir VorCelda a objeto nativo de Python
 py::object celdaAPython(const VorCelda& celda) {
     return std::visit([](const auto& v) -> py::object {
         using T = std::decay_t<decltype(v)>;
@@ -24,9 +24,7 @@ py::object celdaAPython(const VorCelda& celda) {
     }, celda);
 }
 
-// Helper para convertir un objeto de Python a VorCelda
 bool pythonACelda(py::handle val, VorCelda& out) {
-    // Orden importante: en Python bool hereda de int
     if (py::isinstance<py::bool_>(val)) {
         out = val.cast<bool>();
         return true;
@@ -53,7 +51,6 @@ bool pythonACelda(py::handle val, VorCelda& out) {
     return false;
 }
 
-// Convierte resultados de scanPrefix / scanRange / ultimosN a lista de tuplas (clave, valor, ts_ns)
 py::list resultadosAPython(const std::vector<VorDB::ResultadoConsulta>& resultados) {
     py::list lista;
     for (const auto& r : resultados) {
@@ -124,6 +121,14 @@ void init_core_bindings(py::module_& m) {
         .value("Impresor", PuertoSalida::Impresor)
         .value("ExportacionAuditoria", PuertoSalida::ExportacionAuditoria);
 
+    // 1.5 Telemetría de seguridad en RAM (memguard.hpp)
+    py::class_<seguridad::TelemetriaMemoria>(m, "TelemetriaMemoria")
+        .def_readonly("tamano_pagina_bytes", &seguridad::TelemetriaMemoria::tamano_pagina_bytes)
+        .def_readonly("bloques_anclados_mlock", &seguridad::TelemetriaMemoria::bloques_anclados_mlock)
+        .def_readonly("bloques_excluidos_dump", &seguridad::TelemetriaMemoria::bloques_excluidos_dump)
+        .def_readonly("degradaciones_mlock", &seguridad::TelemetriaMemoria::degradaciones_mlock)
+        .def_readonly("soporte_posix_activo", &seguridad::TelemetriaMemoria::soporte_posix_activo);
+
     // 2. Vórtices individuales
     registrarVortice<double>(m, "VorticeDouble");
     registrarVortice<std::string>(m, "VorticeString");
@@ -141,19 +146,22 @@ void init_core_bindings(py::module_& m) {
             return py::bytes(ClaveVortice::compuesta(prefijo, id));
         }, py::arg("prefijo"), py::arg("id"));
 
-    // 3. Base de Datos cifrada en RAM Multi-Tabla: VorDB (VORDB002)
+    // 3. Base de Datos cifrada en RAM Multi-Tabla: VorDB (VORDB002 + Thread-Safe + TTL)
     py::class_<VorDB>(m, "VorDB")
         .def(py::init<>())
+        .def_static("estado_seguridad_ram", &VorDB::estadoSeguridadRAM,
+                    "Devuelve la telemetria atomica de paginas blindadas con mlock y MADV_DONTDUMP")
         // Gestión de tablas
         .def("create_table", &VorDB::createTable, py::arg("tabla"))
         .def("drop_table", &VorDB::dropTable, py::arg("tabla"))
         .def("has_table", &VorDB::hasTable, py::arg("tabla"))
         .def("tables", &VorDB::tables)
-        // CRUD con soporte de tabla opcional (retrocompatible con llamadas de 2 args)
+        // CRUD (libera el GIL de Python durante operaciones con bloqueo C++)
         .def("put", [](VorDB& self, const std::string& clave, py::object val,
                        PuertoEntrada puerto, const std::string& tabla) -> bool {
             VorCelda celda;
             if (!pythonACelda(val, celda)) return false;
+            py::gil_scoped_release release;
             return self.put(tabla, clave, celda, puerto);
         }, py::arg("clave"), py::arg("valor"),
            py::arg("puerto") = PuertoEntrada::PythonIn,
@@ -162,46 +170,87 @@ void init_core_bindings(py::module_& m) {
         .def("get", [](const VorDB& self, const std::string& clave,
                        PuertoSalida puerto, const std::string& tabla) -> py::object {
             VorCelda celda;
-            if (!self.get(tabla, clave, celda, puerto)) return py::none();
+            bool ok = false;
+            {
+                py::gil_scoped_release release;
+                ok = self.get(tabla, clave, celda, puerto);
+            }
+            if (!ok) return py::none();
             return celdaAPython(celda);
         }, py::arg("clave"),
            py::arg("puerto") = PuertoSalida::PythonOut,
            py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT),
            "Recupera y descifra el valor asociado a la clave (o None)")
         .def("erase", [](VorDB& self, const std::string& clave, const std::string& tabla) -> bool {
+            py::gil_scoped_release release;
             return self.erase(tabla, clave);
         }, py::arg("clave"), py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
-        .def("clear", &VorDB::clear)
+        .def("clear", [](VorDB& self) {
+            py::gil_scoped_release release;
+            self.clear();
+        })
         .def("contains", [](const VorDB& self, const std::string& clave, const std::string& tabla) -> bool {
+            py::gil_scoped_release release;
             return self.contains(clave, tabla);
         }, py::arg("clave"), py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
         .def("keys", [](const VorDB& self, const std::string& tabla) {
+            py::gil_scoped_release release;
             return self.keys(tabla);
         }, py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
         .def("size", [](const VorDB& self, const std::string& tabla) {
+            py::gil_scoped_release release;
             return self.size(tabla);
         }, py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
-        .def("total_records", &VorDB::totalRecords)
+        .def("total_records", [](const VorDB& self) {
+            py::gil_scoped_release release;
+            return self.totalRecords();
+        })
         // Consultas por prefijo, rango y eje cronológico
         .def("scan_prefix", [](const VorDB& self, const std::string& prefijo,
                                std::size_t limite, PuertoSalida puerto, const std::string& tabla) {
-            return resultadosAPython(self.scanPrefix(tabla, prefijo, limite, puerto));
+            std::vector<VorDB::ResultadoConsulta> res;
+            {
+                py::gil_scoped_release release;
+                res = self.scanPrefix(tabla, prefijo, limite, puerto);
+            }
+            return resultadosAPython(res);
         }, py::arg("prefijo"),
            py::arg("limite") = 0,
            py::arg("puerto") = PuertoSalida::PythonOut,
            py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
         .def("scan_range", [](const VorDB& self, const std::string& inicio, const std::string& fin,
                               std::size_t limite, PuertoSalida puerto, const std::string& tabla) {
-            return resultadosAPython(self.scanRange(tabla, inicio, fin, limite, puerto));
+            std::vector<VorDB::ResultadoConsulta> res;
+            {
+                py::gil_scoped_release release;
+                res = self.scanRange(tabla, inicio, fin, limite, puerto);
+            }
+            return resultadosAPython(res);
         }, py::arg("inicio"), py::arg("fin") = "",
            py::arg("limite") = 0,
            py::arg("puerto") = PuertoSalida::PythonOut,
            py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
         .def("ultimos_n", [](const VorDB& self, std::size_t n,
                              PuertoSalida puerto, const std::string& tabla) {
-            return resultadosAPython(self.ultimosN(tabla, n, puerto));
+            std::vector<VorDB::ResultadoConsulta> res;
+            {
+                py::gil_scoped_release release;
+                res = self.ultimosN(tabla, n, puerto);
+            }
+            return resultadosAPython(res);
         }, py::arg("n"),
            py::arg("puerto") = PuertoSalida::PythonOut,
+           py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
+        // Purga cronológica / TTL
+        .def("purgar_anteriores_a", [](VorDB& self, int64_t limite_timestamp_ns, const std::string& tabla) {
+            py::gil_scoped_release release;
+            return self.purgarAnterioresA(tabla, limite_timestamp_ns);
+        }, py::arg("limite_timestamp_ns"),
+           py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
+        .def("purgar_expirados", [](VorDB& self, int64_t ttl_segundos, const std::string& tabla) {
+            py::gil_scoped_release release;
+            return self.purgarExpirados(tabla, ttl_segundos);
+        }, py::arg("ttl_segundos"),
            py::arg("tabla") = std::string(VorDB::TABLA_DEFAULT))
         // Métodos mágicos de Python
         .def("__len__", [](const VorDB& self) { return self.totalRecords(); })
@@ -210,20 +259,29 @@ void init_core_bindings(py::module_& m) {
         })
         // Serialización VORDB002
         .def("empaquetar", [](const VorDB& self) -> py::bytes {
-            auto vec = self.empaquetarDB();
+            std::vector<uint8_t> vec;
+            {
+                py::gil_scoped_release release;
+                vec = self.empaquetarDB();
+            }
             return py::bytes(reinterpret_cast<const char*>(vec.data()), vec.size());
         })
         .def("desempaquetar", [](VorDB& self, const std::string& raw_bytes) -> bool {
             std::vector<uint8_t> vec(raw_bytes.begin(), raw_bytes.end());
+            py::gil_scoped_release release;
             return self.desempaquetarDB(vec);
         });
 
     // 4. Almacenamiento atómico POSIX en archivos .k: KFileVault
     py::class_<fs::KFileVault>(m, "KFileVault")
-        .def_static("guardar", &fs::KFileVault::guardarDB,
-                    py::arg("db"), py::arg("ruta"),
-                    "Guarda la VorDB de forma atomica en un archivo .k (C POSIX + fsync)")
-        .def_static("cargar", &fs::KFileVault::cargarDB,
-                    py::arg("db"), py::arg("ruta"),
-                    "Carga y verifica un archivo .k desde disco hacia VorDB");
+        .def_static("guardar", [](const VorDB& db, const std::string& ruta) {
+            py::gil_scoped_release release;
+            return fs::KFileVault::guardarDB(db, ruta);
+        }, py::arg("db"), py::arg("ruta"),
+           "Guarda la VorDB de forma atomica en un archivo .k (C POSIX + fsync)")
+        .def_static("cargar", [](VorDB& db, const std::string& ruta) {
+            py::gil_scoped_release release;
+            return fs::KFileVault::cargarDB(db, ruta);
+        }, py::arg("db"), py::arg("ruta"),
+           "Carga y verifica un archivo .k desde disco hacia VorDB");
 }

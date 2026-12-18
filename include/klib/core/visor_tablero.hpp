@@ -1,6 +1,6 @@
 #pragma once
 #include "raylib.h"
-#include "vorcore.hpp"
+#include "vor.hpp"
 #include <string>
 
 namespace klib::ui {

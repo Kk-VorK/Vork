@@ -35,19 +35,14 @@ if(NOT pybind11_FOUND)
     find_package(pybind11 CONFIG REQUIRED)
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/core_bindings.cpp")
-    pybind11_add_module(klib_core py/core_bindings.cpp)
-    target_link_libraries(klib_core PRIVATE klib_headers)
-endif()
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/math_bindings.cpp")
-    pybind11_add_module(klib_math py/math_bindings.cpp)
-    target_link_libraries(klib_math PRIVATE klib_headers)
-endif()
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/sys_bindings.cpp")
-    pybind11_add_module(klib_sys py/sys_bindings.cpp)
-    target_link_libraries(klib_sys PRIVATE klib_headers)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/module.cpp")
+    pybind11_add_module(klib
+    py/module.cpp
+    py/math_bindings.cpp
+    py/sys_bindings.cpp
+    py/core_bindings.cpp
+)
+target_link_libraries(klib PRIVATE klib_headers)
 endif()
 
 # 3. Ejecutables C++ nativos (solo si raylib está instalado)

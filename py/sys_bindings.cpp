@@ -5,7 +5,7 @@
 
 namespace py = pybind11;
 
-PYBIND11_MODULE(klib_sys, m) {
+void init_sys_bindings(py::module_& m) {
     m.doc() = "Libreria modular C++20: Tiempo, Hardware y Momentos";
 
     py::class_<klib::Time>(m, "Time")

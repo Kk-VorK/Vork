@@ -8,7 +8,6 @@
 namespace py = pybind11;
 using namespace klib;
 
-// Función auxiliar genérica para registrar cualquier VorticeDato<T> en Python
 template <VortexCompatible T>
 void registrarVortice(py::module_& m, const char* nombre_clase) {
     py::class_<VorticeDato<T>>(m, nombre_clase)
@@ -43,9 +42,7 @@ void registrarVortice(py::module_& m, const char* nombre_clase) {
         .def_property_readonly("telemetria_tablero", &VorticeDato<T>::telemetriaTablero);
 }
 
-// Función de enlace que puedes llamar desde tu módulo principal PYBIND11_MODULE
 void init_core_bindings(py::module_& m) {
-    // 1. Enums de Geometría 3D y Macro-Tablero 3x3
     py::enum_<NodoBipiramide>(m, "NodoBipiramide")
         .value("Constructor", NodoBipiramide::Constructor)
         .value("Nuller", NodoBipiramide::Nuller)
@@ -66,18 +63,10 @@ void init_core_bindings(py::module_& m) {
         .value("Impresor", PuertoSalida::Impresor)
         .value("ExportacionAuditoria", PuertoSalida::ExportacionAuditoria);
 
-    // 2. Tipos primitivos y contenedores estándar protegidos por VorCore
     registrarVortice<double>(m, "VorticeDouble");
     registrarVortice<std::string>(m, "VorticeString");
     registrarVortice<std::vector<double>>(m, "VorticeVectorDouble");
-
-    // 3. Integración directa con klib::math y klib::sys
     registrarVortice<R3>(m, "VorticeR3");
     registrarVortice<SpacetimePoint<3>>(m, "VorticeSpacetime");
     registrarVortice<Moment>(m, "VorticeMoment");
-}
-
-PYBIND11_MODULE(klib_core, m) {
-    m.doc() = "Nucleo cifrado y geometrico VorCore para klib";
-    init_core_bindings(m);
 }

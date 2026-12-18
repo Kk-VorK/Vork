@@ -56,7 +56,7 @@ void bind_field_analysis(py::module_& m, const char* vf_name, const char* cp_nam
                     py::arg("field"), py::arg("guess"), py::arg("max_iter") = 60, py::arg("tol") = 1e-8);
 }
 
-PYBIND11_MODULE(klib_math, m) {
+void init_math_bindings(py::module_& m) {
     m.doc() = "Libreria C++20 de Espacios R^N, Campos Vectoriales y Analisis Topologico";
 
     // Espacios R2 y R3 con sus constructores y accesos directos

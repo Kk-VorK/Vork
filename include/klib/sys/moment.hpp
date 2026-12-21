@@ -6,6 +6,7 @@
 #include <format>
 #include <string>
 #include <vector>
+#include <ostream>
 
 namespace klib {
 
@@ -135,5 +136,13 @@ struct VortexTraits<Moment> {
         return Moment(Instant::now(ts_label), temp, freq, mem, load, disk, uptime);
     }
 };
+
+inline std::ostream& operator<<(std::ostream& os, const Moment& m) {
+    return os << "Moment[" << m.timestamp().toString()
+              << " | CPU: " << m.cpuTemp() << "°C @ " << m.cpuFreqMhz() << "MHz"
+              << " | Load: " << m.load1m()
+              << " | RAM: " << m.memory().used_mb << "/" << m.memory().total_mb << "MB"
+              << " | Uptime: " << m.uptime() << "]";
+}
 
 } // namespace klib

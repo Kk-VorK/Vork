@@ -1,4 +1,5 @@
 #include "klib/db/vordb.hpp"
+#include "klib/db/wal.hpp"
 #include "klib/fs/vault.hpp"
 #include "klib/ipc/protocol.hpp"
 
@@ -39,7 +40,9 @@ void manejadorSenal(int) noexcept {
 
 struct BovedaGestionada {
     VorDB db;
+    db::WriteAheadLog wal;
     fs_std::path ruta_archivo;
+    fs_std::path ruta_wal;
     std::atomic<bool> sucia{false};
 };
 
@@ -62,7 +65,7 @@ public:
                             fs_std::perm_options::replace, ec);
     }
 
-    // Obtiene (o carga/crea bajo demanda) la bóveda aislada para un UID y nombre
+    // Obtiene (o carga/reconstruye .k + .w bajo demanda) la bóveda aislada para un UID y nombre
     [[nodiscard]] std::shared_ptr<BovedaGestionada> obtenerOCrear(uid_t uid, std::string_view nombre) {
         if (!nombreBovedaValido(nombre)) return nullptr;
         std::string clave_interna = construirClaveInterna(uid, nombre);
@@ -81,6 +84,7 @@ public:
 
         auto boveda = std::make_shared<BovedaGestionada>();
         boveda->ruta_archivo = dir_datos_ / (clave_interna + ".k");
+        boveda->ruta_wal     = dir_datos_ / (clave_interna + ".w");
 
         if (fs_std::exists(boveda->ruta_archivo)) {
             if (!fs::KFileVault::cargarDB(boveda->db, boveda->ruta_archivo.string())) {
@@ -92,11 +96,22 @@ public:
             }
         }
 
+        // Recuperación ante corte de luz: reproducir operaciones del diario .w si existe
+        if (fs_std::exists(boveda->ruta_wal)) {
+            std::size_t recuperadas = db::WriteAheadLog::reproducir(boveda->ruta_wal, boveda->db);
+            if (recuperadas > 0) {
+                std::cout << "[klibd] WAL recuperado (" << boveda->ruta_wal.filename()
+                          << "): " << recuperadas << " operación(es) aplicadas.\n";
+                boveda->sucia.store(true, std::memory_order_release);
+            }
+        }
+
+        boveda->wal.configurar(boveda->ruta_wal, true);
         bovedas_[clave_interna] = boveda;
         return boveda;
     }
 
-    // Persiste en disco únicamente las bóvedas modificadas (dirty == true)
+    // Persiste en disco únicamente las bóvedas modificadas (dirty == true) y compacta su .w
     std::size_t guardarSucias(bool forzar_todas = false) {
         std::vector<std::shared_ptr<BovedaGestionada>> lista;
         {
@@ -112,6 +127,7 @@ public:
             bool estaba_sucia = b->sucia.exchange(false, std::memory_order_acq_rel);
             if (estaba_sucia || forzar_todas) {
                 if (fs::KFileVault::guardarDB(b->db, b->ruta_archivo.string())) {
+                    b->wal.truncar();
                     guardadas++;
                 } else {
                     b->sucia.store(true, std::memory_order_release);
@@ -232,6 +248,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
                     break;
                 }
                 if (boveda->db.put(tabla, clave, valor, PuertoEntrada::IngestaBinaria)) {
+                    boveda->wal.registrarPut(tabla, clave, valor);
                     boveda->sucia.store(true, std::memory_order_release);
                     enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
                 } else {
@@ -263,6 +280,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
                     break;
                 }
                 if (boveda->db.erase(tabla, clave)) {
+                    boveda->wal.registrarErase(tabla, clave);
                     boveda->sucia.store(true, std::memory_order_release);
                     enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
                 } else {
@@ -396,7 +414,10 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
                     break;
                 }
                 bool ok = boveda->db.dropTable(tabla);
-                if (ok) boveda->sucia.store(true, std::memory_order_release);
+                if (ok) {
+                    boveda->wal.registrarDropTable(tabla);
+                    boveda->sucia.store(true, std::memory_order_release);
+                }
                 writer.writeU8(ok ? 1 : 0);
                 enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
                 break;
@@ -423,6 +444,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::CLEAR_VAULT: {
                 boveda->db.clear();
+                boveda->wal.registrarClear();
                 boveda->sucia.store(true, std::memory_order_release);
                 enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
                 break;
@@ -430,7 +452,10 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::SAVE_NOW: {
                 bool ok = fs::KFileVault::guardarDB(boveda->db, boveda->ruta_archivo.string());
-                if (ok) boveda->sucia.store(false, std::memory_order_release);
+                if (ok) {
+                    boveda->wal.truncar();
+                    boveda->sucia.store(false, std::memory_order_release);
+                }
                 enviarRespuesta(client_fd, ok ? OpCode::OK : OpCode::ERR_INTERNAL, cab.secuencia_id);
                 break;
             }

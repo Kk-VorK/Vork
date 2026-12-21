@@ -52,8 +52,8 @@ private:
     mutable std::shared_mutex mtx_mapa_;
     std::unordered_map<std::string, std::shared_ptr<BovedaGestionada>> bovedas_;
 
-    [[nodiscard]] static std::string construirClaveInterna(uid_t uid, std::string_view nombre) {
-        return std::to_string(uid) + "_" + std::string(nombre);
+    [[nodiscard]] static std::string construirClaveInterna([[maybe_unused]] uid_t uid, std::string_view nombre) {
+        return std::string(nombre);
     }
 
 public:

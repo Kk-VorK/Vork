@@ -1,50 +1,52 @@
-# klib: Arquitectura C++20, VorCore y Base de Datos VorDB
-**Estado del Proyecto (v1.0.0 → v1.1.0-dev) · Raspberry Pi 5 (Debian Trixie ARM64)**
+# Hoja de Ruta — klib (Núcleo C++23, VorDB y Demonio klibd)
+
+> **Arquitectura Celular de Tres Capas:**
+> * **Capa 1 — Núcleo / ADN (`core/`, `math/`, `sys/`, `db/`, `fs/`):** Procesamiento validado en Aduana, cifrado XOR en RAM, blindaje POSIX (`mlock` / `MADV_DONTDUMP`), tablas ordenadas y durabilidad WAL (`.w`).
+> * **Capa 2 — Membrana Nuclear (`ipc/`, `klibd`, `k-cli`):** Poro IPC binario (`KIPC0001`) sobre *Unix Domain Socket*, aislamiento Multi-Bóveda por `UID` (`SO_PEERCRED`) y gestión de consola estilo BusyBox (`k-*`).
+> * **Capa 3 — Membrana Plasmática (`bridges/` y aplicaciones):** Adaptadores hacia protocolos estándar del exterior (`RESP/Redis`, `HTTP/REST`) y aplicaciones nativas conectadas mediante `VorClient`.
 
 ---
 
-## 1. Hitos Consolidados
+## Hitos Cerrados
 
-* **Release Oficial `v1.0.0` y Respaldo Privado:** Compilación limpia en `-O3` sobre C++20 (`GNU 14.2.0` en ARM64), limpieza del historial de Git (`build/` fuera de rastreo) y publicación bajo la organización `Cpp/klib` en Forgejo (`git.casa.kk`) con etiqueta anotada `v1.0.0`.
-* **Módulo Python Unificado (`klib.so`):** Fusión de los tres subsistemas (`math_bindings.cpp`, `sys_bindings.cpp` y `core_bindings.cpp`) bajo un único punto de entrada maestro (`py/module.cpp`). Permite importar `klib` con sharing nativo de tipos entre `R3`, `SpacetimePoint`, `Moment`, `VorticeDato`, `VorDB` y `KFileVault`.
-* **Motor de Base de Datos en RAM (`VorDB` — `include/klib/db/vordb.hpp`):** Almacén clave-valor polimórfico (`std::variant`) donde cada registro vive aislado dentro de su propio `VorticeDato` cifrado en memoria. Soporta `int64_t`, `double`, `bool`, `std::string`, `R3`, `Moment` y *blobs* binarios (`std::vector<uint8_t>`).
-* **Super-Vórtice y Almacenamiento Atómico `.k` (`KFileVault` — `include/klib/fs/vault.hpp`):** Empaquetado binario con cabecera mágica `VORDB001`, semilla aleatoria de 64 bits (`std::random_device`), cifrado de flujo XOR derivado (`Xorshift64`) y verificación de integridad `FNV-1a`. Escrito en disco mediante llamadas **C POSIX** (`open` con permisos `0600`, `write` por puntero directo, `fsync` y `rename` atómico).
+### `v1.0.0` — Núcleo Fundacional y Bóveda v1
+- **Núcleo `VorCore`:** Geometría de bipirámide triangular, telemetría 3×3 y limpieza física de RAM (`Nuller`).
+- **Matemáticas y Sistema:** Espacio tridimensional `R3`, espacio-tiempo y telemetría de hardware (`Moment`).
+- **Persistencia Inicial:** Motor `VorDB` v1 y almacenamiento binario `KFileVault` (`VORDB001`).
+
+### `v1.1.0` — Migración a C++23, Multi-Tabla y Eje Temporal
+- **Estándar C++23:** Modernización completa de la librería y bindings de Python (`pybind11`).
+- **`VorDB` Multi-Tabla (`VORDB002`):** Espacios de nombres por tabla, claves compuestas ordenables Big-Endian (`ClaveVortice`), consultas por prefijo (`scanPrefix`), rango (`scanRange`) y últimos registros (`ultimosN`).
+- **Eje Cronológico Nodal (`core/time.hpp`):** Lista doblemente enlazada de nanosegundos (`LineaTemporal`) separada de los relojes del sistema (`sys/instant.hpp`).
+
+### `v1.2.0` — Blindaje Físico de RAM, Concurrencia y TTL
+- **Escudo de Memoria POSIX (`core/memguard.hpp`):** Alineación dinámica al tamaño real de página del kernel (16 KB en Raspberry Pi 5 ARM64), exclusión de volcados *core dump* (`MADV_DONTDUMP`) y bloqueo en memoria física (`mlock`) con degradación elegante.
+- **Concurrencia Multihilo:** Sincronización lector/escritor (`std::shared_mutex`) en `VorDB` y liberación del GIL (`py::gil_scoped_release`) en Python.
+- **Purga Cronológica (TTL):** Limpieza en $O(K)$ de registros expirados (`purgarAnterioresA`).
+
+### `v2.0.0` — Demonio Residente `klibd` y Protocolo IPC `KIPC0001`
+- **Protocolo Binario (`ipc/protocol.hpp`):** Cabecera fija de 16 bytes, validación estricta de nombres de bóveda y serialización tipada de `VorCelda`.
+- **Demonio Multi-Bóveda (`src/klibd.cpp`):** Escucha sobre *Unix Domain Socket* (`/run/klibd/vortex.sock`), aislamiento automático por `UID` del proceso cliente (`SO_PEERCRED`), autoguardado selectivo y cierre atómico ante `SIGTERM`/`SIGINT`.
+- **Cliente Proxy (`ipc/client.hpp` / `klib.VorClient`):** Interfaz idéntica a `VorDB` sobre *socket* con reconexión automática.
+
+### `v2.1.0` — Durabilidad WAL (`.w`), Índices Secundarios, CLI `k-*` y Despliegue `systemd` *(Actual)*
+- **Write-Ahead Log (`db/wal.hpp`):** Diario binario *append-only* (`VORWAL01`, extensión `.w`) con firma FNV-1a de 64 bits y `fdatasync()`, garantizando recuperación automática ante cortes de luz (`SIGKILL`).
+- **Índices Secundarios (`db/index.hpp`):** Búsqueda inversa en $O(1)$ por contenido de celda (`VorIndex`).
+- **CLI Estilo BusyBox (`src/k_cli.cpp`):** Binario único `k-cli` con enlaces simbólicos directos (`k-ping`, `k-stats`, `k-put`, `k-get`, `k-del`, `k-scan`, `k-last`, `k-tables`, `k-keys`, `k-save`).
+- **Despliegue en Producción (`systemd/klibd.service`):** Servicio activo en Raspberry Pi 5 (`Kk`) con `LimitMEMLOCK=infinity` y acceso por grupo `klib`.
 
 ---
 
-## 2. Arquitectura del Cubo Envolvente
+## Próximas Etapas — Apertura de la Capa 3 (Membrana Plasmática)
 
-La geometría lógica del sistema separa el procesamiento seguro en RAM de las vías de entrada/salida hacia el exterior:
+### `v2.2.0` — Puente RESP / Redis (`klib-redis`)
+- **Objetivo:** Permitir que aplicaciones externas ya existentes (como Forgejo, bots o librerías estándar en cualquier lenguaje) utilicen `klibd` como almacén clave-valor cifrado sin modificar su código fuente.
+- **Implementación:** Traductor ligero en C++23 (`src/klib_redis.cpp`) que escucha en `127.0.0.1:6379` y mapea comandos Redis (`PING`, `GET`, `SET`, `DEL`, `EXPIRE`, `KEYS`, `SELECT`) hacia llamadas `VorClient`.
 
-| Capa Geométrica | Módulo en `klib` | Responsabilidad Técnica | Estado |
-| :--- | :--- | :--- | :--- |
-| **Punto Central `(0,0,0)`** | `Nuller` / `destructorSeguro` | Sobrescritura explícita de RAM con ceros antes de liberar memoria. | **Operativo** |
-| **Bipirámide Interior (6 nodos)** | `klib/core` (`VorCore`) | Aduana de validación (`VortexCompatible`), cifrado en RAM y telemetría 3×3. | **Operativo** |
-| **Vórtice Contenedor** | `klib/db` (`VorDB`) | Indexación clave-valor cifrada y empaquetado opaco en reposo. | **Operativo** |
-| **Cubo — Cara Base (`fs`)** | `klib/fs` (`KFileVault`) | Persistencia atómica en archivos `.k` sobre llamadas C POSIX. | **Operativo** |
-| **Cubo — Caras Laterales (`ipc`)** | `klib/ipc` (`bus.hpp`) | Comunicación ultrarrápida entre procesos locales vía *Unix Domain Sockets*. | **Pendiente** |
-| **Cubo — Cara Frontal (`net`)** | `klib/net` (`tunnel.hpp`) | Transporte de flujos binarios cifrados por red TCP/UDP y WebSockets. | **Pendiente** |
+### `v2.3.0` — Puente HTTP / REST Local (`klib-http`)
+- **Objetivo:** Exponer una interfaz HTTP/JSON mínima en `127.0.0.1:8080` para paneles web, *webhooks* y automatizaciones con autenticación por *Bearer Token* verificada contra una bóveda dedicada en `klibd`.
 
----
-
-## 3. Caminos de Evolución para Próximas Sesiones
-
-### Camino 1: Demonio de Sistema `klibd` e IPC (`klib/ipc/bus.hpp`)
-* **Objetivo:** Convertir `klib` en un servicio de fondo persistente en Debian Trixie (`/usr/local/bin/klibd`) que mantenga una o varias instancias de `VorDB` activas en RAM.
-* **Implementación:** Servidor de *Unix Domain Sockets* (`/run/klib.sock`) escrito con llamadas POSIX (`socket`, `bind`, `listen`, `accept`) para que distintos programas locales (CLI, scripts Python, FastAPI) lean y escriban registros en microsegundos sin tocar el disco.
-
-### Camino 2: Consultas Avanzadas y Blindaje de Kernel en `VorDB`
-* **Objetivo:** Ampliar `VorDB` para sustituir motores tradicionales en proyectos propios y endurecer la protección de memoria física.
-* **Implementación:**
-  * Añadir espacios de nombres/tablas (`db.table("usuarios")`), búsqueda por prefijo de clave y series temporales indexadas por `Instant`/`Moment`.
-  * Incorporar `mlock()` y `madvise(..., MADV_DONTDUMP)` en `vorcore.hpp` para impedir que el kernel vuelque páginas cifradas a la memoria *swap* del disco o a volcados *core dump*.
-
-### Camino 3: Pasarela Web y API en Tiempo Real con FastAPI
-* **Objetivo:** Exponer la telemetría de la Raspberry Pi 5 y las operaciones de `VorDB` hacia clientes web o aplicaciones móviles.
-* **Implementación:** Integrar `klib.so` dentro de un backend FastAPI con endpoints REST y *WebSockets* que transmitan snapshots cifrados o estados de la bipirámide en tiempo real.
-
-### Camino 4: Transporte de Red (`klib/net`) y Visualizador en Navegador (`.wasm`)
-* **Objetivo:** Conectar múltiples nodos por red y permitir ejecutar el entorno visual 3D directamente desde cualquier navegador remoto.
-* **Implementación:**
-  * Crear `klib/net/tunnel.hpp` para enviar bloques `VORDB001` por TCP/UDP entre nodos.
-  * Compilar `visualizer3d.cpp` + `vorcore.hpp` a **WebAssembly (`.wasm`)** con Emscripten para renderizar la bipirámide y el cubo envolvente directamente en el dispositivo cliente al abrir la URL.
+### `v2.4.0` — Ecosistema de Aplicaciones Nativas
+- **Gestor de Contraseñas:** Utilidad local sobre bóveda aislada `passwords.k` con generación criptográfica de claves.
+- **Conectores de Bots (Discord / Telegram):** Persistencia de sesiones y configuración mediante `klib.VorClient`.
+- **Observabilidad del Sistema:** Panel web de telemetría consumiendo instantáneas `Moment` y métricas de páginas de `klibd`.

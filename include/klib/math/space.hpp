@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <ostream>
 
 #include "../core/traits.hpp"
 
@@ -244,5 +245,23 @@ struct VortexTraits<SpacetimePoint<N>> {
         return p;
     }
 };
+
+inline std::ostream& operator<<(std::ostream& os, const Real& x) {
+    return os << x.toString();
+}
+
+template <std::size_t N>
+inline std::ostream& operator<<(std::ostream& os, const R<N>& v) {
+    return os << v.toString();
+}
+
+inline std::ostream& operator<<(std::ostream& os, const Tau& tau) {
+    return os << tau.toString();
+}
+
+template <std::size_t N>
+inline std::ostream& operator<<(std::ostream& os, const SpacetimePoint<N>& p) {
+    return os << p.toString();
+}
 
 } // namespace klib

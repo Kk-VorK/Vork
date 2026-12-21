@@ -1,0 +1,18 @@
+[Unit]
+Description=klib-redis - Puente RESP/Redis hacia klibd (Capa 3)
+After=klibd.service
+Requires=klibd.service
+
+[Service]
+Type=simple
+User=kvrvkhvn
+Group=klib
+ExecStart=/usr/local/bin/klib-redis --host 127.0.0.1 --port 6379 --socket /run/klibd/vortex.sock --vault redis
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 #pragma once
 #include "klib/sys/instant.hpp"
 #include "klib/sys/hardware.hpp"
-#include "klib/core/traits.hpp" // <-- Ruta completa desde include/
+#include "klib/core/traits.hpp"
 #include <cstring>
 #include <format>
 #include <string>
@@ -21,7 +21,6 @@ private:
     std::string uptime_;
 
 public:
-    // 1. OBLIGATORIO para cumplir std::default_initializable en VortexCompatible
     Moment() : timestamp_(Instant::now("empty")) {}
 
     Moment(Instant ts, double temp, int freq, MemoryInfo mem, double load, DiskInfo disk, std::string up)
@@ -64,12 +63,11 @@ public:
 };
 
 // ============================================================================
-// Especialización de VortexTraits para Moment (serializa todos los campos)
+// Especialización de VortexTraits para Moment (datos crudos + formato al salir)
 // ============================================================================
 template <>
 struct VortexTraits<Moment> {
     static bool validar(const Moment& m) {
-        // Aduana: rechaza telemetría corrupta (temperaturas imposibles o RAM total 0)
         return m.cpuTemp() > -50.0 && m.cpuTemp() < 150.0 && m.memory().total_mb > 0;
     }
 
@@ -92,14 +90,20 @@ struct VortexTraits<Moment> {
             }
         };
 
-        // Guardamos todos los valores numéricos y strings
+        const auto& ts = m.timestamp();
         appendPod(m.cpuTemp());
         appendPod(m.cpuFreqMhz());
         appendPod(m.memory());
         appendPod(m.load1m());
         appendPod(m.disk());
+        appendPod(ts.seconds());
+        appendPod(ts.minutes());
+        appendPod(ts.hours());
+        appendPod(ts.day());
+        appendPod(ts.month());
+        appendPod(ts.year());
         appendStr(m.uptime());
-        appendStr(m.timestamp().toString());
+        appendStr(ts.label());
 
         return buf;
     }
@@ -123,17 +127,21 @@ struct VortexTraits<Moment> {
         };
 
         double temp = 0.0, load = 0.0;
-        int freq = 0;
+        int freq = 0, sec = 0, min = 0, hour = 0, day = 1, mon = 1, year = 1970;
         MemoryInfo mem{};
         DiskInfo disk{};
         std::string uptime, ts_label;
 
         if (!readPod(temp) || !readPod(freq) || !readPod(mem) ||
-            !readPod(load) || !readPod(disk) || !readStr(uptime) || !readStr(ts_label)) {
+            !readPod(load) || !readPod(disk) ||
+            !readPod(sec) || !readPod(min) || !readPod(hour) ||
+            !readPod(day) || !readPod(mon) || !readPod(year) ||
+            !readStr(uptime) || !readStr(ts_label)) {
             return Moment{};
         }
 
-        return Moment(Instant::now(ts_label), temp, freq, mem, load, disk, uptime);
+        return Moment(Instant(sec, min, hour, day, mon, year, std::move(ts_label)),
+                      temp, freq, mem, load, disk, std::move(uptime));
     }
 };
 

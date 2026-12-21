@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(klib VERSION 2.2.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.25)
+project(klib VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,66 +8,59 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
+add_compile_options(-O3 -march=native -Wall -Wextra -Wpedantic)
 
-add_compile_options(-Wall -Wextra -Wpedantic)
+find_package(Threads REQUIRED)
+find_package(Eigen3 3.4 REQUIRED NO_MODULE)
+find_package(Python3 3.13 COMPONENTS Interpreter Development REQUIRED)
+find_package(pybind11 CONFIG REQUIRED)
 
-# 1. Librería Core C++23 (Header-Only)
+# Cabeceras de la Célula Eucariota (Capa 1 y Capa 2)
 add_library(klib_headers INTERFACE)
 target_include_directories(klib_headers INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(klib_headers INTERFACE
+    Eigen3::Eigen
 )
 
-# 2. Demonio residente klibd (Capa 2: Membrana Nuclear)
+# ==============================================================================
+# CAPA 2: Membrana Nuclear (Demonio IPC y CLI multicall)
+# ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klibd.cpp")
-    find_package(Threads REQUIRED)
     add_executable(klibd src/klibd.cpp)
     target_link_libraries(klibd PRIVATE klib_headers Threads::Threads)
 endif()
 
-# 3. CLI de administracion estilo BusyBox: k-cli + alias k-*
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/k_cli.cpp")
     add_executable(k-cli src/k_cli.cpp)
-    target_link_libraries(k-cli PRIVATE klib_headers)
-
-    set(KLIB_CLI_ALIASES
-        k-ping k-stats k-tables k-keys k-put k-get k-del k-scan k-last k-save
-    )
-    foreach(ALIAS_NAME ${KLIB_CLI_ALIASES})
-        add_custom_command(TARGET k-cli POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E create_symlink
-                "$<TARGET_FILE_NAME:k-cli>"
-                "${CMAKE_CURRENT_BINARY_DIR}/${ALIAS_NAME}"
-            COMMENT "Creando alias CLI: ${ALIAS_NAME} -> k-cli"
-        )
-    endforeach()
+    target_link_libraries(k-cli PRIVATE klib_headers Threads::Threads)
 endif()
 
-# 4. Puente RESP / Redis: klib-redis (Capa 3: Membrana Plasmatica)
+# ==============================================================================
+# CAPA 3: Membrana Plasmática (Puentes externos RESP y HTTP/REST)
+# ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klib_redis.cpp")
-    find_package(Threads REQUIRED)
     add_executable(klib-redis src/klib_redis.cpp)
     target_link_libraries(klib-redis PRIVATE klib_headers Threads::Threads)
 endif()
 
-# 5. Bindings de Python (pybind11)
-find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
-find_package(pybind11 CONFIG QUIET)
-find_package(Eigen3 REQUIRED)
-
-if(pybind11_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/py/module.cpp")
-    pybind11_add_module(klib
-        py/module.cpp
-        py/math.cpp
-        py/sys.cpp
-        py/core.cpp
-    )
-    target_link_libraries(klib PRIVATE klib_headers Eigen3::Eigen)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klib_http.cpp")
+    add_executable(klib-http src/klib_http.cpp)
+    target_link_libraries(klib-http PRIVATE klib_headers Threads::Threads)
 endif()
 
-# 6. Visor 3D opcional (Raylib)
-find_package(raylib QUIET)
-if(raylib_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/visor_vorcore.cpp")
-    add_executable(visor_vorcore examples/visor_vorcore.cpp)
-    target_link_libraries(visor_vorcore PRIVATE klib_headers raylib)
+# ==============================================================================
+# BINDINGS PYTHON 3.13 (Única instancia del módulo)
+# ==============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/python_bindings.cpp")
+    pybind11_add_module(klib MODULE src/python_bindings.cpp)
+    target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
 endif()
+
+# ==============================================================================
+# INSTALACIÓN DE BINARIOS
+# ==============================================================================
+install(TARGETS klibd k-cli klib-redis klib-http
+    RUNTIME DESTINATION /usr/local/bin
+)

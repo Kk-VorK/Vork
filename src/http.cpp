@@ -1,6 +1,6 @@
 // src/klib_http.cpp
-// Capa 3 (Membrana Plasmática) - Puente REST/JSON HTTP sobre klibd (IPC KIPC0001)
-// Compilación: C++23 puro (cero dependencias externas) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
+// Versión: v2.4.0 — Membrana Plasmática REST/JSON + Panel Web de Observabilidad
+// C++23 puro (cero dependencias externas) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -9,11 +9,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -30,6 +32,8 @@
 
 #include "klib/ipc/client.hpp"
 #include "klib/ipc/protocol.hpp"
+#include "klib/math/space.hpp"
+#include "klib/sys/moment.hpp"
 
 namespace {
 
@@ -111,7 +115,9 @@ std::string json_escape(std::string_view s) {
     return out;
 }
 
-// VorCelda: 0=int64_t, 1=double, 2=bool, 3=std::string, 4=R3 (klib::R<3>), 5=Moment, 6=std::vector<uint8_t>
+// ============================================================================
+// Serialización y Deserialización Nativa de VorCelda (incluye R3 y Moment)
+// ============================================================================
 std::string celda_to_json_value(const klib::VorCelda& celda) {
     return std::visit([](const auto& v) -> std::string {
         using T = std::decay_t<decltype(v)>;
@@ -123,6 +129,27 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
             return oss.str();
         } else if constexpr (std::is_same_v<T, std::string>) {
             return "\"" + json_escape(v) + "\"";
+        } else if constexpr (std::is_same_v<T, klib::R3>) {
+            std::ostringstream oss;
+            oss << "[" << v.x().value() << "," << v.y().value() << "," << v.z().value() << "]";
+            return oss.str();
+        } else if constexpr (std::is_same_v<T, klib::Moment>) {
+            std::ostringstream oss;
+            oss << "{"
+                << "\"label\":\"" << json_escape(v.timestamp().label()) << "\","
+                << "\"timestamp\":\"" << json_escape(v.timestamp().toString()) << "\","
+                << "\"cpu_temp_c\":" << v.cpuTemp() << ","
+                << "\"cpu_freq_mhz\":" << v.cpuFreqMhz() << ","
+                << "\"load_1m\":" << v.load1m() << ","
+                << "\"mem_used_mb\":" << v.memory().used_mb << ","
+                << "\"mem_total_mb\":" << v.memory().total_mb << ","
+                << "\"mem_percent\":" << v.memory().usage_percent << ","
+                << "\"disk_used_gb\":" << v.disk().used_gb << ","
+                << "\"disk_total_gb\":" << v.disk().total_gb << ","
+                << "\"disk_percent\":" << v.disk().usage_percent << ","
+                << "\"uptime\":\"" << json_escape(v.uptime()) << "\""
+                << "}";
+            return oss.str();
         } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
             static constexpr char hex[] = "0123456789abcdef";
             std::string h;
@@ -135,10 +162,7 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
             h += "\"";
             return h;
         } else {
-            // R3 (klib::R<3>) y klib::Moment
-            std::ostringstream oss;
-            oss << v;
-            return "\"" + json_escape(oss.str()) + "\"";
+            return "null";
         }
     }, celda);
 }
@@ -156,14 +180,79 @@ std::string celda_tipo_nombre(const klib::VorCelda& celda) {
     }
 }
 
-klib::VorCelda json_to_celda(std::string_view raw_val, std::string_view type_hint) {
+std::optional<klib::R3> parse_r3_array(std::string_view raw) {
+    std::string s = trim(raw);
+    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+        s = s.substr(1, s.size() - 2);
+    }
+    std::array<double, 3> coords{0.0, 0.0, 0.0};
+    size_t idx = 0;
+    size_t start = 0;
+    while (start < s.size() && idx < 3) {
+        size_t comma = s.find(',', start);
+        if (comma == std::string::npos) comma = s.size();
+        std::string token = trim(std::string_view(s).substr(start, comma - start));
+        if (token.empty()) return std::nullopt;
+        char* endp = nullptr;
+        double val = std::strtod(token.c_str(), &endp);
+        if (endp == token.c_str()) return std::nullopt;
+        coords[idx++] = val;
+        start = comma + 1;
+    }
+    if (idx != 3) return std::nullopt;
+    klib::R3 vec(coords[0], coords[1], coords[2]);
+    if (!klib::VortexTraits<klib::R3>::validar(vec)) return std::nullopt;
+    return vec;
+}
+
+std::optional<std::vector<uint8_t>> parse_hex_bytes(std::string_view raw) {
+    std::string s = trim(raw);
+    if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) {
+        s = s.substr(2);
+    }
+    if (s.size() % 2 != 0) return std::nullopt;
+    std::vector<uint8_t> out;
+    out.reserve(s.size() / 2);
+    for (size_t i = 0; i < s.size(); i += 2) {
+        char hex[3] = {s[i], s[i + 1], '\0'};
+        char* endp = nullptr;
+        long v = std::strtol(hex, &endp, 16);
+        if (endp != hex + 2) return std::nullopt;
+        out.push_back(static_cast<uint8_t>(v));
+    }
+    return out;
+}
+
+std::optional<klib::VorCelda> json_to_celda(std::string_view raw_val, std::string_view type_hint) {
     if (type_hint == "int" || type_hint == "i64") {
-        return klib::VorCelda{static_cast<int64_t>(std::strtoll(std::string(raw_val).c_str(), nullptr, 10))};
+        char* endp = nullptr;
+        std::string s = trim(raw_val);
+        long long v = std::strtoll(s.c_str(), &endp, 10);
+        if (endp == s.c_str()) return std::nullopt;
+        return klib::VorCelda{static_cast<int64_t>(v)};
     } else if (type_hint == "float" || type_hint == "double" || type_hint == "f64") {
-        return klib::VorCelda{std::strtod(std::string(raw_val).c_str(), nullptr)};
+        char* endp = nullptr;
+        std::string s = trim(raw_val);
+        double v = std::strtod(s.c_str(), &endp);
+        if (endp == s.c_str()) return std::nullopt;
+        return klib::VorCelda{v};
     } else if (type_hint == "bool") {
         std::string lw = to_lower(trim(raw_val));
         return klib::VorCelda{lw == "true" || lw == "1"};
+    } else if (type_hint == "r3") {
+        auto vec = parse_r3_array(raw_val);
+        if (!vec.has_value()) return std::nullopt;
+        return klib::VorCelda{*vec};
+    } else if (type_hint == "moment") {
+        std::string lbl = trim(raw_val);
+        if (lbl.empty() || lbl == "now" || lbl == "auto") lbl = "http_snapshot";
+        klib::Moment m = klib::Moment::capture(lbl);
+        if (!klib::VortexTraits<klib::Moment>::validar(m)) return std::nullopt;
+        return klib::VorCelda{std::move(m)};
+    } else if (type_hint == "bytes" || type_hint == "hex") {
+        auto bytes = parse_hex_bytes(raw_val);
+        if (!bytes.has_value()) return std::nullopt;
+        return klib::VorCelda{std::move(*bytes)};
     }
     return klib::VorCelda{std::string(raw_val)};
 }
@@ -190,7 +279,8 @@ std::string url_decode(std::string_view encoded) {
     return out;
 }
 
-std::optional<std::string> extract_json_string(std::string_view json, std::string_view key) {
+// Extrae cualquier valor JSON asociado a "key" (string, número, bool, array [...] u objeto {...})
+std::optional<std::string> extract_json_value_raw(std::string_view json, std::string_view key) {
     std::string pattern = "\"" + std::string(key) + "\"";
     size_t pos = json.find(pattern);
     if (pos == std::string_view::npos) return std::nullopt;
@@ -202,44 +292,68 @@ std::optional<std::string> extract_json_string(std::string_view json, std::strin
     }
     if (pos >= json.size()) return std::nullopt;
 
-    if (json[pos] != '"') {
-        size_t end = pos;
-        while (end < json.size() && json[end] != ',' && json[end] != '}' &&
-               !std::isspace(static_cast<unsigned char>(json[end]))) {
-            ++end;
-        }
-        if (end > pos) {
-            return std::string(json.substr(pos, end - pos));
+    // Caso 1: Cadena entre comillas
+    if (json[pos] == '"') {
+        std::string result;
+        for (size_t i = pos + 1; i < json.size(); ++i) {
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                char next = json[++i];
+                switch (next) {
+                    case '"':  result.push_back('"'); break;
+                    case '\\': result.push_back('\\'); break;
+                    case '/':  result.push_back('/'); break;
+                    case 'b':  result.push_back('\b'); break;
+                    case 'f':  result.push_back('\f'); break;
+                    case 'n':  result.push_back('\n'); break;
+                    case 'r':  result.push_back('\r'); break;
+                    case 't':  result.push_back('\t'); break;
+                    default:   result.push_back(next); break;
+                }
+            } else if (json[i] == '"') {
+                return result;
+            } else {
+                result.push_back(json[i]);
+            }
         }
         return std::nullopt;
     }
 
-    std::string result;
-    for (size_t i = pos + 1; i < json.size(); ++i) {
-        if (json[i] == '\\' && i + 1 < json.size()) {
-            char next = json[++i];
-            switch (next) {
-                case '"':  result.push_back('"'); break;
-                case '\\': result.push_back('\\'); break;
-                case '/':  result.push_back('/'); break;
-                case 'b':  result.push_back('\b'); break;
-                case 'f':  result.push_back('\f'); break;
-                case 'n':  result.push_back('\n'); break;
-                case 'r':  result.push_back('\r'); break;
-                case 't':  result.push_back('\t'); break;
-                default:   result.push_back(next); break;
+    // Caso 2: Array [...] u Objeto {...}
+    if (json[pos] == '[' || json[pos] == '{') {
+        char open_ch = json[pos];
+        char close_ch = (open_ch == '[') ? ']' : '}';
+        int depth = 0;
+        bool in_str = false;
+        for (size_t i = pos; i < json.size(); ++i) {
+            if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) {
+                in_str = !in_str;
+            } else if (!in_str) {
+                if (json[i] == open_ch) ++depth;
+                else if (json[i] == close_ch) {
+                    --depth;
+                    if (depth == 0) {
+                        return std::string(json.substr(pos, i - pos + 1));
+                    }
+                }
             }
-        } else if (json[i] == '"') {
-            return result;
-        } else {
-            result.push_back(json[i]);
         }
+        return std::nullopt;
+    }
+
+    // Caso 3: Número, booleano o null
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+           !std::isspace(static_cast<unsigned char>(json[end]))) {
+        ++end;
+    }
+    if (end > pos) {
+        return std::string(json.substr(pos, end - pos));
     }
     return std::nullopt;
 }
 
 std::optional<int64_t> extract_json_int(std::string_view json, std::string_view key) {
-    auto raw = extract_json_string(json, key);
+    auto raw = extract_json_value_raw(json, key);
     if (!raw.has_value() || raw->empty()) return std::nullopt;
     char* endp = nullptr;
     long long v = std::strtoll(raw->c_str(), &endp, 10);
@@ -279,6 +393,229 @@ std::map<std::string, std::string> parse_query(std::string_view query) {
     return params;
 }
 
+// ============================================================================
+// Panel Web Embebido de Observabilidad (HTML/CSS/JS Autocontenido)
+// ============================================================================
+constexpr std::string_view DASHBOARD_HTML = R"HTML(<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>klib v2.4.0 — Panel de Observabilidad Celular</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1f2937;
+    --text: #f3f4f6; --muted: #9ca3af; --accent: #0ea5e9;
+    --ok: #10b981; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+  .container { max-width: 1120px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+  h1 { font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
+  .badge { background: rgba(14,165,233,0.15); color: var(--accent); border: 1px solid rgba(14,165,233,0.4); padding: 3px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 600; }
+  .auth-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select, button { background: #1e293b; color: var(--text); border: 1px solid #334155; padding: 7px 11px; border-radius: 6px; font-size: 0.85rem; }
+  input:focus, select:focus { outline: none; border-color: var(--accent); }
+  button { cursor: pointer; background: var(--accent); color: #0b1120; font-weight: 600; border: none; }
+  button:hover { opacity: 0.9; }
+  button.sec { background: #334155; color: var(--text); }
+  button.danger { background: rgba(239,68,68,0.2); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card h3 { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; margin-bottom: 6px; }
+  .card .val { font-size: 1.45rem; font-weight: 700; font-family: ui-monospace, monospace; }
+  .card .sub { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
+  .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px; }
+  .form-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  th { text-align: left; color: var(--muted); border-bottom: 1px solid var(--border); padding: 8px; font-weight: 600; }
+  td { padding: 8px; border-bottom: 1px solid #1e293b; font-family: ui-monospace, monospace; word-break: break-all; }
+  .pill { padding: 2px 6px; border-radius: 4px; font-size: 0.74rem; background: #1e293b; color: #38bdf8; }
+  #status-msg { font-size: 0.82rem; color: var(--muted); margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>klib <span class="badge">v2.4.0 &bull; Membrana Plasmática</span></h1>
+    </div>
+    <div class="auth-bar">
+      <input type="password" id="token" placeholder="Bearer Token (/etc/klibd/http.token)" size="34">
+      <input type="text" id="vault" value="default" placeholder="Bóveda" size="12">
+      <button onclick="connect()">Conectar</button>
+      <button class="sec" onclick="saveVault()">Volcar .k</button>
+    </div>
+  </header>
+
+  <div id="status-msg">Introduce el token Bearer para consultar la telemetría de <code>klibd</code> y explorar bóvedas.</div>
+
+  <div class="grid">
+    <div class="card"><h3>Página Kernel ARM64</h3><div class="val" id="m-page">—</div><div class="sub">Alineación memguard</div></div>
+    <div class="card"><h3>Bloques mlock / NoDump</h3><div class="val" id="m-mlock">—</div><div class="sub" id="m-deg">Degradaciones: —</div></div>
+    <div class="card"><h3>CPU &amp; Frecuencia RPi 5</h3><div class="val" id="m-cpu">—</div><div class="sub" id="m-load">Load 1m: —</div></div>
+    <div class="card"><h3>RAM &amp; Disco Raíz</h3><div class="val" id="m-ram">—</div><div class="sub" id="m-disk">Disco: —</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Explorador Multi-Tabla y Celdas Tipadas</h2>
+      <div class="form-row" style="margin:0">
+        <select id="table-select" onchange="loadKeys()"></select>
+        <input type="text" id="new-table" placeholder="Nueva tabla..." size="14">
+        <button class="sec" onclick="createTable()">+ Tabla</button>
+        <button class="sec" onclick="captureMoment()">Capturar Moment</button>
+      </div>
+    </div>
+
+    <div class="form-row">
+      <input type="text" id="kv-key" placeholder="Clave (ej. vector_pos)" size="18">
+      <select id="kv-type">
+        <option value="string">string</option>
+        <option value="i64">i64 (int)</option>
+        <option value="f64">f64 (float)</option>
+        <option value="bool">bool</option>
+        <option value="r3">r3 ([x,y,z])</option>
+        <option value="moment">moment (snapshot)</option>
+        <option value="bytes">bytes (0xhex)</option>
+      </select>
+      <input type="text" id="kv-val" placeholder='Valor (ej. [1.5, -2.0, 9.8] o "now")' size="30">
+      <button onclick="putKey()">Guardar Celda</button>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>Clave</th><th>Tipo</th><th>Valor Serializado</th><th>Timestamp (ns)</th><th>Acción</th></tr>
+      </thead>
+      <tbody id="kv-tbody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+$('token').value = localStorage.getItem('klib_token') || '';
+$('vault').value = localStorage.getItem('klib_vault') || 'default';
+
+async function api(path, opts = {}) {
+  const tok = $('token').value.trim();
+  const vault = $('vault').value.trim() || 'default';
+  localStorage.setItem('klib_token', tok);
+  localStorage.setItem('klib_vault', vault);
+  const sep = path.includes('?') ? '&' : '?';
+  const res = await fetch(`${path}${sep}vault=${encodeURIComponent(vault)}`, {
+    ...opts,
+    headers: { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json', ...(opts.headers || {}) }
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+async function connect() {
+  try {
+    const [stats, hw, tbls] = await Promise.all([
+      api('/v1/stats'),
+      api('/v1/hardware'),
+      api('/v1/tables')
+    ]);
+    $('m-page').textContent = `${stats.tamano_pagina_bytes} B`;
+    $('m-mlock').textContent = `${stats.bloques_anclados_mlock} / ${stats.bloques_excluidos_dump}`;
+    $('m-deg').textContent = `Degradaciones: ${stats.degradaciones_mlock} | Registros: ${stats.total_records}`;
+    const m = hw.moment;
+    $('m-cpu').textContent = `${m.cpu_temp_c.toFixed(1)} °C`;
+    $('m-load').textContent = `${m.cpu_freq_mhz} MHz | Load: ${m.load_1m.toFixed(2)}`;
+    $('m-ram').textContent = `${m.mem_used_mb}/${m.mem_total_mb} MB`;
+    $('m-disk').textContent = `Disco: ${m.disk_used_gb.toFixed(1)}/${m.disk_total_gb.toFixed(1)} GB (${m.disk_percent.toFixed(0)}%)`;
+
+    const sel = $('table-select');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const list = tbls.tables.length ? tbls.tables : ['default'];
+    list.forEach(t => {
+      const opt = document.createElement('option');
+      opt.value = t; opt.textContent = t;
+      sel.appendChild(opt);
+    });
+    if (list.includes(prev)) sel.value = prev;
+    $('status-msg').textContent = `Conectado a bóveda "${$('vault').value}" — Uptime: ${m.uptime}`;
+    await loadKeys();
+  } catch (e) {
+    $('status-msg').textContent = `Error: ${e.message}`;
+  }
+}
+
+async function loadKeys() {
+  const table = $('table-select').value || 'default';
+  try {
+    const data = await api(`/v1/kv/${encodeURIComponent(table)}?limit=100`);
+    const tbody = $('kv-tbody');
+    tbody.innerHTML = '';
+    data.items.forEach(it => {
+      const tr = document.createElement('tr');
+      const valStr = typeof it.value === 'object' ? JSON.stringify(it.value) : String(it.value);
+      tr.innerHTML = `<td>${it.key}</td><td><span class="pill">${it.type}</span></td><td>${valStr}</td><td>${it.timestamp_ns}</td>
+        <td><button class="danger" onclick="delKey('${it.key}')">Borrar</button></td>`;
+      tbody.appendChild(tr);
+    });
+  } catch (e) {
+    $('status-msg').textContent = `Error cargando claves: ${e.message}`;
+  }
+}
+
+async function createTable() {
+  const name = $('new-table').value.trim();
+  if (!name) return;
+  await api(`/v1/tables/${encodeURIComponent(name)}`, { method: 'POST' });
+  $('new-table').value = '';
+  await connect();
+  $('table-select').value = name;
+  await loadKeys();
+}
+
+async function putKey() {
+  const table = $('table-select').value || 'default';
+  const key = $('kv-key').value.trim();
+  const type = $('kv-type').value;
+  let value = $('kv-val').value;
+  if (!key) return;
+  const body = (type === 'r3' && value.trim().startsWith('['))
+    ? `{"type":"r3","value":${value}}`
+    : JSON.stringify({ type, value });
+  await api(`/v1/kv/${encodeURIComponent(table)}/${encodeURIComponent(key)}`, { method: 'PUT', body });
+  $('kv-key').value = '';
+  await connect();
+}
+
+async function captureMoment() {
+  const table = $('table-select').value || 'default';
+  const key = `moment_${Date.now()}`;
+  await api(`/v1/kv/${encodeURIComponent(table)}/${key}`, {
+    method: 'PUT',
+    body: JSON.stringify({ type: 'moment', value: 'panel_ui' })
+  });
+  await connect();
+}
+
+async function delKey(key) {
+  const table = $('table-select').value || 'default';
+  await api(`/v1/kv/${encodeURIComponent(table)}/${encodeURIComponent(key)}`, { method: 'DELETE' });
+  await connect();
+}
+
+async function saveVault() {
+  const res = await api('/v1/save', { method: 'POST' });
+  $('status-msg').textContent = `Volcado atómico completado en bóveda "${res.vault}".`;
+}
+
+if ($('token').value) connect();
+</script>
+</body>
+</html>
+)HTML";
+
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -290,14 +627,15 @@ struct HttpRequest {
 struct HttpResponse {
     int status = 200;
     std::string status_text = "OK";
+    std::string content_type = "application/json; charset=utf-8";
     std::string body = "{}";
 
     std::string serialize() const {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-            << "Content-Type: application/json; charset=utf-8\r\n"
+            << "Content-Type: " << content_type << "\r\n"
             << "Content-Length: " << body.size() << "\r\n"
-            << "Server: klib-http/2.3.0\r\n"
+            << "Server: klib-http/2.4.0\r\n"
             << "X-Content-Type-Options: nosniff\r\n"
             << "Connection: close\r\n\r\n"
             << body;
@@ -368,7 +706,7 @@ public:
             return 1;
         }
 
-        std::cout << "[klib-http] Membrana Plasmática REST/JSON activa en http://"
+        std::cout << "[klib-http] v2.4.0 Membrana Plasmática REST/JSON + UI activa en http://"
                   << host_ << ":" << port_ << " -> IPC(" << socket_path_ << ")\n";
 
         while (g_running.load(std::memory_order_acquire)) {
@@ -411,7 +749,7 @@ private:
             if (n <= 0) break;
             raw.append(buf, static_cast<size_t>(n));
             if (raw.size() > 1024 * 1024) {
-                send_response(client_fd, {413, "Payload Too Large", R"({"ok":false,"error":"payload_too_large"})"});
+                send_response(client_fd, {413, "Payload Too Large", "application/json", R"({"ok":false,"error":"payload_too_large"})"});
                 ::close(client_fd);
                 return;
             }
@@ -434,14 +772,14 @@ private:
         }
 
         if (header_end == std::string::npos) {
-            send_response(client_fd, {400, "Bad Request", R"({"ok":false,"error":"malformed_http"})"});
+            send_response(client_fd, {400, "Bad Request", "application/json", R"({"ok":false,"error":"malformed_http"})"});
             ::close(client_fd);
             return;
         }
 
         HttpRequest req;
         if (!parse_request(raw, header_end, content_length, req)) {
-            send_response(client_fd, {400, "Bad Request", R"({"ok":false,"error":"invalid_request_line"})"});
+            send_response(client_fd, {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_request_line"})"});
             ::close(client_fd);
             return;
         }
@@ -513,8 +851,13 @@ private:
     }
 
     HttpResponse route_request(const HttpRequest& req) {
+        // Panel Web Embebido (estático, los datos se cargan vía API autenticada con Bearer)
+        if (req.method == "GET" && (req.path == "/" || req.path == "/ui")) {
+            return {200, "OK", "text/html; charset=utf-8", std::string(DASHBOARD_HTML)};
+        }
+
         if (!is_authorized(req)) {
-            return {401, "Unauthorized", R"({"ok":false,"error":"unauthorized"})"};
+            return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
         }
 
         std::string vault = "default";
@@ -525,7 +868,7 @@ private:
         }
 
         if (!klib::ipc::nombreBovedaValido(vault)) {
-            return {400, "Bad Request", R"({"ok":false,"error":"invalid_vault_name"})"};
+            return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
         }
 
         klib::ipc::VorClient client(vault, socket_path_);
@@ -534,16 +877,16 @@ private:
         // GET /v1/health
         if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "health") {
             bool alive = client.ping();
-            return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable",
+            return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"klib-http\",\"version\":\"2.3.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"klib-http\",\"version\":\"2.4.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats
         if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "stats") {
             klib::ipc::TelemetriaRemota tel{};
             if (!client.telemetria(tel)) {
-                return {502, "Bad Gateway", R"({"ok":false,"error":"ipc_telemetry_failed"})"};
+                return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"ipc_telemetry_failed"})"};
             }
             std::ostringstream oss;
             oss << "{\"ok\":true,\"vault\":\"" << json_escape(vault) << "\","
@@ -553,16 +896,23 @@ private:
                 << "\"degradaciones_mlock\":" << tel.degradaciones_mlock << ","
                 << "\"bovedas_activas\":" << tel.bovedas_activas << ","
                 << "\"total_records\":" << client.totalRecords() << "}";
-            return {200, "OK", oss.str()};
+            return {200, "OK", "application/json", oss.str()};
+        }
+
+        // GET /v1/hardware -> Instantánea Moment en tiempo real de la Raspberry Pi 5
+        if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "hardware") {
+            klib::Moment snap = klib::Moment::capture("live_telemetry");
+            klib::VorCelda celda{snap};
+            return {200, "OK", "application/json",
+                    "{\"ok\":true,\"moment\":" + celda_to_json_value(celda) + "}"};
         }
 
         // POST /v1/save
         if (req.method == "POST" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "save") {
-            bool ok = client.saveNow();
-            if (!ok) {
-                return {502, "Bad Gateway", R"({"ok":false,"error":"save_failed"})"};
+            if (!client.saveNow()) {
+                return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"save_failed"})"};
             }
-            return {200, "OK", "{\"ok\":true,\"saved\":true,\"vault\":\"" + json_escape(vault) + "\"}"};
+            return {200, "OK", "application/json", "{\"ok\":true,\"saved\":true,\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/tables
@@ -575,7 +925,7 @@ private:
                 oss << "\"" << json_escape(tbls[i]) << "\"";
             }
             oss << "]}";
-            return {200, "OK", oss.str()};
+            return {200, "OK", "application/json", oss.str()};
         }
 
         // POST /v1/tables/{table} | DELETE /v1/tables/{table}
@@ -583,32 +933,32 @@ private:
             const std::string& table = parts[2];
             if (req.method == "POST") {
                 bool ok = client.createTable(table);
-                return {ok ? 201 : 400, ok ? "Created" : "Bad Request",
+                return {ok ? 201 : 400, ok ? "Created" : "Bad Request", "application/json",
                         std::string("{\"ok\":") + (ok ? "true" : "false") +
                         ",\"table\":\"" + json_escape(table) + "\"}"};
             }
             if (req.method == "DELETE") {
                 bool ok = client.dropTable(table);
-                return {ok ? 200 : 404, ok ? "OK" : "Not Found",
+                return {ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                         std::string("{\"ok\":") + (ok ? "true" : "false") +
                         ",\"dropped\":\"" + json_escape(table) + "\"}"};
             }
         }
 
-        // POST /v1/kv/{table}/purge -> purgarAnterioresA(table, before_ns)
+        // POST /v1/kv/{table}/purge
         if (req.method == "POST" && parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv" && parts[3] == "purge") {
             const std::string& table = parts[2];
             auto before_ns = extract_json_int(req.body, "before_ns");
             if (!before_ns.has_value()) {
-                return {400, "Bad Request", R"({"ok":false,"error":"missing_before_ns"})"};
+                return {400, "Bad Request", "application/json", R"({"ok":false,"error":"missing_before_ns"})"};
             }
             std::size_t purged = client.purgarAnterioresA(table, *before_ns);
-            return {200, "OK",
+            return {200, "OK", "application/json",
                     "{\"ok\":true,\"table\":\"" + json_escape(table) +
                     "\",\"purged\":" + std::to_string(purged) + "}"};
         }
 
-        // GET /v1/kv/{table} -> scanPrefix / scanRange / ultimosN
+        // GET /v1/kv/{table}
         if (req.method == "GET" && parts.size() == 3 && parts[0] == "v1" && parts[1] == "kv") {
             const std::string& table = parts[2];
             std::size_t limit = 0;
@@ -639,10 +989,10 @@ private:
                     << "\"timestamp_ns\":" << items[i].timestamp_ns << "}";
             }
             oss << "]}";
-            return {200, "OK", oss.str()};
+            return {200, "OK", "application/json", oss.str()};
         }
 
-        // /v1/kv/{table}/{key} -> GET, PUT, POST, DELETE
+        // /v1/kv/{table}/{key}
         if (parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv") {
             const std::string& table = parts[2];
             const std::string& key = parts[3];
@@ -650,9 +1000,9 @@ private:
             if (req.method == "GET") {
                 klib::VorCelda salida{};
                 if (!client.get(table, key, salida)) {
-                    return {404, "Not Found", R"({"ok":false,"error":"key_not_found"})"};
+                    return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
                 }
-                return {200, "OK",
+                return {200, "OK", "application/json",
                         "{\"ok\":true,\"table\":\"" + json_escape(table) +
                         "\",\"key\":\"" + json_escape(key) +
                         "\",\"type\":\"" + celda_tipo_nombre(salida) +
@@ -660,37 +1010,45 @@ private:
             }
 
             if (req.method == "PUT" || req.method == "POST") {
-                auto val = extract_json_string(req.body, "value");
+                std::string type_hint = extract_json_value_raw(req.body, "type").value_or("string");
+                auto val = extract_json_value_raw(req.body, "value");
+
                 if (!val.has_value()) {
-                    if (!req.body.empty() && req.body.front() != '{') {
+                    if (type_hint == "moment") {
+                        val = "http_snapshot";
+                    } else if (!req.body.empty() && req.body.front() != '{') {
                         val = req.body;
                     } else {
-                        return {400, "Bad Request", R"({"ok":false,"error":"missing_value_field"})"};
+                        return {400, "Bad Request", "application/json", R"({"ok":false,"error":"missing_value_field"})"};
                     }
                 }
-                std::string type_hint = extract_json_string(req.body, "type").value_or("string");
-                klib::VorCelda celda = json_to_celda(*val, type_hint);
 
-                if (!client.put(table, key, celda)) {
-                    return {502, "Bad Gateway", R"({"ok":false,"error":"put_failed"})"};
+                auto celda = json_to_celda(*val, type_hint);
+                if (!celda.has_value()) {
+                    return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_value_for_type"})"};
                 }
-                return {200, "OK",
+
+                if (!client.put(table, key, *celda)) {
+                    return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"put_failed"})"};
+                }
+                return {200, "OK", "application/json",
                         "{\"ok\":true,\"table\":\"" + json_escape(table) +
                         "\",\"key\":\"" + json_escape(key) +
-                        "\",\"type\":\"" + celda_tipo_nombre(celda) + "\"}"};
+                        "\",\"type\":\"" + celda_tipo_nombre(*celda) +
+                        "\",\"value\":" + celda_to_json_value(*celda) + "}"};
             }
 
             if (req.method == "DELETE") {
                 if (!client.erase(table, key)) {
-                    return {404, "Not Found", R"({"ok":false,"error":"key_not_found"})"};
+                    return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
                 }
-                return {200, "OK",
+                return {200, "OK", "application/json",
                         "{\"ok\":true,\"deleted\":true,\"table\":\"" + json_escape(table) +
                         "\",\"key\":\"" + json_escape(key) + "\"}"};
             }
         }
 
-        return {404, "Not Found", R"({"ok":false,"error":"route_not_found"})"};
+        return {404, "Not Found", "application/json", R"({"ok":false,"error":"route_not_found"})"};
     }
 };
 

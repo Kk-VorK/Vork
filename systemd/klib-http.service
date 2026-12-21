@@ -1,0 +1,26 @@
+[Unit]
+Description=klib Capa 3 - Puente REST/JSON HTTP (Membrana Plasmatica)
+Documentation=https://localhost/kvrvkhvn/klib
+After=network.target klibd.service
+Requires=klibd.service
+
+[Service]
+Type=simple
+User=kvrvkhvn
+Group=klib
+
+EnvironmentFile=/etc/klibd/http.token
+ExecStart=/usr/local/bin/klib-http --host 127.0.0.1 --port 8085 --socket /run/klibd/vortex.sock
+
+Restart=on-failure
+RestartSec=3s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadOnlyPaths=/etc/klibd/http.token
+ReadWritePaths=/run/klibd
+
+[Install]
+WantedBy=multi-user.target

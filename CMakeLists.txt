@@ -40,13 +40,13 @@ endif()
 # ==============================================================================
 # CAPA 3: Membrana Plasmática (Puentes externos RESP y HTTP/REST)
 # ==============================================================================
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klib_redis.cpp")
-    add_executable(klib-redis src/klib_redis.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/redis.cpp")
+    add_executable(klib-redis src/redis.cpp)
     target_link_libraries(klib-redis PRIVATE klib_headers Threads::Threads)
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klib_http.cpp")
-    add_executable(klib-http src/klib_http.cpp)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http.cpp")
+    add_executable(klib-http src/http.cpp)
     target_link_libraries(klib-http PRIVATE klib_headers Threads::Threads)
 endif()
 

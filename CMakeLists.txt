@@ -80,3 +80,20 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/"
     DESTINATION "${Python3_SITELIB}/klib_sdk"
     FILES_MATCHING PATTERN "*.py"
 )
+
+# ==============================================================================
+# PRUEBAS UNITARIAS CTest (C++23, runner propio sin dependencias externas)
+# ==============================================================================
+enable_testing()
+add_executable(klib_tests
+    tests/test_main.cpp
+    tests/test_vor.cpp
+    tests/test_vordb.cpp
+    tests/test_wal.cpp
+    tests/test_vault.cpp
+)
+target_link_libraries(klib_tests PRIVATE klib_headers Threads::Threads)
+add_test(NAME klib_vor   COMMAND klib_tests vor)
+add_test(NAME klib_vordb COMMAND klib_tests vordb)
+add_test(NAME klib_wal   COMMAND klib_tests wal)
+add_test(NAME klib_vault COMMAND klib_tests vault)

@@ -53,14 +53,30 @@ endif()
 # ==============================================================================
 # BINDINGS PYTHON 3.13 (Única instancia del módulo)
 # ==============================================================================
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/python_bindings.cpp")
-    pybind11_add_module(klib MODULE src/python_bindings.cpp)
-    target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
-endif()
+pybind11_add_module(klib MODULE
+    py/module.cpp
+    py/core.cpp
+    py/math.cpp
+    py/sys.cpp
+)
+target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
 
 # ==============================================================================
 # INSTALACIÓN DE BINARIOS
 # ==============================================================================
 install(TARGETS klibd k-cli klib-redis klib-http
     RUNTIME DESTINATION /usr/local/bin
+)
+# ==============================================================================
+# INSTALACIÓN DE MÓDULO NATIVO Y SDK PYTHON (paquete klib_sdk)
+# ==============================================================================
+install(TARGETS klib
+    LIBRARY DESTINATION ${Python3_SITEARCH}
+)
+
+# Se instala como paquete klib_sdk para no sombrear el módulo nativo klib.so
+# (en Debian Python3_SITEARCH y Python3_SITELIB coinciden).
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/"
+    DESTINATION "${Python3_SITELIB}/klib_sdk"
+    FILES_MATCHING PATTERN "*.py"
 )

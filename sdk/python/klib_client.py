@@ -186,7 +186,12 @@ class KlibClient:
 
     def create_table(self, table: str) -> bool:
         t = urllib.parse.quote(table, safe="")
-        return bool(self._request("POST", f"/v1/tables/{t}").get("ok", False))
+        try:
+            return bool(self._request("POST", f"/v1/tables/{t}").get("ok", False))
+        except KlibError as exc:
+            if exc.status_code == 400:
+                return False
+            raise
 
     def drop_table(self, table: str) -> bool:
         t = urllib.parse.quote(table, safe="")

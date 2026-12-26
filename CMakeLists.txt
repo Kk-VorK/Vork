@@ -53,10 +53,13 @@ endif()
 # ==============================================================================
 # BINDINGS PYTHON 3.13 (Única instancia del módulo)
 # ==============================================================================
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/python_bindings.cpp")
-    pybind11_add_module(klib MODULE src/python_bindings.cpp)
-    target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
-endif()
+pybind11_add_module(klib MODULE
+    py/module.cpp
+    py/core.cpp
+    py/math.cpp
+    py/sys.cpp
+)
+target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
 
 # ==============================================================================
 # INSTALACIÓN DE BINARIOS
@@ -64,3 +67,33 @@ endif()
 install(TARGETS klibd k-cli klib-redis klib-http
     RUNTIME DESTINATION /usr/local/bin
 )
+# ==============================================================================
+# INSTALACIÓN DE MÓDULO NATIVO Y SDK PYTHON (paquete klib_sdk)
+# ==============================================================================
+install(TARGETS klib
+    LIBRARY DESTINATION ${Python3_SITEARCH}
+)
+
+# Se instala como paquete klib_sdk para no sombrear el módulo nativo klib.so
+# (en Debian Python3_SITEARCH y Python3_SITELIB coinciden).
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/"
+    DESTINATION "${Python3_SITELIB}/klib_sdk"
+    FILES_MATCHING PATTERN "*.py"
+)
+
+# ==============================================================================
+# PRUEBAS UNITARIAS CTest (C++23, runner propio sin dependencias externas)
+# ==============================================================================
+enable_testing()
+add_executable(klib_tests
+    tests/test_main.cpp
+    tests/test_vor.cpp
+    tests/test_vordb.cpp
+    tests/test_wal.cpp
+    tests/test_vault.cpp
+)
+target_link_libraries(klib_tests PRIVATE klib_headers Threads::Threads)
+add_test(NAME klib_vor   COMMAND klib_tests vor)
+add_test(NAME klib_vordb COMMAND klib_tests vordb)
+add_test(NAME klib_wal   COMMAND klib_tests wal)
+add_test(NAME klib_vault COMMAND klib_tests vault)

@@ -13,14 +13,14 @@ La arquitectura organiza el sistema en tres capas concéntricas inspiradas en un
 | Capa | Analogía Celular | Módulos y Binarios | Responsabilidad Técnica | Estado (`v2.5.0`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Capa 1** | **Núcleo Celular**<br>*(Centro 0,0,0 y Bipirámide)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | Aduana `VortexCompatible`, cifrado XOR en RAM, páginas `mlock` (16 KiB) + `MADV_DONTDUMP`, tablas Big-Endian, WAL `VORWAL01` y bóvedas `.k` (`VORDB002`). | **100 % CERRADA** |
-| **Capa 2** | **Membrana Nuclear**<br>*(Frontera Local IPC)* | `ipc/`, `klibd`, `VorClient`, `k-cli` (`k-*`) | Demonio residente sobre *Unix Domain Socket* (`/run/klibd/vortex.sock`), protocolo binario `KIPC0001`, aislamiento por UID (`SO_PEERCRED`) y suite CLI estilo BusyBox. | **100 % CERRADA** |
+| **Capa 2** | **Membrana Nuclear**<br>*(Frontera Local IPC)* | `ipc/`, `klibd`, `VorClient`, `k-cli` (`k-*`) | Demonio residente sobre *Unix Domain Socket* (`/run/klibd/vortex.sock`), protocolo binario `KIPC0001`, ACL opcional por UID (`SO_PEERCRED` + `--acl-file`) y suite CLI estilo BusyBox. | **100 % CERRADA** |
 | **Capa 3** | **Membrana Plasmática**<br>*(Frontera Externa)* | `klib-redis` (`src/redis.cpp`), `klib-http` (`src/http.cpp`), `sdk/python/klib_client.py` | Pasarela RESP2 compatible con Redis, API REST/JSON tipada (`R3`, `Moment`, `bytes`), panel web embebido de observabilidad y SDK Python autocontenido. | **100 % CERRADA** |
 
 ---
 
 ## 2. Evolución Consolidada (`v1.0.0` → `v2.5.0`)
 
-* **`v1.0.0` – `v2.1.0` (Cierre de Capas 1 y 2):** Motor `VorDB` multi-tabla con `std::shared_mutex`, diario binario `VORWAL01` con `fdatasync()`, formato atómico `VORDB002` (`.k`), demonio `klibd` con aislamiento por UID del kernel y suite `k-cli`.
+* **`v1.0.0` – `v2.1.0` (Cierre de Capas 1 y 2):** Motor `VorDB` multi-tabla con `std::shared_mutex`, diario binario `VORWAL01` con `fdatasync()`, formato atómico `VORDB002` (`.k`), demonio `klibd` con `SO_PEERCRED` + ACL opcional (`--acl-file`) y suite `k-cli`.
 * **`v2.2.0` (Apertura Capa 3 — Puente RESP):** Binario `klib-redis` (`src/redis.cpp`) en C++23 puro con soporte del protocolo RESP2 para clientes estándar del ecosistema Redis.
 * **`v2.3.0` (Membrana Plasmática REST/JSON):** Binario `klib-http` (`src/http.cpp`) sin dependencias externas con autenticación `Bearer` en tiempo constante y endurecimiento `systemd`.
 * **`v2.4.0` (Tipos Geométricos/Hardware y UI Embebida):** Soporte JSON nativo para vectores espaciales `klib::R3` (`[x,y,z]`), instantáneas de hardware `klib::Moment` (`GET /v1/hardware`), blobs `bytes` (`0x...`) y panel web autocontenido en `GET /`.

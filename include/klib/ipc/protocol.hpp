@@ -23,6 +23,8 @@ inline constexpr uint8_t PROTOCOL_VERSION = 0x01;
 inline constexpr std::size_t HEADER_SIZE = 16;
 inline constexpr std::size_t MAX_PAYLOAD_SIZE = 32 * 1024 * 1024; // 32 MiB límite seguro
 inline constexpr std::size_t MAX_BOVEDA_NAME_LEN = 64;
+inline constexpr std::size_t MAX_TABLA_NAME_LEN = 64;
+inline constexpr std::size_t MAX_CLAVE_NAME_LEN = 256;
 
 enum class OpCode : uint8_t {
     // Peticiones (Cliente -> Demonio)
@@ -92,6 +94,26 @@ struct CabeceraKIPC {
     return std::ranges::all_of(nombre, [](unsigned char c) {
         return std::isalnum(c) || c == '_' || c == '-';
     });
+}
+
+// Validación de nombres de tabla y claves en el borde de red/IPC (sin NUL ni controles)
+[[nodiscard]] inline bool nombreTablaValido(std::string_view nombre) noexcept {
+    if (nombre.empty() || nombre.size() > MAX_TABLA_NAME_LEN) return false;
+    return std::ranges::all_of(nombre, [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '-';
+    });
+}
+
+[[nodiscard]] inline bool textoClaveValido(std::string_view texto, bool permitir_vacio) noexcept {
+    if (texto.size() > MAX_CLAVE_NAME_LEN) return false;
+    if (texto.empty()) return permitir_vacio;
+    return std::ranges::none_of(texto, [](unsigned char c) {
+        return c < 0x20 || c == 0x7F;
+    });
+}
+
+[[nodiscard]] inline bool claveValida(std::string_view clave) noexcept {
+    return textoClaveValido(clave, false);
 }
 
 // Empaquetador secuencial para construir payloads binarios sin ambigüedades

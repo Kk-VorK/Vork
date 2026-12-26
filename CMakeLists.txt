@@ -92,16 +92,19 @@ add_executable(klib_tests
     tests/test_wal.cpp
     tests/test_vault.cpp
     tests/test_integration.cpp
+    tests/test_security.cpp
 )
 target_link_libraries(klib_tests PRIVATE klib_headers Threads::Threads)
 target_compile_definitions(klib_tests PRIVATE
     KLIB_BIN_KLIBD="$<TARGET_FILE:klibd>"
     KLIB_BIN_KCLI="$<TARGET_FILE:k-cli>"
     KLIB_BIN_KHTTP="$<TARGET_FILE:klib-http>"
+    KLIB_BIN_KREDIS="$<TARGET_FILE:klib-redis>"
 )
-add_test(NAME klib_vor   COMMAND klib_tests vor)
-add_test(NAME klib_vordb COMMAND klib_tests vordb)
-add_test(NAME klib_wal   COMMAND klib_tests wal)
-add_test(NAME klib_vault COMMAND klib_tests vault)
-add_test(NAME klib_ipc   COMMAND klib_tests ipc)
-add_test(NAME klib_http  COMMAND klib_tests http)
+add_test(NAME klib_vor      COMMAND klib_tests vor)
+add_test(NAME klib_vordb    COMMAND klib_tests vordb)
+add_test(NAME klib_wal      COMMAND klib_tests wal)
+add_test(NAME klib_vault    COMMAND klib_tests vault)
+add_test(NAME klib_ipc      COMMAND klib_tests ipc)
+add_test(NAME klib_http     COMMAND klib_tests http)
+add_test(NAME klib_security COMMAND klib_tests security)

@@ -3,7 +3,7 @@
 ## Build y verificación
 - `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON && cmake --build build -j$(nproc)` (C++23, GCC 14, `-O3 -march=native`: binarios ligados a la CPU que compila).
 - CMake exige Eigen3 ≥ 3.4, Python 3.13 y pybind11 **incluso para trabajar solo en C++** (Eigen solo lo incluyen `include/klib/math/analysis.hpp` y `py/math.cpp`, propagado por `klib_headers`).
-- `ctest --test-dir build --output-on-failure`; una sola suite: `./build/klib_tests vor|vordb|wal|vault|all` (~0,02 s, sin servicios externos; directorios temporales vía `tests/test_temp.hpp`).
+- `ctest --test-dir build --output-on-failure`; 7 suites: `./build/klib_tests vor|vordb|wal|vault|ipc|http|security|all` (~10 s; `ipc`/`http`/`security` lanzan binarios propios vía `tests/test_process.hpp`, sin servicios externos; directorios temporales vía `tests/test_temp.hpp`).
 - Módulo nativo: `PYTHONPATH=build python3 -c "import klib"`. `compile_commands.json` es symlink a `build/compile_commands.json` y solo se genera con `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
 - `install()` usa rutas absolutas (`/usr/local/bin`, `${Python3_SITEARCH}`, `${Python3_SITELIB}/klib_sdk`): `--prefix` no las reubica; usa `DESTDIR` para staging.
 

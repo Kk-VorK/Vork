@@ -3,15 +3,21 @@
 #include "klib/fs/vault.hpp"
 #include "klib/ipc/protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -23,6 +29,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -31,6 +38,9 @@ using namespace klib;
 using namespace klib::ipc;
 
 namespace {
+
+constexpr int MAX_CLIENTES_ACTIVOS = 128;
+constexpr int TIMEO_CLIENTE_SEG = 15;
 
 std::atomic<bool> g_ejecutando{true};
 
@@ -144,6 +154,148 @@ public:
     }
 };
 
+// ACL opcional por UID (obtenido por SO_PEERCRED). Sin --acl-file, permite todo.
+// Formato por línea: <uid> = <boveda>:rw|<boveda>:ro[, ...] o <uid> = * [:rw|:ro]
+class AclBovedas {
+public:
+    struct Permiso {
+        bool lectura{false};
+        bool escritura{false};
+    };
+
+private:
+    bool activa_{false};
+    std::unordered_map<uid_t, std::unordered_map<std::string, Permiso>> reglas_;
+    std::unordered_map<uid_t, Permiso> comodines_;
+
+    static std::string_view recortar(std::string_view sv) noexcept {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        return sv;
+    }
+
+    static bool parsearModo(std::string_view modo, Permiso& out) noexcept {
+        if (modo == "rw" || modo == "*") {
+            out = {true, true};
+            return true;
+        }
+        if (modo == "ro") {
+            out = {true, false};
+            return true;
+        }
+        return false;
+    }
+
+    static void fusionar(Permiso& destino, Permiso origen) noexcept {
+        destino.lectura = destino.lectura || origen.lectura;
+        destino.escritura = destino.escritura || origen.escritura;
+    }
+
+public:
+    [[nodiscard]] bool activa() const noexcept { return activa_; }
+    [[nodiscard]] std::size_t cantidadUids() const noexcept {
+        return reglas_.size() + comodines_.size();
+    }
+
+    static std::optional<AclBovedas> cargar(const std::string& ruta) {
+        std::ifstream ifs(ruta);
+        if (!ifs.is_open()) {
+            std::cerr << "[klibd] No se pudo abrir --acl-file: " << ruta << "\n";
+            return std::nullopt;
+        }
+
+        AclBovedas acl;
+        acl.activa_ = true;
+        std::string linea;
+        std::size_t num_linea = 0;
+        while (std::getline(ifs, linea)) {
+            ++num_linea;
+            const std::string_view sv = recortar(linea);
+            if (sv.empty() || sv.front() == '#') continue;
+
+            const auto eq = sv.find('=');
+            if (eq == std::string_view::npos) {
+                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea << " -> línea inválida\n";
+                continue;
+            }
+            const std::string_view lhs = recortar(sv.substr(0, eq));
+            uid_t uid = 0;
+            const auto [fin, ec] = std::from_chars(lhs.data(), lhs.data() + lhs.size(), uid);
+            if (ec != std::errc{} || fin != lhs.data() + lhs.size()) {
+                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea << " -> UID inválido\n";
+                continue;
+            }
+
+            std::string_view rhs = recortar(sv.substr(eq + 1));
+            if (rhs == "*") {
+                fusionar(acl.comodines_[uid], {true, true});
+                continue;
+            }
+
+            bool alguna_valida = false;
+            std::size_t inicio = 0;
+            while (inicio < rhs.size()) {
+                std::size_t coma = rhs.find(',', inicio);
+                if (coma == std::string_view::npos) coma = rhs.size();
+                const std::string_view entrada = recortar(rhs.substr(inicio, coma - inicio));
+                inicio = coma + 1;
+                if (entrada.empty()) continue;
+
+                const auto colon = entrada.find(':');
+                const std::string_view nombre = recortar(entrada.substr(0, colon));
+                const std::string_view modo = (colon == std::string_view::npos)
+                                                  ? std::string_view("rw")
+                                                  : recortar(entrada.substr(colon + 1));
+                Permiso permiso{};
+                if (!parsearModo(modo, permiso) || (nombre != "*" && !nombreBovedaValido(nombre))) {
+                    std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
+                              << " -> entrada ignorada: " << entrada << "\n";
+                    continue;
+                }
+                if (nombre == "*") {
+                    fusionar(acl.comodines_[uid], permiso);
+                } else {
+                    fusionar(acl.reglas_[uid][std::string(nombre)], permiso);
+                }
+                alguna_valida = true;
+            }
+            if (!alguna_valida) {
+                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
+                          << " -> sin entradas válidas para UID " << uid << "\n";
+            }
+        }
+        return acl;
+    }
+
+    [[nodiscard]] bool permite(uid_t uid, std::string_view boveda, bool escritura) const noexcept {
+        if (!activa_) return true;
+        if (const auto it = reglas_.find(uid); it != reglas_.end()) {
+            if (const auto b = it->second.find(std::string(boveda)); b != it->second.end()) {
+                return escritura ? b->second.escritura : b->second.lectura;
+            }
+        }
+        if (const auto wc = comodines_.find(uid); wc != comodines_.end()) {
+            return escritura ? wc->second.escritura : wc->second.lectura;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] bool esOperacionEscritura(OpCode op) noexcept {
+    switch (op) {
+        case OpCode::PUT:
+        case OpCode::ERASE:
+        case OpCode::PURGAR_TTL:
+        case OpCode::CREATE_TABLE:
+        case OpCode::DROP_TABLE:
+        case OpCode::CLEAR_VAULT:
+        case OpCode::SAVE_NOW:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Lectura y escritura exactas en socket POSIX
 bool leerExacto(int fd, void* dst, std::size_t len) noexcept {
     std::size_t leidos = 0;
@@ -179,7 +331,11 @@ bool enviarRespuesta(int fd, OpCode estado, uint32_t seq_id, const std::vector<u
     return true;
 }
 
-void atenderCliente(int client_fd, GestorBovedas& gestor) {
+void atenderCliente(int client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
+    timeval tv{TIMEO_CLIENTE_SEG, 0};
+    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     // 1. Obtener credenciales reales del proceso cliente vía kernel Linux (SO_PEERCRED)
     struct ucred cred{};
     socklen_t cred_len = sizeof(cred);
@@ -188,6 +344,9 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
         return;
     }
     const uid_t cliente_uid = cred.uid;
+    auto tablaValida = [](std::string_view t, bool permitir_vacia = false) {
+        return (permitir_vacia && t.empty()) || nombreTablaValido(t);
+    };
 
     std::array<uint8_t, HEADER_SIZE> hdr_raw{};
     std::vector<uint8_t> payload_in;
@@ -233,6 +392,11 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
             continue;
         }
 
+        if (!acl.permite(cliente_uid, nombre_boveda, esOperacionEscritura(cab.opcode))) {
+            enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
+            continue;
+        }
+
         auto boveda = gestor.obtenerOCrear(cliente_uid, nombre_boveda);
         if (!boveda) {
             enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
@@ -243,7 +407,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
             case OpCode::PUT: {
                 std::string tabla, clave;
                 VorCelda valor;
-                if (!reader.readString(tabla) || !reader.readString(clave) || !reader.readCelda(valor)) {
+                if (!reader.readString(tabla) || !reader.readString(clave) || !reader.readCelda(valor) ||
+                    !tablaValida(tabla) || !claveValida(clave)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -259,7 +424,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::GET: {
                 std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave)) {
+                if (!reader.readString(tabla) || !reader.readString(clave) ||
+                    !tablaValida(tabla) || !claveValida(clave)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -275,7 +441,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::ERASE: {
                 std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave)) {
+                if (!reader.readString(tabla) || !reader.readString(clave) ||
+                    !tablaValida(tabla) || !claveValida(clave)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -291,7 +458,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::CONTAINS: {
                 std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave)) {
+                if (!reader.readString(tabla) || !reader.readString(clave) ||
+                    !tablaValida(tabla) || !claveValida(clave)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -302,7 +470,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::KEYS: {
                 std::string tabla;
-                if (!reader.readString(tabla)) {
+                if (!reader.readString(tabla) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -315,7 +483,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::SIZE: {
                 std::string tabla;
-                if (!reader.readString(tabla)) {
+                if (!reader.readString(tabla) || !tablaValida(tabla, true)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -328,7 +496,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
             case OpCode::SCAN_PREFIX: {
                 std::string tabla, prefijo;
                 uint32_t limite = 0;
-                if (!reader.readString(tabla) || !reader.readString(prefijo) || !reader.readU32(limite)) {
+                if (!reader.readString(tabla) || !reader.readString(prefijo) || !reader.readU32(limite) ||
+                    !tablaValida(tabla) || !textoClaveValido(prefijo, true)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -347,7 +516,8 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
                 std::string tabla, inicio, fin;
                 uint32_t limite = 0;
                 if (!reader.readString(tabla) || !reader.readString(inicio) ||
-                    !reader.readString(fin) || !reader.readU32(limite)) {
+                    !reader.readString(fin) || !reader.readU32(limite) ||
+                    !tablaValida(tabla) || !textoClaveValido(inicio, true) || !textoClaveValido(fin, true)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -365,7 +535,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
             case OpCode::ULTIMOS_N: {
                 std::string tabla;
                 uint32_t n = 0;
-                if (!reader.readString(tabla) || !reader.readU32(n)) {
+                if (!reader.readString(tabla) || !reader.readU32(n) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -383,7 +553,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
             case OpCode::PURGAR_TTL: {
                 std::string tabla;
                 int64_t limite_ns = 0;
-                if (!reader.readString(tabla) || !reader.readI64(limite_ns)) {
+                if (!reader.readString(tabla) || !reader.readI64(limite_ns) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -396,7 +566,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::CREATE_TABLE: {
                 std::string tabla;
-                if (!reader.readString(tabla)) {
+                if (!reader.readString(tabla) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -409,7 +579,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::DROP_TABLE: {
                 std::string tabla;
-                if (!reader.readString(tabla)) {
+                if (!reader.readString(tabla) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -425,7 +595,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
 
             case OpCode::HAS_TABLE: {
                 std::string tabla;
-                if (!reader.readString(tabla)) {
+                if (!reader.readString(tabla) || !tablaValida(tabla)) {
                     enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
                     break;
                 }
@@ -469,11 +639,56 @@ void atenderCliente(int client_fd, GestorBovedas& gestor) {
     ::close(client_fd);
 }
 
+// Registro de clientes activos: limita la concurrencia y permite apagar con
+// shutdown()+join() antes de destruir GestorBovedas (evita use-after-free).
+class PoolClientes {
+private:
+    struct Entrada {
+        int fd;
+        std::thread hilo;
+    };
+    std::mutex mtx_;
+    std::vector<Entrada> entradas_;
+
+public:
+    [[nodiscard]] bool registrar(int client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
+        std::lock_guard lock(mtx_);
+        if (entradas_.size() >= MAX_CLIENTES_ACTIVOS) return false;
+        entradas_.push_back({client_fd, std::thread([this, client_fd, &gestor, &acl] {
+            atenderCliente(client_fd, gestor, acl);
+            std::lock_guard salida(mtx_);
+            auto it = std::find_if(entradas_.begin(), entradas_.end(),
+                                   [client_fd](const Entrada& e) { return e.fd == client_fd; });
+            if (it != entradas_.end()) {
+                std::thread propio = std::move(it->hilo);
+                entradas_.erase(it);
+                propio.detach(); // el propio hilo se retira: no puede unirse a sí mismo
+            }
+        })});
+        return true;
+    }
+
+    void cerrarTodos() {
+        std::vector<std::thread> por_unir;
+        {
+            std::lock_guard lock(mtx_);
+            for (const auto& e : entradas_) ::shutdown(e.fd, SHUT_RDWR);
+            por_unir.reserve(entradas_.size());
+            for (auto& e : entradas_) por_unir.push_back(std::move(e.hilo));
+            entradas_.clear();
+        }
+        for (auto& t : por_unir) {
+            if (t.joinable()) t.join();
+        }
+    }
+};
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     std::string ruta_socket = "/run/klibd/vortex.sock";
     std::string dir_datos = "/var/lib/klibd";
+    std::string ruta_acl;
     int intervalo_guardado_seg = 15;
 
     for (int i = 1; i < argc; ++i) {
@@ -482,9 +697,26 @@ int main(int argc, char* argv[]) {
             ruta_socket = argv[++i];
         } else if (arg == "--data-dir" && i + 1 < argc) {
             dir_datos = argv[++i];
+        } else if (arg == "--acl-file" && i + 1 < argc) {
+            ruta_acl = argv[++i];
         } else if (arg == "--save-interval" && i + 1 < argc) {
-            intervalo_guardado_seg = std::max(1, std::stoi(argv[++i]));
+            int valor = 0;
+            const std::string_view sv(argv[++i]);
+            const auto [fin, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), valor);
+            if (ec != std::errc{} || fin != sv.data() + sv.size() || valor < 1) {
+                std::cerr << "[klibd] --save-interval inválido: " << sv << "\n";
+                return 1;
+            }
+            intervalo_guardado_seg = valor;
         }
+    }
+
+    AclBovedas acl;
+    if (!ruta_acl.empty()) {
+        auto cargada = AclBovedas::cargar(ruta_acl);
+        if (!cargada) return 1;
+        acl = std::move(*cargada);
+        std::cout << "[klibd] ACL activa (" << ruta_acl << "): " << acl.cantidadUids() << " UID(s)\n";
     }
 
     std::signal(SIGINT, manejadorSenal);
@@ -492,11 +724,14 @@ int main(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 
     fs_std::path path_sock(ruta_socket);
-    std::error_code ec;
+    std::error_code ec_fs;
     if (path_sock.has_parent_path()) {
-        fs_std::create_directories(path_sock.parent_path(), ec);
+        fs_std::create_directories(path_sock.parent_path(), ec_fs);
     }
-    ::unlink(ruta_socket.c_str());
+    if (::unlink(ruta_socket.c_str()) != 0 && errno != ENOENT) {
+        std::cerr << "[klibd] No se pudo retirar socket previo " << ruta_socket << "\n";
+        return 1;
+    }
 
     int server_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (server_fd < 0) {
@@ -520,15 +755,22 @@ int main(int argc, char* argv[]) {
     }
 
     // Permisos 0660 para acceso local controlado por propietario/grupo
-    ::chmod(ruta_socket.c_str(), 0660);
+    if (::chmod(ruta_socket.c_str(), 0660) != 0) {
+        std::cerr << "[klibd] Error fijando permisos del socket.\n";
+        ::close(server_fd);
+        ::unlink(ruta_socket.c_str());
+        return 1;
+    }
 
     if (::listen(server_fd, 64) != 0) {
         std::cerr << "[klibd] Error en listen().\n";
         ::close(server_fd);
+        ::unlink(ruta_socket.c_str());
         return 1;
     }
 
     GestorBovedas gestor(dir_datos);
+    PoolClientes pool;
     std::cout << "[klibd] Demonio activo en " << ruta_socket
               << " | Bóvedas en " << dir_datos
               << " | Autoguardado cada " << intervalo_guardado_seg << "s\n";
@@ -561,12 +803,16 @@ int main(int argc, char* argv[]) {
         if (pfd.revents & POLLIN) {
             int client_fd = ::accept4(server_fd, nullptr, nullptr, SOCK_CLOEXEC);
             if (client_fd >= 0) {
-                std::thread(atenderCliente, client_fd, std::ref(gestor)).detach();
+                if (!pool.registrar(client_fd, gestor, acl)) {
+                    enviarRespuesta(client_fd, OpCode::ERR_INTERNAL, 0);
+                    ::close(client_fd);
+                }
             }
         }
     }
 
-    std::cout << "\n[klibd] Señal de apagado recibida. Guardando todas las bóvedas...\n";
+    std::cout << "\n[klibd] Señal de apagado recibida. Cerrando clientes y guardando bóvedas...\n";
+    pool.cerrarTodos();
     if (hilo_autosave.joinable()) hilo_autosave.join();
     gestor.guardarSucias(false);
 

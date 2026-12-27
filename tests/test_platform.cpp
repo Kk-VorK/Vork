@@ -139,15 +139,17 @@ KLIB_TEST("platform/utilidades_rutas_y_hardware") {
     CHECK(!rutas.token_file.empty());
 
     const auto memoria = HardwareMonitor::memory();
-    CHECK(memoria.total_mb >= 0);
-    CHECK(memoria.used_mb >= 0);
-    CHECK(HardwareMonitor::cpuTemperature() >= 0.0);
-    CHECK(HardwareMonitor::cpuFrequencyMhz() >= 0);
-    CHECK(HardwareMonitor::loadAverage1m() >= 0.0);
+    CHECK(!memoria || (memoria->total_mb >= 0 && memoria->used_mb >= 0));
+    const auto temp = HardwareMonitor::cpuTemperature();
+    CHECK(!temp || *temp >= 0.0);
+    const auto freq = HardwareMonitor::cpuFrequencyMhz();
+    CHECK(!freq || *freq >= 0);
+    const auto load = HardwareMonitor::loadAverage1m();
+    CHECK(!load || *load >= 0.0);
     const auto disco = HardwareMonitor::rootDisk();
-    CHECK(disco.total_gb >= 0.0);
-    CHECK(disco.usage_percent >= 0.0);
-    CHECK(!HardwareMonitor::uptimeFormatted().empty());
+    CHECK(!disco || (disco->total_gb >= 0.0 && disco->usage_percent >= 0.0));
+    const auto uptime = HardwareMonitor::uptimeFormatted();
+    CHECK(!uptime || !uptime->empty());
 
     const auto epoch = Instant::fromEpochNs(0, "epoch");
     CHECK(epoch.year() >= 1969 && epoch.year() <= 1970);
@@ -155,4 +157,9 @@ KLIB_TEST("platform/utilidades_rutas_y_hardware") {
     const auto momento = Moment::capture("platform_test");
     CHECK(VortexTraits<Moment>::validar(momento));
     CHECK(momento.timestamp().year() >= 2020);
+    const auto serializado = VortexTraits<Moment>::toBytes(momento);
+    const auto recuperado = VortexTraits<Moment>::fromBytes(serializado);
+    CHECK(recuperado.cpuTemp().has_value() == momento.cpuTemp().has_value());
+    CHECK(recuperado.memory().has_value() == momento.memory().has_value());
+    CHECK(VortexTraits<Moment>::validar(recuperado));
 }

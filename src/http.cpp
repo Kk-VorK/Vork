@@ -155,20 +155,32 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
             oss << "[" << v.x().value() << "," << v.y().value() << "," << v.z().value() << "]";
             return oss.str();
         } else if constexpr (std::is_same_v<T, klib::Moment>) {
+            const auto valor = [](const auto& x) -> std::string {
+                std::ostringstream out;
+                out << x;
+                return out.str();
+            };
+            const auto num = [&](const auto& opt) -> std::string {
+                return opt ? valor(*opt) : std::string("null");
+            };
+            const auto mem = v.memory();
+            const auto disk = v.disk();
+            const auto uptime = v.uptime();
             std::ostringstream oss;
             oss << "{"
                 << "\"label\":\"" << json_escape(v.timestamp().label()) << "\","
                 << "\"timestamp\":\"" << json_escape(v.timestamp().toString()) << "\","
-                << "\"cpu_temp_c\":" << v.cpuTemp() << ","
-                << "\"cpu_freq_mhz\":" << v.cpuFreqMhz() << ","
-                << "\"load_1m\":" << v.load1m() << ","
-                << "\"mem_used_mb\":" << v.memory().used_mb << ","
-                << "\"mem_total_mb\":" << v.memory().total_mb << ","
-                << "\"mem_percent\":" << v.memory().usage_percent << ","
-                << "\"disk_used_gb\":" << v.disk().used_gb << ","
-                << "\"disk_total_gb\":" << v.disk().total_gb << ","
-                << "\"disk_percent\":" << v.disk().usage_percent << ","
-                << "\"uptime\":\"" << json_escape(v.uptime()) << "\""
+                << "\"cpu_temp_c\":" << num(v.cpuTemp()) << ","
+                << "\"cpu_freq_mhz\":" << num(v.cpuFreqMhz()) << ","
+                << "\"load_1m\":" << num(v.load1m()) << ","
+                << "\"mem_used_mb\":" << (mem ? valor(mem->used_mb) : "null") << ","
+                << "\"mem_total_mb\":" << (mem ? valor(mem->total_mb) : "null") << ","
+                << "\"mem_percent\":" << (mem ? valor(mem->usage_percent) : "null") << ","
+                << "\"disk_used_gb\":" << (disk ? valor(disk->used_gb) : "null") << ","
+                << "\"disk_total_gb\":" << (disk ? valor(disk->total_gb) : "null") << ","
+                << "\"disk_percent\":" << (disk ? valor(disk->usage_percent) : "null") << ","
+                << "\"uptime\":"
+                << (uptime ? "\"" + json_escape(*uptime) + "\"" : std::string("null"))
                 << "}";
             return oss.str();
         } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {

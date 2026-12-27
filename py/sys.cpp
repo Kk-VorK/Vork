@@ -1,4 +1,5 @@
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include "klib/sys/instant.hpp"
 #include "klib/sys/hardware.hpp"
 #include "klib/sys/moment.hpp"

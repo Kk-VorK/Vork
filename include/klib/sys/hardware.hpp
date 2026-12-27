@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -23,21 +24,22 @@ struct DiskInfo {
 
 class HardwareMonitor {
 public:
-    // Devuelve 0.0 si el sensor no esta disponible en la plataforma actual.
-    static double cpuTemperature() {
+    // Devuelve std::nullopt si el sensor no esta disponible en la plataforma actual.
+    static std::optional<double> cpuTemperature() {
         return platform::hardware_cpu_temperature_c();
     }
 
-    static int cpuFrequencyMhz() {
+    static std::optional<int> cpuFrequencyMhz() {
         return platform::hardware_cpu_frequency_mhz();
     }
 
-    static MemoryInfo memory() {
-        MemoryInfo info;
+    static std::optional<MemoryInfo> memory() {
         const auto bytes = platform::hardware_memory_bytes();
+        if (!bytes) return std::nullopt;
+        MemoryInfo info;
         constexpr std::uint64_t mb = 1024ULL * 1024ULL;
-        info.total_mb = static_cast<long>(bytes.total / mb);
-        info.available_mb = static_cast<long>(bytes.available / mb);
+        info.total_mb = static_cast<long>(bytes->total / mb);
+        info.available_mb = static_cast<long>(bytes->available / mb);
         if (info.available_mb > info.total_mb) info.available_mb = info.total_mb;
         info.used_mb = info.total_mb - info.available_mb;
         if (info.total_mb > 0) {
@@ -47,17 +49,17 @@ public:
         return info;
     }
 
-    // Devuelve 0.0 si la plataforma no expone load average nativo.
-    static double loadAverage1m() {
+    // Devuelve std::nullopt si la plataforma no expone load average nativo.
+    static std::optional<double> loadAverage1m() {
         return platform::hardware_load_average_1m();
     }
 
-    static DiskInfo rootDisk() {
-        DiskInfo info;
+    static std::optional<DiskInfo> rootDisk() {
         std::error_code ec;
         const auto root = platform::hardware_root_path();
         const std::filesystem::space_info si = std::filesystem::space(root, ec);
-        if (ec) return info;
+        if (ec) return std::nullopt;
+        DiskInfo info;
         constexpr double bytes_per_gb = 1024.0 * 1024.0 * 1024.0;
         info.total_gb = static_cast<double>(si.capacity) / bytes_per_gb;
         const double free_gb = static_cast<double>(si.available) / bytes_per_gb;
@@ -68,10 +70,11 @@ public:
         return info;
     }
 
-    static std::string uptimeFormatted() {
-        const double uptime_sec = platform::hardware_uptime_seconds();
-        if (uptime_sec <= 0.0) return "0m";
-        const long total_mins = static_cast<long>(uptime_sec) / 60;
+    static std::optional<std::string> uptimeFormatted() {
+        const auto uptime_sec = platform::hardware_uptime_seconds();
+        if (!uptime_sec) return std::nullopt;
+        if (*uptime_sec <= 0.0) return std::string("0m");
+        const long total_mins = static_cast<long>(*uptime_sec) / 60;
         const long days = total_mins / (60 * 24);
         const long hours = (total_mins % (60 * 24)) / 60;
         const long mins = total_mins % 60;

@@ -1219,11 +1219,11 @@ struct MemoryBytes {
 };
 
 namespace detail {
-inline double read_first_double(const std::filesystem::path& ruta) noexcept {
+inline std::optional<double> read_first_double(const std::filesystem::path& ruta) noexcept {
     std::ifstream f(ruta);
-    if (!f.is_open()) return 0.0;
+    if (!f.is_open()) return std::nullopt;
     double v = 0.0;
-    if (!(f >> v)) return 0.0;
+    if (!(f >> v)) return std::nullopt;
     return v;
 }
 
@@ -1237,10 +1237,12 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
 }
 } // namespace detail
 
-[[nodiscard]] inline double hardware_cpu_temperature_c() noexcept {
+[[nodiscard]] inline std::optional<double> hardware_cpu_temperature_c() noexcept {
 #if defined(__linux__)
-    const double directo = detail::read_first_double("/sys/class/thermal/thermal_zone0/temp");
-    if (directo != 0.0) return directo / 1000.0;
+    if (auto directo = detail::read_first_double("/sys/class/thermal/thermal_zone0/temp");
+        directo && *directo != 0.0) {
+        return *directo / 1000.0;
+    }
     std::error_code ec;
     try {
         const std::filesystem::path dir("/sys/class/thermal");
@@ -1248,40 +1250,45 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
             if (ec) break;
             const std::string nombre = entrada.path().filename().string();
             if (nombre.rfind("thermal_zone", 0) != 0) continue;
-            const double valor = detail::read_first_double(entrada.path() / "temp");
-            if (valor != 0.0) return valor / 1000.0;
+            if (auto valor = detail::read_first_double(entrada.path() / "temp");
+                valor && *valor != 0.0) {
+                return *valor / 1000.0;
+            }
         }
     } catch (...) {
     }
-    return 0.0;
+    return std::nullopt;
 #else
-    return 0.0;
+    return std::nullopt;
 #endif
 }
 
-[[nodiscard]] inline int hardware_cpu_frequency_mhz() noexcept {
+[[nodiscard]] inline std::optional<int> hardware_cpu_frequency_mhz() noexcept {
 #if defined(__linux__)
-    double khz = detail::read_first_double("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
-    if (khz <= 0.0) {
+    std::optional<double> khz =
+        detail::read_first_double("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
+    if (!khz || *khz <= 0.0) {
         khz = detail::read_first_double("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq");
     }
-    if (khz <= 0.0) return 0;
-    return static_cast<int>(khz / 1000.0);
+    if (!khz || *khz <= 0.0) return std::nullopt;
+    return static_cast<int>(*khz / 1000.0);
 #elif defined(__APPLE__)
     std::uint64_t hz = 0;
     std::size_t tam = sizeof(hz);
-    if (::sysctlbyname("hw.cpufrequency", &hz, &tam, nullptr, 0) != 0 || hz == 0) return 0;
+    if (::sysctlbyname("hw.cpufrequency", &hz, &tam, nullptr, 0) != 0 || hz == 0) {
+        return std::nullopt;
+    }
     return static_cast<int>(hz / 1000000ULL);
 #else
-    return 0;
+    return std::nullopt;
 #endif
 }
 
-[[nodiscard]] inline MemoryBytes hardware_memory_bytes() noexcept {
+[[nodiscard]] inline std::optional<MemoryBytes> hardware_memory_bytes() noexcept {
     MemoryBytes out{};
 #if defined(__linux__)
     std::ifstream f("/proc/meminfo");
-    if (!f.is_open()) return out;
+    if (!f.is_open()) return std::nullopt;
     std::uint64_t kb_total = 0;
     std::uint64_t kb_disponible = 0;
     std::uint64_t kb_libre = 0;
@@ -1297,6 +1304,7 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
         else if (line.rfind("Buffers:", 0) == 0) kb_buffers = kb;
         else if (line.rfind("Cached:", 0) == 0) kb_cached = kb;
     }
+    if (kb_total == 0) return std::nullopt;
     if (kb_disponible == 0) kb_disponible = kb_libre + kb_buffers + kb_cached;
     out.total = kb_total * 1024ULL;
     out.available = kb_disponible * 1024ULL;
@@ -1305,9 +1313,10 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
 #elif defined(__APPLE__)
     std::uint64_t total = 0;
     std::size_t tam = sizeof(total);
-    if (::sysctlbyname("hw.memsize", &total, &tam, nullptr, 0) == 0) {
-        out.total = total;
+    if (::sysctlbyname("hw.memsize", &total, &tam, nullptr, 0) != 0 || total == 0) {
+        return std::nullopt;
     }
+    out.total = total;
     const mach_port_t host = ::mach_host_self();
     vm_size_t pagina = 0;
     if (::host_page_size(host, &pagina) == KERN_SUCCESS && pagina > 0) {
@@ -1328,44 +1337,51 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
 #elif defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
-    if (::GlobalMemoryStatusEx(&ms)) {
-        out.total = static_cast<std::uint64_t>(ms.ullTotalPhys);
-        out.available = static_cast<std::uint64_t>(ms.ullAvailPhys);
-    }
+    if (!::GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0) return std::nullopt;
+    out.total = static_cast<std::uint64_t>(ms.ullTotalPhys);
+    out.available = static_cast<std::uint64_t>(ms.ullAvailPhys);
     return out;
 #else
-    return out;
+    return std::nullopt;
 #endif
 }
 
-[[nodiscard]] inline double hardware_load_average_1m() noexcept {
+[[nodiscard]] inline std::optional<double> hardware_load_average_1m() noexcept {
 #if defined(__linux__)
-    return detail::read_first_double("/proc/loadavg");
+    if (auto valor = detail::read_first_double("/proc/loadavg"); valor && *valor >= 0.0) {
+        return valor;
+    }
+    return std::nullopt;
 #elif defined(__APPLE__)
     double carga = 0.0;
     if (::getloadavg(&carga, 1) == 1) return carga;
-    return 0.0;
+    return std::nullopt;
 #else
-    return 0.0;
+    return std::nullopt;
 #endif
 }
 
-[[nodiscard]] inline double hardware_uptime_seconds() noexcept {
+[[nodiscard]] inline std::optional<double> hardware_uptime_seconds() noexcept {
 #if defined(__linux__)
-    return detail::read_first_double("/proc/uptime");
+    if (auto valor = detail::read_first_double("/proc/uptime"); valor && *valor >= 0.0) {
+        return valor;
+    }
+    return std::nullopt;
 #elif defined(__APPLE__)
     int mib[2] = {CTL_KERN, KERN_BOOTTIME};
     timeval arranque{};
     std::size_t tam = sizeof(arranque);
     if (::sysctl(mib, 2, &arranque, &tam, nullptr, 0) == 0) {
         const std::time_t ahora = ::time(nullptr);
-        if (ahora > arranque.tv_sec) return static_cast<double>(ahora - arranque.tv_sec);
+        if (ahora >= arranque.tv_sec) {
+            return static_cast<double>(ahora - arranque.tv_sec);
+        }
     }
-    return 0.0;
+    return std::nullopt;
 #elif defined(_WIN32)
     return static_cast<double>(::GetTickCount64()) / 1000.0;
 #else
-    return 0.0;
+    return std::nullopt;
 #endif
 }
 

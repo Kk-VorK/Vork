@@ -7,7 +7,7 @@
 
 namespace py = pybind11;
 
-// Helper para registrar R<N> de forma limpia en cualquier dimensión
+// Helper to cleanly register R<N> in any dimension
 template <std::size_t N>
 void bind_rn(py::module_& m, const char* name) {
     py::class_<klib::R<N>>(m, name)
@@ -31,7 +31,7 @@ void bind_rn(py::module_& m, const char* name) {
         .def("__str__", &klib::R<N>::toString);
 }
 
-// Helper para registrar VectorField<N> y FieldAnalyzer<N>
+// Helper to register VectorField<N> and FieldAnalyzer<N>
 template <std::size_t N>
 void bind_field_analysis(py::module_& m, const char* vf_name, const char* cp_name, const char* analyzer_name) {
     py::class_<klib::VectorField<N>>(m, vf_name)
@@ -57,9 +57,9 @@ void bind_field_analysis(py::module_& m, const char* vf_name, const char* cp_nam
 }
 
 void init_math_bindings(py::module_& m) {
-    m.doc() = "Libreria C++20 de Espacios R^N, Campos Vectoriales y Analisis Topologico";
+    m.doc() = "C++20 library for R^N Spaces, Vector Fields and Topological Analysis";
 
-    // Espacios R2 y R3 con sus constructores y accesos directos
+    // R2 and R3 spaces with constructors and direct accessors
     bind_rn<2>(m, "R2");
     m.attr("R2").cast<py::class_<klib::R2>>()
         .def(py::init<double, double>(), py::arg("x"), py::arg("y"))
@@ -74,7 +74,7 @@ void init_math_bindings(py::module_& m) {
         .def_property_readonly("z", [](const klib::R3& v) { return v.z().value(); })
         .def("cross", &klib::R3::cross);
 
-    // Fase cíclica Tau y variedad SpacetimePoint<3>
+    // Cyclic Tau phase and SpacetimePoint<3> manifold
     py::class_<klib::Tau>(m, "Tau")
         .def(py::init<>())
         .def(py::init([](double rad) { return klib::Tau(klib::Real(rad)); }), py::arg("rad"))
@@ -93,7 +93,7 @@ void init_math_bindings(py::module_& m) {
         .def_readwrite("tau", &klib::SpacetimePoint<3>::tau)
         .def("__str__", &klib::SpacetimePoint<3>::toString);
 
-    // Tipos de puntos críticos
+    // Critical point types
     py::enum_<klib::CriticalPointType>(m, "CriticalPointType")
         .value("Sink", klib::CriticalPointType::Sink)
         .value("Source", klib::CriticalPointType::Source)
@@ -104,11 +104,11 @@ void init_math_bindings(py::module_& m) {
         .value("Degenerate", klib::CriticalPointType::Degenerate)
         .value("Singularity", klib::CriticalPointType::Singularity);
 
-    // Campos vectoriales y analizadores para R2 y R3
+    // Vector fields and analyzers for R2 and R3
     bind_field_analysis<2>(m, "VectorField2", "CriticalPoint2", "FieldAnalyzer2");
     bind_field_analysis<3>(m, "VectorField3", "CriticalPoint3", "FieldAnalyzer3");
 
-    // Añade el rotacional (curl) exclusivo de R3
+    // Adds the R3-only curl operator
     m.attr("VectorField3").cast<py::class_<klib::VectorField<3>>>()
         .def("curl", [](const klib::VectorField<3>& vf, const klib::R3& x) {
             return vf.curl(x);

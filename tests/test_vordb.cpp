@@ -16,52 +16,52 @@
 
 using namespace klib;
 
-KLIB_TEST("vordb/crud_multitabla_y_tipos") {
+KLIB_TEST("vordb/multi_table_crud_and_types") {
     VorDB db;
     CHECK(db.createTable("alpha"));
     CHECK(db.createTable("beta"));
-    CHECK(!db.createTable("alpha")); // ya existe
+    CHECK(!db.createTable("alpha")); // already exists
     CHECK(db.hasTable("alpha"));
     CHECK(db.tables().size() == 2);
 
-    REQUIRE(db.put("alpha", "entero", int64_t{-42}));
+    REQUIRE(db.put("alpha", "integer", int64_t{-42}));
     REQUIRE(db.put("alpha", "real", 3.25));
-    REQUIRE(db.put("alpha", "booleano", true));
-    REQUIRE(db.put("alpha", "texto", std::string("hola")));
+    REQUIRE(db.put("alpha", "boolean", true));
+    REQUIRE(db.put("alpha", "text", std::string("hello")));
     REQUIRE(db.put("alpha", "vector", R3{1.0, 2.0, 3.0}));
     REQUIRE(db.put("beta", "blob", std::vector<uint8_t>{0xDE, 0xAD, 0xBE, 0xEF}));
 
-    // NaN rechazado por la Aduana (VortexTraits<double>::validar)
+    // NaN rejected by Customs (VorTraits<double>::validate)
     CHECK(!db.put("alpha", "nan", std::numeric_limits<double>::quiet_NaN()));
 
     CHECK(db.size("alpha") == 5);
     CHECK(db.size("beta") == 1);
     CHECK(db.totalRecords() == 6);
-    CHECK(db.contains("entero", "alpha"));
-    CHECK(!db.contains("entero", "beta"));
+    CHECK(db.contains("integer", "alpha"));
+    CHECK(!db.contains("integer", "beta"));
 
-    VorCelda celda;
-    REQUIRE(db.get("alpha", "entero", celda));
-    CHECK(std::get<int64_t>(celda) == -42);
-    REQUIRE(db.get("alpha", "real", celda));
-    CHECK(std::get<double>(celda) == 3.25);
-    REQUIRE(db.get("alpha", "booleano", celda));
-    CHECK(std::get<bool>(celda));
-    REQUIRE(db.get("alpha", "texto", celda));
-    CHECK(std::get<std::string>(celda) == "hola");
-    REQUIRE(db.get("alpha", "vector", celda));
-    CHECK(std::get<R3>(celda).z().approxEqual(3.0));
-    REQUIRE(db.get("beta", "blob", celda));
-    CHECK(std::get<std::vector<uint8_t>>(celda) == (std::vector<uint8_t>{0xDE, 0xAD, 0xBE, 0xEF}));
+    VorCell cell;
+    REQUIRE(db.get("alpha", "integer", cell));
+    CHECK(std::get<int64_t>(cell) == -42);
+    REQUIRE(db.get("alpha", "real", cell));
+    CHECK(std::get<double>(cell) == 3.25);
+    REQUIRE(db.get("alpha", "boolean", cell));
+    CHECK(std::get<bool>(cell));
+    REQUIRE(db.get("alpha", "text", cell));
+    CHECK(std::get<std::string>(cell) == "hello");
+    REQUIRE(db.get("alpha", "vector", cell));
+    CHECK(std::get<R3>(cell).z().approxEqual(3.0));
+    REQUIRE(db.get("beta", "blob", cell));
+    CHECK(std::get<std::vector<uint8_t>>(cell) == (std::vector<uint8_t>{0xDE, 0xAD, 0xBE, 0xEF}));
 
-    // Sobrescritura y borrado
-    REQUIRE(db.put("alpha", "entero", int64_t{99}));
-    REQUIRE(db.get("alpha", "entero", celda));
-    CHECK(std::get<int64_t>(celda) == 99);
+    // Overwrite and delete
+    REQUIRE(db.put("alpha", "integer", int64_t{99}));
+    REQUIRE(db.get("alpha", "integer", cell));
+    CHECK(std::get<int64_t>(cell) == 99);
     CHECK(db.size("alpha") == 5);
-    CHECK(db.erase("alpha", "entero"));
-    CHECK(!db.contains("entero", "alpha"));
-    CHECK(!db.erase("alpha", "entero"));
+    CHECK(db.erase("alpha", "integer"));
+    CHECK(!db.contains("integer", "alpha"));
+    CHECK(!db.erase("alpha", "integer"));
     CHECK(db.dropTable("beta"));
     CHECK(!db.hasTable("beta"));
     CHECK(db.totalRecords() == 4);
@@ -71,90 +71,90 @@ KLIB_TEST("vordb/crud_multitabla_y_tipos") {
     CHECK(db.tables().empty());
 }
 
-KLIB_TEST("vordb/orden_big_endian_rangos_y_cronologia") {
+KLIB_TEST("vordb/big_endian_order_ranges_and_chronology") {
     VorDB db;
     REQUIRE(db.createTable("series"));
     for (uint64_t id : {1ULL, 2ULL, 256ULL, 3ULL}) {
-        REQUIRE(db.put("series", ClaveVortice::compuesta("s:", id), static_cast<int64_t>(id)));
+        REQUIRE(db.put("series", VorKey::composite("s:", id), static_cast<int64_t>(id)));
     }
 
-    // Claves compuestas Big-Endian: el orden lexicográfico preserva el numérico
-    const auto claves = db.keys("series");
-    REQUIRE(claves.size() == 4);
-    for (std::size_t i = 1; i < claves.size(); ++i) {
-        CHECK(claves[i - 1] < claves[i]);
+    // Big-Endian composite keys: lexicographic order preserves numeric order
+    const auto keys = db.keys("series");
+    REQUIRE(keys.size() == 4);
+    for (std::size_t i = 1; i < keys.size(); ++i) {
+        CHECK(keys[i - 1] < keys[i]);
     }
-    const auto prefijo = db.scanPrefix("series", "s:");
-    CHECK(prefijo.size() == 4);
-    CHECK(std::get<int64_t>(prefijo[2].valor) == 3);
+    const auto prefix_rows = db.scanPrefix("series", "s:");
+    CHECK(prefix_rows.size() == 4);
+    CHECK(std::get<int64_t>(prefix_rows[2].value) == 3);
     CHECK(db.scanPrefix("series", "s:", 2).size() == 2);
 
-    const auto rango = db.scanRange("series", ClaveVortice::compuesta("s:", 2),
-                                    ClaveVortice::compuesta("s:", 256));
-    CHECK(rango.size() == 2);
-    CHECK(std::get<int64_t>(rango[0].valor) == 2);
-    CHECK(std::get<int64_t>(rango[1].valor) == 3);
+    const auto range_rows = db.scanRange("series", VorKey::composite("s:", 2),
+                                         VorKey::composite("s:", 256));
+    CHECK(range_rows.size() == 2);
+    CHECK(std::get<int64_t>(range_rows[0].value) == 2);
+    CHECK(std::get<int64_t>(range_rows[1].value) == 3);
 
-    const auto ultimos = db.ultimosN("series", 2);
-    CHECK(ultimos.size() == 2);
-    CHECK(std::get<int64_t>(ultimos[0].valor) == 3);
-    CHECK(std::get<int64_t>(ultimos[1].valor) == 256);
+    const auto last_rows = db.lastN("series", 2);
+    CHECK(last_rows.size() == 2);
+    CHECK(std::get<int64_t>(last_rows[0].value) == 3);
+    CHECK(std::get<int64_t>(last_rows[1].value) == 256);
 
-    // Purga cronológica: límite 1s en el futuro elimina todos los registros actuales
-    const std::size_t purgados = db.purgarAnterioresA(
-        "series", core::RelojCore::ahoraNs() + 1'000'000'000LL);
-    CHECK(purgados == 4);
+    // Chronological purge: 1s future limit removes all current records
+    const std::size_t purged = db.purgeBefore(
+        "series", core::CoreClock::nowNs() + 1'000'000'000LL);
+    CHECK(purged == 4);
     CHECK(db.totalRecords() == 0);
-    CHECK(db.ultimosN("series", 5).empty());
+    CHECK(db.lastN("series", 5).empty());
 }
 
-KLIB_TEST("vordb/empaquetado_vordb002_y_checksum") {
+KLIB_TEST("vordb/vordb002_packing_and_checksum") {
     VorDB db;
-    REQUIRE(db.put("t1", "clave", std::string("valor_seguro")));
-    REQUIRE(db.put("t2", "numero", int64_t{12345}));
+    REQUIRE(db.put("t1", "key", std::string("safe_value")));
+    REQUIRE(db.put("t2", "number", int64_t{12345}));
 
-    const auto raw = db.empaquetarDB();
+    const auto raw = db.packDB();
     REQUIRE(raw.size() > 24);
     CHECK(std::memcmp(raw.data(), "VORDB002", 8) == 0);
 
-    VorDB cargada;
-    REQUIRE(cargada.desempaquetarDB(raw));
-    CHECK(cargada.tables().size() == 2);
-    VorCelda celda;
-    REQUIRE(cargada.get("t1", "clave", celda));
-    CHECK(std::get<std::string>(celda) == "valor_seguro");
-    REQUIRE(cargada.get("t2", "numero", celda));
-    CHECK(std::get<int64_t>(celda) == 12345);
+    VorDB loaded;
+    REQUIRE(loaded.unpackDB(raw));
+    CHECK(loaded.tables().size() == 2);
+    VorCell cell;
+    REQUIRE(loaded.get("t1", "key", cell));
+    CHECK(std::get<std::string>(cell) == "safe_value");
+    REQUIRE(loaded.get("t2", "number", cell));
+    CHECK(std::get<int64_t>(cell) == 12345);
 
-    // Corrupción de un byte del cuerpo: checksum FNV-1a debe rechazar la carga
-    auto corrupto = raw;
-    corrupto[30] ^= 0x01;
-    CHECK(!cargada.desempaquetarDB(corrupto));
-    CHECK(cargada.totalRecords() == 2); // estado previo intacto
+    // Single-byte body corruption: FNV-1a checksum must reject the load
+    auto corrupted = raw;
+    corrupted[30] ^= 0x01;
+    CHECK(!loaded.unpackDB(corrupted));
+    CHECK(loaded.totalRecords() == 2); // previous state intact
 
-    CHECK(!cargada.desempaquetarDB({}));
-    std::vector<uint8_t> magic_invalido(64, 0);
-    std::memcpy(magic_invalido.data(), "NOPE0000", 8);
-    CHECK(!cargada.desempaquetarDB(magic_invalido));
+    CHECK(!loaded.unpackDB({}));
+    std::vector<uint8_t> invalid_magic(64, 0);
+    std::memcpy(invalid_magic.data(), "NOPE0000", 8);
+    CHECK(!loaded.unpackDB(invalid_magic));
 }
 
-KLIB_TEST("vordb/concurrencia_lector_escritor") {
+KLIB_TEST("vordb/reader_writer_concurrency") {
     VorDB db;
     REQUIRE(db.createTable("conc"));
 
-    std::atomic<bool> escritores_activos{true};
-    std::vector<std::thread> hilos;
+    std::atomic<bool> writers_active{true};
+    std::vector<std::thread> threads;
     for (int w = 0; w < 4; ++w) {
-        hilos.emplace_back([&, w]() {
+        threads.emplace_back([&, w]() {
             for (int i = 0; i < 20; ++i) {
-                const std::string clave = "w" + std::to_string(w) + "_k" + std::to_string(i);
-                CHECK(db.put("conc", clave, static_cast<int64_t>(w * 1000 + i)));
+                const std::string key = "w" + std::to_string(w) + "_k" + std::to_string(i);
+                CHECK(db.put("conc", key, static_cast<int64_t>(w * 1000 + i)));
             }
         });
     }
     for (int r = 0; r < 2; ++r) {
-        hilos.emplace_back([&]() {
-            while (escritores_activos.load(std::memory_order_acquire)) {
+        threads.emplace_back([&]() {
+            while (writers_active.load(std::memory_order_acquire)) {
                 (void)db.size("conc");
                 (void)db.contains("w0_k0", "conc");
                 (void)db.scanPrefix("conc", "w", 5);
@@ -162,33 +162,33 @@ KLIB_TEST("vordb/concurrencia_lector_escritor") {
             }
         });
     }
-    for (std::size_t i = 0; i < 4; ++i) hilos[i].join();
-    escritores_activos.store(false, std::memory_order_release);
-    for (std::size_t i = 4; i < hilos.size(); ++i) hilos[i].join();
+    for (std::size_t i = 0; i < 4; ++i) threads[i].join();
+    writers_active.store(false, std::memory_order_release);
+    for (std::size_t i = 4; i < threads.size(); ++i) threads[i].join();
 
     CHECK(db.size("conc") == 80);
-    VorCelda celda;
-    REQUIRE(db.get("conc", "w3_k19", celda));
-    CHECK(std::get<int64_t>(celda) == 3019);
+    VorCell cell;
+    REQUIRE(db.get("conc", "w3_k19", cell));
+    CHECK(std::get<int64_t>(cell) == 3019);
 }
 
-KLIB_TEST("vordb/indice_secundario") {
+KLIB_TEST("vordb/secondary_index") {
     VorDB db;
-    db::VorIndex indice;
+    db::VorIndex index;
     REQUIRE(db.createTable("idx"));
-    REQUIRE(db.put("idx", "u1", std::string("activo")));
-    REQUIRE(db.put("idx", "u2", std::string("inactivo")));
-    REQUIRE(db.put("idx", "u3", std::string("activo")));
+    REQUIRE(db.put("idx", "u1", std::string("active")));
+    REQUIRE(db.put("idx", "u2", std::string("inactive")));
+    REQUIRE(db.put("idx", "u3", std::string("active")));
 
-    CHECK(indice.reconstruirDesdePrefijo(db, "idx", "estado", "u") == 3);
-    const auto activos = indice.buscar("idx", "estado", std::string("activo"));
-    CHECK(activos.size() == 2);
-    CHECK(indice.buscar("idx", "estado", std::string("inactivo")).size() == 1);
+    CHECK(index.rebuildFromPrefix(db, "idx", "state", "u") == 3);
+    const auto active = index.lookup("idx", "state", std::string("active"));
+    CHECK(active.size() == 2);
+    CHECK(index.lookup("idx", "state", std::string("inactive")).size() == 1);
 
-    indice.desindexar("idx", "estado", std::string("activo"), "u1");
-    CHECK(indice.buscar("idx", "estado", std::string("activo")).size() == 1);
-    indice.eliminarClave("idx", "u3");
-    CHECK(indice.buscar("idx", "estado", std::string("activo")).empty());
-    indice.limpiarTabla("idx");
-    CHECK(indice.buscar("idx", "estado", std::string("inactivo")).empty());
+    index.unindexEntry("idx", "state", std::string("active"), "u1");
+    CHECK(index.lookup("idx", "state", std::string("active")).size() == 1);
+    index.removeKey("idx", "u3");
+    CHECK(index.lookup("idx", "state", std::string("active")).empty());
+    index.clearTable("idx");
+    CHECK(index.lookup("idx", "state", std::string("inactive")).empty());
 }

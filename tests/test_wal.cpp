@@ -18,111 +18,111 @@ using klib::tests::TempDir;
 namespace {
 
 // [uint32_t len][payload...][uint64_t fnv1a_64(payload)]
-std::vector<uint8_t> construirMarco(const std::vector<uint8_t>& payload) {
-    std::vector<uint8_t> marco;
+std::vector<uint8_t> buildFrame(const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> frame;
     const uint32_t len = static_cast<uint32_t>(payload.size());
-    const uint64_t hash = seguridad::calcularIntegridad(payload);
-    marco.resize(sizeof(uint32_t) + payload.size() + sizeof(uint64_t));
-    std::memcpy(marco.data(), &len, sizeof(uint32_t));
+    const uint64_t hash = security::computeIntegrity(payload);
+    frame.resize(sizeof(uint32_t) + payload.size() + sizeof(uint64_t));
+    std::memcpy(frame.data(), &len, sizeof(uint32_t));
     if (!payload.empty()) {
-        std::memcpy(marco.data() + sizeof(uint32_t), payload.data(), payload.size());
+        std::memcpy(frame.data() + sizeof(uint32_t), payload.data(), payload.size());
     }
-    std::memcpy(marco.data() + sizeof(uint32_t) + payload.size(), &hash, sizeof(uint64_t));
-    return marco;
+    std::memcpy(frame.data() + sizeof(uint32_t) + payload.size(), &hash, sizeof(uint64_t));
+    return frame;
 }
 
-void anadirBytes(const std::filesystem::path& ruta, const std::vector<uint8_t>& bytes) {
-    std::ofstream salida(ruta, std::ios::binary | std::ios::app);
-    salida.write(reinterpret_cast<const char*>(bytes.data()),
+void appendBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::app);
+    output.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
 }
 
 } // namespace
 
-KLIB_TEST("wal/registro_y_reproduccion") {
-    TempDir tmp("wal_basico");
-    const auto ruta = tmp("vault.w");
+KLIB_TEST("wal/record_and_replay") {
+    TempDir tmp("wal_basic");
+    const auto path = tmp("vault.w");
 
-    db::WriteAheadLog wal(ruta, true);
-    REQUIRE(wal.registrarPut("t", "a", int64_t{7}));
-    REQUIRE(wal.registrarPut("t", "b", std::string("dos")));
-    REQUIRE(wal.registrarErase("t", "a"));
-    CHECK(wal.entradasPendientes() == 3);
+    db::WriteAheadLog wal(path, true);
+    REQUIRE(wal.recordPut("t", "a", int64_t{7}));
+    REQUIRE(wal.recordPut("t", "b", std::string("two")));
+    REQUIRE(wal.recordErase("t", "a"));
+    CHECK(wal.pendingEntries() == 3);
 
     VorDB db;
-    CHECK(db::WriteAheadLog::reproducir(ruta, db) == 3);
+    CHECK(db::WriteAheadLog::replay(path, db) == 3);
     CHECK(db.size("t") == 1);
     CHECK(!db.contains("a", "t"));
-    VorCelda celda;
-    REQUIRE(db.get("t", "b", celda));
-    CHECK(std::get<std::string>(celda) == "dos");
+    VorCell cell;
+    REQUIRE(db.get("t", "b", cell));
+    CHECK(std::get<std::string>(cell) == "two");
 
-    wal.cerrar();
-    REQUIRE(wal.truncar());
-    CHECK(wal.entradasPendientes() == 0);
-    CHECK(std::filesystem::file_size(ruta) == 8); // Solo la cabecera VORWAL01
+    wal.close();
+    REQUIRE(wal.truncate());
+    CHECK(wal.pendingEntries() == 0);
+    CHECK(std::filesystem::file_size(path) == 8); // Only the VORWAL01 header
 
-    VorDB db_vacia;
-    CHECK(db::WriteAheadLog::reproducir(ruta, db_vacia) == 0);
-    CHECK(db_vacia.totalRecords() == 0);
+    VorDB empty_db;
+    CHECK(db::WriteAheadLog::replay(path, empty_db) == 0);
+    CHECK(empty_db.totalRecords() == 0);
 }
 
-KLIB_TEST("wal/recuperacion_ante_truncado_y_checksum") {
-    TempDir tmp("wal_truncado");
-    const auto ruta = tmp("vault.w");
+KLIB_TEST("wal/truncation_and_checksum_recovery") {
+    TempDir tmp("wal_truncated");
+    const auto path = tmp("vault.w");
 
-    ipc::BufferWriter payload_bueno;
-    payload_bueno.writeU8(static_cast<uint8_t>(db::WalOp::PUT));
-    payload_bueno.writeString("t");
-    payload_bueno.writeString("bueno");
-    payload_bueno.writeCelda(int64_t{10});
-    const auto bueno = std::move(payload_bueno).extraer();
+    ipc::BufferWriter good_payload;
+    good_payload.writeU8(static_cast<uint8_t>(db::WalOp::PUT));
+    good_payload.writeString("t");
+    good_payload.writeString("good");
+    good_payload.writeCell(int64_t{10});
+    const auto good = std::move(good_payload).extract();
 
-    // Cabecera + registro íntegro + último registro truncado a mitad de payload
+    // Header + intact record + last record truncated mid-payload
     const std::vector<uint8_t> magic{'V', 'O', 'R', 'W', 'A', 'L', '0', '1'};
-    anadirBytes(ruta, magic);
-    anadirBytes(ruta, construirMarco(bueno));
-    const uint32_t len_incompleto = 64;
-    std::vector<uint8_t> truncado(sizeof(uint32_t), 0);
-    std::memcpy(truncado.data(), &len_incompleto, sizeof(uint32_t));
-    truncado.insert(truncado.end(), bueno.begin(), bueno.begin() + 6);
-    anadirBytes(ruta, truncado);
+    appendBytes(path, magic);
+    appendBytes(path, buildFrame(good));
+    const uint32_t incomplete_len = 64;
+    std::vector<uint8_t> truncated(sizeof(uint32_t), 0);
+    std::memcpy(truncated.data(), &incomplete_len, sizeof(uint32_t));
+    truncated.insert(truncated.end(), good.begin(), good.begin() + 6);
+    appendBytes(path, truncated);
 
     VorDB db;
-    CHECK(db::WriteAheadLog::reproducir(ruta, db) == 1);
-    VorCelda celda;
-    REQUIRE(db.get("t", "bueno", celda));
-    CHECK(std::get<int64_t>(celda) == 10);
+    CHECK(db::WriteAheadLog::replay(path, db) == 1);
+    VorCell cell;
+    REQUIRE(db.get("t", "good", cell));
+    CHECK(std::get<int64_t>(cell) == 10);
 
-    // Si el último registro está completo pero su FNV-1a no coincide, se descarta
-    ipc::BufferWriter payload_malo;
-    payload_malo.writeU8(static_cast<uint8_t>(db::WalOp::PUT));
-    payload_malo.writeString("t");
-    payload_malo.writeString("corrupto");
-    payload_malo.writeCelda(int64_t{99});
-    auto marco_malo = construirMarco(std::move(payload_malo).extraer());
-    marco_malo.back() ^= 0xFF;
-    anadirBytes(ruta, marco_malo);
+    // If the last record is complete but its FNV-1a does not match, it is discarded
+    ipc::BufferWriter bad_payload;
+    bad_payload.writeU8(static_cast<uint8_t>(db::WalOp::PUT));
+    bad_payload.writeString("t");
+    bad_payload.writeString("corrupt");
+    bad_payload.writeCell(int64_t{99});
+    auto bad_frame = buildFrame(std::move(bad_payload).extract());
+    bad_frame.back() ^= 0xFF;
+    appendBytes(path, bad_frame);
 
     VorDB db2;
-    CHECK(db::WriteAheadLog::reproducir(ruta, db2) == 1); // Se detiene antes del marco corrupto
-    CHECK(!db2.contains("corrupto", "t"));
-    REQUIRE(db2.get("t", "bueno", celda));
-    CHECK(std::get<int64_t>(celda) == 10);
+    CHECK(db::WriteAheadLog::replay(path, db2) == 1); // Stops before the corrupt frame
+    CHECK(!db2.contains("corrupt", "t"));
+    REQUIRE(db2.get("t", "good", cell));
+    CHECK(std::get<int64_t>(cell) == 10);
 }
 
-KLIB_TEST("wal/drop_table_y_clear") {
+KLIB_TEST("wal/drop_table_and_clear") {
     TempDir tmp("wal_ops");
-    const auto ruta = tmp("vault.w");
+    const auto path = tmp("vault.w");
     {
-        db::WriteAheadLog wal(ruta, true);
-        REQUIRE(wal.registrarPut("x", "k", int64_t{1}));
-        REQUIRE(wal.registrarDropTable("x"));
-        REQUIRE(wal.registrarPut("x", "k2", int64_t{2}));
-        REQUIRE(wal.registrarClear());
+        db::WriteAheadLog wal(path, true);
+        REQUIRE(wal.recordPut("x", "k", int64_t{1}));
+        REQUIRE(wal.recordDropTable("x"));
+        REQUIRE(wal.recordPut("x", "k2", int64_t{2}));
+        REQUIRE(wal.recordClear());
     }
     VorDB db;
-    CHECK(db::WriteAheadLog::reproducir(ruta, db) == 4);
+    CHECK(db::WriteAheadLog::replay(path, db) == 4);
     CHECK(db.totalRecords() == 0);
     CHECK(db.tables().empty());
 }

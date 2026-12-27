@@ -2,8 +2,8 @@
 
 #ifndef _WIN32
 
-// Utilidades POSIX para lanzar y limpiar procesos hijos en pruebas de integración:
-// SIGTERM + waitpid con escalado a SIGKILL, espera de sockets/puertos y captura de salida.
+// POSIX utilities to launch and clean up child processes in integration tests:
+// SIGTERM + waitpid escalating to SIGKILL, socket/port waits and output capture.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -26,42 +26,42 @@
 
 namespace klib::tests {
 
-struct SalidaComando {
-    int codigo{-1};
-    std::string texto;
+struct CommandOutput {
+    int code{-1};
+    std::string text;
 };
 
-struct Proceso {
+struct Process {
     pid_t pid{-1};
-    bool terminado{true};
+    bool terminated{true};
 
-    Proceso() = default;
-    ~Proceso() { detener(); }
+    Process() = default;
+    ~Process() { stop(); }
 
-    Proceso(const Proceso&) = delete;
-    Proceso& operator=(const Proceso&) = delete;
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
 
-    Proceso(Proceso&& otra) noexcept : pid(otra.pid), terminado(otra.terminado) {
-        otra.pid = -1;
-        otra.terminado = true;
+    Process(Process&& other) noexcept : pid(other.pid), terminated(other.terminated) {
+        other.pid = -1;
+        other.terminated = true;
     }
 
-    Proceso& operator=(Proceso&& otra) noexcept {
-        if (this != &otra) {
-            detener();
-            pid = otra.pid;
-            terminado = otra.terminado;
-            otra.pid = -1;
-            otra.terminado = true;
+    Process& operator=(Process&& other) noexcept {
+        if (this != &other) {
+            stop();
+            pid = other.pid;
+            terminated = other.terminated;
+            other.pid = -1;
+            other.terminated = true;
         }
         return *this;
     }
 
-    static void aplicarEntorno(const std::vector<std::string>& entorno) {
-        for (const auto& entrada : entorno) {
-            const auto eq = entrada.find('=');
+    static void applyEnvironment(const std::vector<std::string>& environment) {
+        for (const auto& entry : environment) {
+            const auto eq = entry.find('=');
             if (eq != std::string::npos) {
-                ::setenv(entrada.substr(0, eq).c_str(), entrada.substr(eq + 1).c_str(), 1);
+                ::setenv(entry.substr(0, eq).c_str(), entry.substr(eq + 1).c_str(), 1);
             }
         }
     }
@@ -76,54 +76,54 @@ struct Proceso {
         return out;
     }
 
-    [[nodiscard]] static Proceso lanzar(const std::vector<std::string>& args,
-                                        const std::vector<std::string>& entorno = {},
-                                        const std::string& log_ruta = {}) {
-        Proceso p;
+    [[nodiscard]] static Process launch(const std::vector<std::string>& args,
+                                        const std::vector<std::string>& environment = {},
+                                        const std::string& log_path = {}) {
+        Process p;
         if (args.empty()) return p;
 
         pid_t pid = ::fork();
         if (pid < 0) return p;
         if (pid == 0) {
-            int fd = ::open(log_ruta.empty() ? "/dev/null" : log_ruta.c_str(),
+            int fd = ::open(log_path.empty() ? "/dev/null" : log_path.c_str(),
                             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
             if (fd >= 0) {
                 ::dup2(fd, STDOUT_FILENO);
                 ::dup2(fd, STDERR_FILENO);
                 if (fd > STDERR_FILENO) ::close(fd);
             }
-            aplicarEntorno(entorno);
+            applyEnvironment(environment);
             auto cargv = argvC(args);
             ::execv(cargv[0], cargv.data());
             ::_exit(127);
         }
 
         p.pid = pid;
-        p.terminado = false;
+        p.terminated = false;
         return p;
     }
 
-    // Ejecuta un comando hasta su finalización, capturando stdout+stderr combinados.
-    [[nodiscard]] static SalidaComando ejecutar(const std::vector<std::string>& args,
-                                                const std::vector<std::string>& entorno = {}) {
-        SalidaComando salida;
-        if (args.empty()) return salida;
+    // Runs a command until completion, capturing combined stdout+stderr.
+    [[nodiscard]] static CommandOutput run(const std::vector<std::string>& args,
+                                           const std::vector<std::string>& environment = {}) {
+        CommandOutput output;
+        if (args.empty()) return output;
 
         int pipefd[2];
-        if (::pipe2(pipefd, O_CLOEXEC) != 0) return salida;
+        if (::pipe2(pipefd, O_CLOEXEC) != 0) return output;
 
         pid_t pid = ::fork();
         if (pid < 0) {
             ::close(pipefd[0]);
             ::close(pipefd[1]);
-            return salida;
+            return output;
         }
         if (pid == 0) {
             ::close(pipefd[0]);
             ::dup2(pipefd[1], STDOUT_FILENO);
             ::dup2(pipefd[1], STDERR_FILENO);
             if (pipefd[1] > STDERR_FILENO) ::close(pipefd[1]);
-            aplicarEntorno(entorno);
+            applyEnvironment(environment);
             auto cargv = argvC(args);
             ::execv(cargv[0], cargv.data());
             ::_exit(127);
@@ -134,47 +134,47 @@ struct Proceso {
         for (;;) {
             ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
             if (n > 0) {
-                salida.texto.append(buf, static_cast<std::size_t>(n));
+                output.text.append(buf, static_cast<std::size_t>(n));
             } else if (n == 0 || errno != EINTR) {
                 break;
             }
         }
         ::close(pipefd[0]);
 
-        int estado = 0;
-        while (::waitpid(pid, &estado, 0) < 0 && errno == EINTR) {}
-        salida.codigo = WIFEXITED(estado) ? WEXITSTATUS(estado) : -1;
-        return salida;
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        output.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        return output;
     }
 
-    bool detener(int espera_ms = 3000) {
+    bool stop(int wait_ms = 3000) {
         if (pid <= 0) {
-            terminado = true;
+            terminated = true;
             return true;
         }
-        if (!terminado) {
+        if (!terminated) {
             ::kill(pid, SIGTERM);
-            const auto limite = std::chrono::steady_clock::now() +
-                                std::chrono::milliseconds(espera_ms);
-            while (std::chrono::steady_clock::now() < limite) {
-                int estado = 0;
-                pid_t r = ::waitpid(pid, &estado, WNOHANG);
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(wait_ms);
+            while (std::chrono::steady_clock::now() < deadline) {
+                int status = 0;
+                pid_t r = ::waitpid(pid, &status, WNOHANG);
                 if (r == pid) {
-                    terminado = true;
+                    terminated = true;
                     break;
                 }
                 if (r < 0) {
                     if (errno == EINTR) continue;
-                    terminado = true; // ECHILD: ya recogido
+                    terminated = true; // ECHILD: already reaped
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            if (!terminado) {
+            if (!terminated) {
                 ::kill(pid, SIGKILL);
-                int estado = 0;
-                while (::waitpid(pid, &estado, 0) < 0 && errno == EINTR) {}
-                terminado = true;
+                int status = 0;
+                while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                terminated = true;
             }
         }
         pid = -1;
@@ -182,13 +182,13 @@ struct Proceso {
     }
 };
 
-inline bool esperarSocket(const std::filesystem::path& ruta, int timeout_ms = 4000) {
-    const std::string s = ruta.string();
+inline bool waitForSocket(const std::filesystem::path& path, int timeout_ms = 4000) {
+    const std::string s = path.string();
     if (s.size() >= sizeof(sockaddr_un::sun_path)) return false;
 
-    const auto limite = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < limite) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd >= 0) {
             sockaddr_un addr{};
@@ -205,7 +205,7 @@ inline bool esperarSocket(const std::filesystem::path& ruta, int timeout_ms = 40
     return false;
 }
 
-inline uint16_t puertoLibre() {
+inline uint16_t freePort() {
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return 0;
 
@@ -218,19 +218,19 @@ inline uint16_t puertoLibre() {
         return 0;
     }
     socklen_t len = sizeof(addr);
-    uint16_t puerto = 0;
+    uint16_t port = 0;
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-        puerto = ntohs(addr.sin_port);
+        port = ntohs(addr.sin_port);
     }
     ::close(fd);
-    return puerto;
+    return port;
 }
 
-inline bool esperarPuerto(uint16_t puerto, int timeout_ms = 4000) {
-    if (puerto == 0) return false;
-    const auto limite = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < limite) {
+inline bool waitForPort(uint16_t port, int timeout_ms = 4000) {
+    if (port == 0) return false;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
         int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd >= 0) {
             timeval tv{3, 0};
@@ -238,7 +238,7 @@ inline bool esperarPuerto(uint16_t puerto, int timeout_ms = 4000) {
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            addr.sin_port = htons(puerto);
+            addr.sin_port = htons(port);
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 ::close(fd);
                 return true;

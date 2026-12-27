@@ -7,7 +7,7 @@
 namespace py = pybind11;
 
 void init_sys_bindings(py::module_& m) {
-    m.doc() = "Libreria modular C++20: Tiempo, Hardware y Momentos";
+    m.doc() = "C++20 modular library: Time, Hardware and Moments";
 
     py::class_<klib::Time>(m, "Time")
         .def(py::init<int, int, int>())
@@ -25,7 +25,7 @@ void init_sys_bindings(py::module_& m) {
         .def("__str__", &klib::Date::toString);
 
     py::class_<klib::Instant, klib::Time, klib::Date>(m, "Instant")
-        .def_static("now", &klib::Instant::now, py::arg("label") = "ahora")
+        .def_static("now", &klib::Instant::now, py::arg("label") = "now")
         .def_property_readonly("compact", &klib::Instant::compact)
         .def_property_readonly("label", &klib::Instant::label)
         .def("__str__", &klib::Instant::toString);

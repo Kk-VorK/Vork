@@ -1,6 +1,6 @@
 """
-klib_store.py — Capa de Alto Nivel (Tablas JSON, Consultas y Caché TTL)
-Construido directamente sobre klib_client.py (Cero dependencias externas).
+klib_store.py — High-Level Layer (JSON Tables, Queries and TTL Cache)
+Built directly on klib_client.py (zero external dependencies).
 """
 
 from __future__ import annotations
@@ -13,26 +13,26 @@ from typing import Any
 
 try:
     from .klib_client import (
-        CeldaValor,
+        CellValue,
         KlibAuthError,
         KlibClient,
         KlibError,
         KlibNotFoundError,
-        RegistroConsulta,
+        QueryRecord,
     )
 except ImportError:
     from klib_client import (  # type: ignore
-        CeldaValor,
+        CellValue,
         KlibAuthError,
         KlibClient,
         KlibError,
         KlibNotFoundError,
-        RegistroConsulta,
+        QueryRecord,
     )
 
 
 class KlibStore:
-    """Almacén de alto nivel para reemplazar PostgreSQL/SQLite y cachés volátiles en RAM."""
+    """High-level store to replace PostgreSQL/SQLite and volatile in-RAM caches."""
 
     def __init__(
         self,
@@ -46,12 +46,12 @@ class KlibStore:
         self.timeout = timeout
         self._explicit_token = token
         self._client: KlibClient | None = None
-        self._tablas_listas: set[str] = set()
+        self._known_tables: set[str] = set()
         self._ram_fallback: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
     def client(self) -> KlibClient:
-        """Inicialización perezosa de KlibClient para evitar fallos al importar el módulo."""
+        """Lazy KlibClient initialization to avoid failures when importing the module."""
         if self._client is None:
             self._client = KlibClient(
                 base_url=self.base_url,
@@ -61,30 +61,30 @@ class KlibStore:
             )
         return self._client
 
-    def disponible(self) -> bool:
-        """Comprueba si klib-http está accesible y autenticado."""
+    def is_available(self) -> bool:
+        """Checks whether klib-http is reachable and authenticated."""
         try:
             return self.client.ping()
         except Exception:
             return False
 
     def ensure_table(self, table: str) -> None:
-        """Crea la tabla en la bóveda si aún no se ha verificado."""
-        if table in self._tablas_listas:
+        """Creates the table in the vault if it has not been verified yet."""
+        if table in self._known_tables:
             return
         self.client.create_table(table)
-        self._tablas_listas.add(table)
+        self._known_tables.add(table)
 
-    # --- Operaciones tipo Tabla SQL (Filas JSON) ---
+    # --- SQL-like Table Operations (JSON Rows) ---
 
     def put_row(self, table: str, key: str, row: dict[str, Any]) -> dict[str, Any]:
-        """Inserta o actualiza un registro dict serializado como JSON."""
+        """Inserts or updates a dict record serialized as JSON."""
         self.ensure_table(table)
-        serializado = json.dumps(row, ensure_ascii=False, default=str)
-        return self.client.put(table, key, serializado, type_hint="string")
+        serialized = json.dumps(row, ensure_ascii=False, default=str)
+        return self.client.put(table, key, serialized, type_hint="string")
 
     def get_row(self, table: str, key: str) -> dict[str, Any] | None:
-        """Obtiene una fila por su clave exacta; devuelve None si no existe."""
+        """Gets a row by its exact key; returns None if it does not exist."""
         try:
             raw = self.client.get(table, key)
         except KlibNotFoundError:
@@ -100,7 +100,7 @@ class KlibStore:
         return {"value": raw}
 
     def delete_row(self, table: str, key: str) -> bool:
-        """Elimina una fila por su clave."""
+        """Deletes a row by its key."""
         try:
             return self.client.delete(table, key)
         except KlibNotFoundError:
@@ -115,7 +115,7 @@ class KlibStore:
         last: int | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Consulta filas ordenadas por prefijo, rango o últimos N registros."""
+        """Queries rows ordered by prefix, range or last N records."""
         try:
             if start is not None or end is not None:
                 t = urllib.parse.quote(table, safe="")
@@ -124,57 +124,57 @@ class KlibStore:
                     f"/v1/kv/{t}",
                     query={"start": start, "end": end, "limit": limit},
                 )
-                registros = [
-                    RegistroConsulta(i["key"], i["type"], i["value"], i["timestamp_ns"])
+                records = [
+                    QueryRecord(i["key"], i["type"], i["value"], i["timestamp_ns"])
                     for i in res.get("items", [])
                 ]
             elif last is not None:
-                registros = self.client.last_n(table, n=last)
+                records = self.client.last_n(table, n=last)
             else:
-                registros = self.client.scan_prefix(table, prefix=prefix, limit=limit)
+                records = self.client.scan_prefix(table, prefix=prefix, limit=limit)
         except KlibNotFoundError:
             return []
 
-        filas: list[dict[str, Any]] = []
-        for reg in registros:
-            base = {"_key": reg.key, "_ts_ns": reg.timestamp_ns}
-            if isinstance(reg.value, str):
+        rows: list[dict[str, Any]] = []
+        for record in records:
+            base = {"_key": record.key, "_ts_ns": record.timestamp_ns}
+            if isinstance(record.value, str):
                 try:
-                    parsed = json.loads(reg.value)
+                    parsed = json.loads(record.value)
                     if isinstance(parsed, dict):
-                        filas.append({**base, **parsed})
+                        rows.append({**base, **parsed})
                         continue
                 except json.JSONDecodeError:
                     pass
-            filas.append({**base, "value": reg.value})
-        return filas
+            rows.append({**base, "value": record.value})
+        return rows
 
-    # --- Operaciones Tipadas Nativas (i64, f64, bool, r3, moment, bytes) ---
+    # --- Native Typed Operations (i64, f64, bool, r3, moment, bytes) ---
 
-    def put_typed(self, table: str, key: str, value: CeldaValor, type_hint: str | None = None) -> dict[str, Any]:
-        """Guarda un valor usando inferencia o tipo nativo de VorCelda."""
+    def put_typed(self, table: str, key: str, value: CellValue, type_hint: str | None = None) -> dict[str, Any]:
+        """Stores a value using inference or a native VorCell type."""
         self.ensure_table(table)
         return self.client.put(table, key, value, type_hint=type_hint)
 
     def get_typed(self, table: str, key: str, default: Any = None) -> Any:
-        """Recupera un valor nativo; devuelve `default` si no existe."""
+        """Retrieves a native value; returns `default` if it does not exist."""
         try:
             return self.client.get(table, key)
         except KlibNotFoundError:
             return default
 
     def save_now(self) -> bool:
-        """Fuerza volcado atómico a .k y compactación del WAL .w."""
+        """Forces an atomic .k flush and WAL .w compaction."""
         return self.client.save()
 
-    # --- Caché con TTL y respaldo automático en RAM ---
+    # --- TTL Cache with Automatic In-RAM Fallback ---
 
     def get_cache(self, key: str, ttl_seconds: int = 900, table: str = "cache") -> Any:
-        """Lee un objeto cacheado comprobando su antigüedad con timestamp_ns de klib."""
-        ahora = time.time()
-        ram_item = self._ram_fallback.get((table, key))
-        if ram_item and (ahora - ram_item["ts"] < ttl_seconds):
-            return ram_item["data"]
+        """Reads a cached object while checking its age using klib timestamp_ns."""
+        now = time.time()
+        ram_entry = self._ram_fallback.get((table, key))
+        if ram_entry and (now - ram_entry["ts"] < ttl_seconds):
+            return ram_entry["data"]
 
         try:
             t = urllib.parse.quote(table, safe="")
@@ -184,22 +184,22 @@ class KlibStore:
             if ts_ns and (time.time_ns() - ts_ns) > (ttl_seconds * 1_000_000_000):
                 return None
             data = json.loads(res["value"]) if isinstance(res["value"], str) else res["value"]
-            self._ram_fallback[(table, key)] = {"ts": ahora, "data": data}
+            self._ram_fallback[(table, key)] = {"ts": now, "data": data}
             return data
         except Exception:
             return None
 
     def set_cache(self, key: str, data: Any, table: str = "cache") -> None:
-        """Guarda cualquier estructura JSON en caché persistente y actualiza respaldo en RAM."""
+        """Stores any JSON structure in the persistent cache and updates the RAM backup."""
         self._ram_fallback[(table, key)] = {"ts": time.time(), "data": data}
         try:
             self.ensure_table(table)
-            serializado = json.dumps(data, ensure_ascii=False, default=str)
-            self.client.put(table, key, serializado, type_hint="string")
+            serialized = json.dumps(data, ensure_ascii=False, default=str)
+            self.client.put(table, key, serialized, type_hint="string")
         except Exception:
             pass
 
 
-# Instancia global lista para importar en cualquier contenedor:
+# Global instance ready to import in any container:
 # from klib_sdk.klib_store import db
 db = KlibStore()

@@ -17,112 +17,112 @@
 using namespace klib;
 using klib::tests::TempDir;
 
-KLIB_TEST("platform/memoria_pagina_y_blindaje") {
+KLIB_TEST("platform/memory_page_and_locking") {
     const std::size_t ps = platform::page_size();
     CHECK(ps >= 4096);
     CHECK((ps & (ps - 1)) == 0);
 
-    const auto tm0 = seguridad::obtenerTelemetriaMemoria();
-    CHECK(tm0.tamano_pagina_bytes == ps);
-    CHECK(tm0.soporte_posix_activo == platform::kHasMemoryLock);
+    const auto tm0 = security::getMemoryTelemetry();
+    CHECK(tm0.page_size_bytes == ps);
+    CHECK(tm0.posix_support_active == platform::kHasMemoryLock);
 
-    std::vector<std::uint8_t> bloque(ps * 2, 0xAB);
-    const auto estado = seguridad::blindarRegionRAM(bloque.data(), bloque.size());
-    CHECK(!estado.excluido_coredump || platform::kHasDumpExclusion);
-    CHECK(estado.anclado_ram != estado.degradado);
-    seguridad::desblindarRegionRAM(bloque.data(), bloque.size(), estado);
-    CHECK(bloque.front() == 0xAB);
+    std::vector<std::uint8_t> block(ps * 2, 0xAB);
+    const auto status = security::lockMemoryRegion(block.data(), block.size());
+    CHECK(!status.coredump_excluded || platform::kHasDumpExclusion);
+    CHECK(status.ram_locked != status.degraded);
+    security::unlockMemoryRegion(block.data(), block.size(), status);
+    CHECK(block.front() == 0xAB);
 }
 
-KLIB_TEST("platform/archivo_atomico_y_permisos") {
+KLIB_TEST("platform/atomic_file_and_permissions") {
     TempDir tmp("platform_file");
-    const std::filesystem::path ruta = tmp("datos.bin");
+    const std::filesystem::path path = tmp("data.bin");
 
     const std::array<std::uint8_t, 5> original{1, 2, 3, 4, 5};
     std::error_code ec;
-    REQUIRE(platform::atomic_write_file(ruta, original, 0600, &ec));
+    REQUIRE(platform::atomic_write_file(path, original, 0600, &ec));
     CHECK(!ec);
-    CHECK(std::filesystem::exists(ruta));
-    CHECK(std::filesystem::file_size(ruta) == original.size());
+    CHECK(std::filesystem::exists(path));
+    CHECK(std::filesystem::file_size(path) == original.size());
 
-    std::vector<std::uint8_t> leido;
-    REQUIRE(platform::read_file(ruta, leido, &ec));
+    std::vector<std::uint8_t> read_back;
+    REQUIRE(platform::read_file(path, read_back, &ec));
     CHECK(!ec);
-    CHECK(leido == std::vector<std::uint8_t>(original.begin(), original.end()));
+    CHECK(read_back == std::vector<std::uint8_t>(original.begin(), original.end()));
 
 #if !defined(_WIN32)
-    const auto permisos = std::filesystem::status(ruta).permissions();
-    constexpr auto rw_propietario =
+    const auto permissions = std::filesystem::status(path).permissions();
+    constexpr auto owner_rw =
         std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
-    CHECK((permisos & rw_propietario) == rw_propietario);
-    CHECK((permisos & (std::filesystem::perms::group_all |
-                       std::filesystem::perms::others_all)) ==
+    CHECK((permissions & owner_rw) == owner_rw);
+    CHECK((permissions & (std::filesystem::perms::group_all |
+                          std::filesystem::perms::others_all)) ==
           std::filesystem::perms::none);
 #endif
 
-    const std::array<std::uint8_t, 3> nuevo{9, 8, 7};
-    REQUIRE(platform::atomic_write_file(ruta, nuevo, 0600));
-    REQUIRE(platform::read_file(ruta, leido));
-    CHECK(leido == std::vector<std::uint8_t>(nuevo.begin(), nuevo.end()));
+    const std::array<std::uint8_t, 3> newer{9, 8, 7};
+    REQUIRE(platform::atomic_write_file(path, newer, 0600));
+    REQUIRE(platform::read_file(path, read_back));
+    CHECK(read_back == std::vector<std::uint8_t>(newer.begin(), newer.end()));
 
-    bool temporal_residual = false;
-    for (const auto& entrada : std::filesystem::directory_iterator(tmp.ruta)) {
-        if (entrada.path().filename().string().find(".tmp.") != std::string::npos) {
-            temporal_residual = true;
+    bool leftover_temp = false;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+        if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+            leftover_temp = true;
         }
     }
-    CHECK(!temporal_residual);
+    CHECK(!leftover_temp);
 
-    const std::array<std::uint8_t, 1> uno{1};
-    std::error_code error_fallido;
-    CHECK(!platform::atomic_write_file(tmp("no_existe") / "x.bin", uno, 0600, &error_fallido));
-    CHECK(static_cast<bool>(error_fallido));
+    const std::array<std::uint8_t, 1> one{1};
+    std::error_code failed_error;
+    CHECK(!platform::atomic_write_file(tmp("does_not_exist") / "x.bin", one, 0600, &failed_error));
+    CHECK(static_cast<bool>(failed_error));
 }
 
-KLIB_TEST("platform/socket_unix_timeouts_y_peer") {
+KLIB_TEST("platform/unix_socket_timeouts_and_peer") {
     TempDir tmp("platform_sock");
-    const std::filesystem::path ruta = tmp("vortex.sock");
+    const std::filesystem::path path = tmp("vortex.sock");
     std::error_code ec;
 
-    auto servidor = platform::listen_unix(ruta, 0660, 16, &ec);
-    REQUIRE(servidor.has_value());
-    auto cliente = platform::connect_unix(ruta, &ec);
-    REQUIRE(cliente.has_value());
-    CHECK(platform::wait_readable(*servidor, std::chrono::milliseconds(1000)));
+    auto server = platform::listen_unix(path, 0660, 16, &ec);
+    REQUIRE(server.has_value());
+    auto client = platform::connect_unix(path, &ec);
+    REQUIRE(client.has_value());
+    CHECK(platform::wait_readable(*server, std::chrono::milliseconds(1000)));
 
-    auto aceptado = platform::accept_socket(*servidor, &ec);
-    REQUIRE(aceptado.has_value());
-    CHECK(platform::set_socket_timeouts(*cliente, std::chrono::milliseconds(2000),
+    auto accepted = platform::accept_socket(*server, &ec);
+    REQUIRE(accepted.has_value());
+    CHECK(platform::set_socket_timeouts(*client, std::chrono::milliseconds(2000),
                                         std::chrono::milliseconds(2000)));
-    CHECK(platform::set_socket_timeouts(*aceptado, std::chrono::milliseconds(2000),
+    CHECK(platform::set_socket_timeouts(*accepted, std::chrono::milliseconds(2000),
                                         std::chrono::milliseconds(2000)));
 
-    const auto identidad = platform::peer_identity(*aceptado);
+    const auto identity = platform::peer_identity(*accepted);
 #if !defined(_WIN32)
-    REQUIRE(identidad.has_value());
-    CHECK(identidad->valid());
-    CHECK(identidad->subject.starts_with("uid:"));
-    CHECK(identidad->uid.has_value());
+    REQUIRE(identity.has_value());
+    CHECK(identity->valid());
+    CHECK(identity->subject.starts_with("uid:"));
+    CHECK(identity->uid.has_value());
 #else
-    CHECK(!identidad.has_value() || identidad->valid());
+    CHECK(!identity.has_value() || identity->valid());
 #endif
 
-    const std::array<std::uint8_t, 4> envio{1, 2, 3, 4};
-    std::array<std::uint8_t, 4> recibo{};
-    CHECK(platform::send_all(*cliente, envio));
-    CHECK(platform::wait_readable(*aceptado, std::chrono::milliseconds(1000)));
-    CHECK(platform::recv_all(*aceptado, recibo));
-    CHECK(recibo == envio);
+    const std::array<std::uint8_t, 4> sent{1, 2, 3, 4};
+    std::array<std::uint8_t, 4> received{};
+    CHECK(platform::send_all(*client, sent));
+    CHECK(platform::wait_readable(*accepted, std::chrono::milliseconds(1000)));
+    CHECK(platform::recv_all(*accepted, received));
+    CHECK(received == sent);
 
-    platform::shutdown_socket(*cliente);
-    platform::close_socket(*cliente);
-    platform::close_socket(*aceptado);
-    platform::close_socket(*servidor);
+    platform::shutdown_socket(*client);
+    platform::close_socket(*client);
+    platform::close_socket(*accepted);
+    platform::close_socket(*server);
     std::error_code rm_ec;
-    std::filesystem::remove(ruta, rm_ec);
+    std::filesystem::remove(path, rm_ec);
 }
 
-KLIB_TEST("platform/utilidades_rutas_y_hardware") {
+KLIB_TEST("platform/path_utilities_and_hardware") {
     std::array<std::uint8_t, 32> a{};
     std::array<std::uint8_t, 32> b{};
     CHECK(platform::secure_random_bytes(a));
@@ -133,33 +133,33 @@ KLIB_TEST("platform/utilidades_rutas_y_hardware") {
     CHECK(platform::localtime_safe(0, tm));
     CHECK(tm.tm_year >= 69);
 
-    const auto& rutas = platform::default_paths();
-    CHECK(!rutas.socket.empty());
-    CHECK(!rutas.data_dir.empty());
-    CHECK(!rutas.token_file.empty());
+    const auto& paths = platform::default_paths();
+    CHECK(!paths.socket.empty());
+    CHECK(!paths.data_dir.empty());
+    CHECK(!paths.token_file.empty());
 
-    const auto memoria = HardwareMonitor::memory();
-    CHECK(!memoria || (memoria->total_mb >= 0 && memoria->used_mb >= 0));
+    const auto memory = HardwareMonitor::memory();
+    CHECK(!memory || (memory->total_mb >= 0 && memory->used_mb >= 0));
     const auto temp = HardwareMonitor::cpuTemperature();
     CHECK(!temp || *temp >= 0.0);
     const auto freq = HardwareMonitor::cpuFrequencyMhz();
     CHECK(!freq || *freq >= 0);
     const auto load = HardwareMonitor::loadAverage1m();
     CHECK(!load || *load >= 0.0);
-    const auto disco = HardwareMonitor::rootDisk();
-    CHECK(!disco || (disco->total_gb >= 0.0 && disco->usage_percent >= 0.0));
+    const auto disk = HardwareMonitor::rootDisk();
+    CHECK(!disk || (disk->total_gb >= 0.0 && disk->usage_percent >= 0.0));
     const auto uptime = HardwareMonitor::uptimeFormatted();
     CHECK(!uptime || !uptime->empty());
 
     const auto epoch = Instant::fromEpochNs(0, "epoch");
     CHECK(epoch.year() >= 1969 && epoch.year() <= 1970);
 
-    const auto momento = Moment::capture("platform_test");
-    CHECK(VortexTraits<Moment>::validar(momento));
-    CHECK(momento.timestamp().year() >= 2020);
-    const auto serializado = VortexTraits<Moment>::toBytes(momento);
-    const auto recuperado = VortexTraits<Moment>::fromBytes(serializado);
-    CHECK(recuperado.cpuTemp().has_value() == momento.cpuTemp().has_value());
-    CHECK(recuperado.memory().has_value() == momento.memory().has_value());
-    CHECK(VortexTraits<Moment>::validar(recuperado));
+    const auto moment = Moment::capture("platform_test");
+    CHECK(VorTraits<Moment>::validate(moment));
+    CHECK(moment.timestamp().year() >= 2020);
+    const auto serialized = VorTraits<Moment>::toBytes(moment);
+    const auto recovered = VorTraits<Moment>::fromBytes(serialized);
+    CHECK(recovered.cpuTemp().has_value() == moment.cpuTemp().has_value());
+    CHECK(recovered.memory().has_value() == moment.memory().has_value());
+    CHECK(VorTraits<Moment>::validate(recovered));
 }

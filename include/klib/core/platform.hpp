@@ -974,6 +974,27 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 #endif
 }
 
+// Lee al menos un byte disponible sin exigir completar el buffer (para tramas
+// incrementales como HTTP o RESP). Devuelve std::nullopt en EOF, timeout o error.
+[[nodiscard]] inline std::optional<std::size_t> recv_some(
+    SocketHandle s,
+    std::span<std::uint8_t> destino) noexcept {
+    if (s == kInvalidSocket || destino.empty()) return std::nullopt;
+#if defined(_WIN32)
+    const int lote = static_cast<int>(
+        std::min<std::size_t>(destino.size(), 0x7FFFFFFFu));
+    const int n = ::recv(detail::to_native_socket(s),
+                         reinterpret_cast<char*>(destino.data()), lote, 0);
+#else
+    ssize_t n = -1;
+    do {
+        n = ::recv(s, destino.data(), destino.size(), 0);
+    } while (n < 0 && errno == EINTR);
+#endif
+    if (n <= 0) return std::nullopt;
+    return static_cast<std::size_t>(n);
+}
+
 struct PeerIdentity {
     std::optional<std::uint64_t> uid;
     std::optional<std::uint64_t> gid;

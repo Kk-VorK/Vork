@@ -1,3 +1,5 @@
+#ifndef _WIN32
+
 #include "runner.hpp"
 #include "test_process.hpp"
 #include "test_temp.hpp"
@@ -533,3 +535,5 @@ KLIB_TEST("security/ipc_validacion_y_apagado_con_clientes") {
     CHECK(ent.daemon.detener(3000));
     CHECK(!std::filesystem::exists(ent.socket));
 }
+
+#endif // !_WIN32

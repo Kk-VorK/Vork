@@ -2,22 +2,12 @@
 // Versión: v2.5.0 — Membrana Plasmática REST/JSON + Panel Web de Observabilidad
 // C++23 puro (cero dependencias externas) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -37,12 +28,15 @@
 #include <variant>
 #include <vector>
 
+#include "klib/core/platform.hpp"
 #include "klib/ipc/client.hpp"
 #include "klib/ipc/protocol.hpp"
 #include "klib/math/space.hpp"
 #include "klib/sys/moment.hpp"
 
 namespace {
+
+using namespace klib;
 
 constexpr std::size_t MAX_CLIENTES = 128;
 constexpr std::size_t MAX_HEADER_BYTES = 64 * 1024;
@@ -58,15 +52,15 @@ inline constexpr std::string_view CABECERA_CSP =
     "frame-ancestors 'none'; form-action 'self'";
 
 std::atomic<bool> g_running{true};
-std::atomic<int> g_server_fd{-1};
+std::atomic<klib::platform::SocketHandle> g_server_fd{klib::platform::kInvalidSocket};
 std::atomic<std::size_t> g_clientes_activos{0};
 
-void signal_handler(int) {
+void signal_handler() noexcept {
     g_running.store(false, std::memory_order_release);
-    const int fd = g_server_fd.exchange(-1);
-    if (fd >= 0) {
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+    const auto fd = g_server_fd.exchange(klib::platform::kInvalidSocket);
+    if (fd != klib::platform::kInvalidSocket) {
+        klib::platform::shutdown_socket(fd);
+        klib::platform::close_socket(fd);
     }
 }
 
@@ -820,57 +814,41 @@ public:
     }
 
     int run() {
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            std::cerr << "[klib-http] Error creando socket TCP\n";
+        std::error_code ec;
+        auto servidor = platform::listen_tcp(host_, port_, 128, &ec);
+        if (!servidor) {
+            if (ec == std::errc::invalid_argument) {
+                std::cerr << "[klib-http] Dirección IP inválida: " << host_ << "\n";
+            } else {
+                std::cerr << "[klib-http] Error abriendo TCP " << host_ << ":" << port_
+                          << ": " << ec.message() << "\n";
+            }
             return 1;
         }
+        const platform::SocketHandle fd = *servidor;
         g_server_fd.store(fd);
-
-        int opt = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port_);
-        if (::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr) <= 0) {
-            std::cerr << "[klib-http] Dirección IP inválida: " << host_ << "\n";
-            ::close(fd);
-            return 1;
-        }
-
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-            std::cerr << "[klib-http] Error en bind(" << host_ << ":" << port_ << ")\n";
-            ::close(fd);
-            return 1;
-        }
-
-        if (::listen(fd, 128) < 0) {
-            std::cerr << "[klib-http] Error en listen()\n";
-            ::close(fd);
-            return 1;
-        }
 
         std::cout << "[klib-http] Membrana Plasmática REST/JSON + UI activa en http://"
                   << host_ << ":" << port_ << " -> IPC(" << socket_path_ << ")\n";
 
         while (g_running.load(std::memory_order_acquire)) {
-            sockaddr_in client_addr{};
-            socklen_t client_len = sizeof(client_addr);
-            const int client_fd = ::accept(fd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-            if (client_fd < 0) {
+            if (!platform::wait_readable(fd, std::chrono::milliseconds(500))) continue;
+            auto client_fd = platform::accept_socket(fd);
+            if (!client_fd) {
                 if (!g_running.load(std::memory_order_acquire)) break;
                 continue;
             }
             if (g_clientes_activos.load(std::memory_order_relaxed) >= MAX_CLIENTES) {
-                send_response(client_fd, {503, "Service Unavailable", "application/json",
-                                          R"({"ok":false,"error":"too_many_connections"})"});
-                ::close(client_fd);
+                send_response(*client_fd, {503, "Service Unavailable", "application/json",
+                                           R"({"ok":false,"error":"too_many_connections"})"});
+                platform::close_socket(*client_fd);
                 continue;
             }
             g_clientes_activos.fetch_add(1, std::memory_order_relaxed);
-            std::thread(&HttpBridgeServer::handle_client, this, client_fd).detach();
+            std::thread(&HttpBridgeServer::handle_client, this, *client_fd).detach();
         }
+        const auto fd_actual = g_server_fd.exchange(platform::kInvalidSocket);
+        if (fd_actual != platform::kInvalidSocket) platform::close_socket(fd_actual);
         return 0;
     }
 
@@ -895,16 +873,7 @@ private:
 
     [[nodiscard]] static std::string generarIdSesion() {
         std::array<uint8_t, 32> bytes{};
-        const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return {};
-        std::size_t leidos = 0;
-        while (leidos < bytes.size()) {
-            const ssize_t n = ::read(fd, bytes.data() + leidos, bytes.size() - leidos);
-            if (n <= 0) break;
-            leidos += static_cast<std::size_t>(n);
-        }
-        ::close(fd);
-        if (leidos != bytes.size()) return {};
+        if (!platform::secure_random_bytes(bytes)) return {};
         static constexpr char HEX[] = "0123456789abcdef";
         std::string id;
         id.reserve(bytes.size() * 2);
@@ -966,21 +935,16 @@ private:
         return comparacionConstante(auth.substr(prefix.size()), token_);
     }
 
-    void handle_client(int client_fd) {
+    void handle_client(platform::SocketHandle client_fd) {
         ClienteGuard guard;
         const auto deadline = std::chrono::steady_clock::now() + REQUEST_DEADLINE;
-        timeval tv{};
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        int nodelay = 1;
-        ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)platform::set_socket_timeouts(client_fd, std::chrono::seconds(5),
+                                            std::chrono::seconds(5));
+        (void)platform::set_tcp_nodelay(client_fd, true);
 
         std::string raw;
         raw.reserve(4096);
-        char buf[4096];
+        std::array<uint8_t, 4096> buf{};
         size_t header_end = std::string::npos;
         size_t content_length = 0;
         bool error_cl = false;
@@ -991,16 +955,16 @@ private:
                 timeout = true;
                 break;
             }
-            const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            raw.append(buf, static_cast<std::size_t>(n));
+            const auto n = platform::recv_some(client_fd, buf);
+            if (!n) break;
+            raw.append(reinterpret_cast<const char*>(buf.data()), *n);
             if (header_end == std::string::npos) {
                 header_end = raw.find("\r\n\r\n");
                 if (header_end != std::string::npos) {
                     if (header_end > MAX_HEADER_BYTES) {
                         send_response(client_fd, {431, "Request Header Fields Too Large", "application/json",
                                                   R"({"ok":false,"error":"headers_too_large"})"});
-                        ::close(client_fd);
+                        platform::close_socket(client_fd);
                         return;
                     }
                     std::string_view hdr_block(raw.data(), header_end);
@@ -1020,7 +984,7 @@ private:
             }
             if (raw.size() > MAX_HEADER_BYTES + MAX_BODY_BYTES) {
                 send_response(client_fd, {413, "Payload Too Large", "application/json", R"({"ok":false,"error":"payload_too_large"})"});
-                ::close(client_fd);
+                platform::close_socket(client_fd);
                 return;
             }
             if (header_end != std::string::npos && raw.size() >= header_end + 4 + content_length) {
@@ -1030,40 +994,37 @@ private:
 
         if (timeout) {
             send_response(client_fd, {408, "Request Timeout", "application/json", R"({"ok":false,"error":"request_timeout"})"});
-            ::close(client_fd);
+            platform::close_socket(client_fd);
             return;
         }
         if (error_cl) {
             send_response(client_fd, {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_content_length"})"});
-            ::close(client_fd);
+            platform::close_socket(client_fd);
             return;
         }
         if (header_end == std::string::npos) {
             send_response(client_fd, {400, "Bad Request", "application/json", R"({"ok":false,"error":"malformed_http"})"});
-            ::close(client_fd);
+            platform::close_socket(client_fd);
             return;
         }
 
         HttpRequest req;
         if (!parse_request(raw, header_end, content_length, req)) {
             send_response(client_fd, {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_request_line"})"});
-            ::close(client_fd);
+            platform::close_socket(client_fd);
             return;
         }
 
         HttpResponse res = route_request(req);
         send_response(client_fd, res);
-        ::close(client_fd);
+        platform::close_socket(client_fd);
     }
 
-    static void send_response(int fd, const HttpResponse& res) {
-        std::string payload = res.serialize();
-        size_t sent = 0;
-        while (sent < payload.size()) {
-            ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent, MSG_NOSIGNAL);
-            if (n <= 0) break;
-            sent += static_cast<size_t>(n);
-        }
+    static void send_response(platform::SocketHandle fd, const HttpResponse& res) {
+        const std::string payload = res.serialize();
+        (void)platform::send_all(
+            fd, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(payload.data()),
+                                         payload.size()));
     }
 
     static bool parse_request(const std::string& raw, size_t header_end, size_t content_length, HttpRequest& req) {
@@ -1394,10 +1355,11 @@ private:
 } // namespace
 
 int main(int argc, char* argv[]) {
+    const auto rutas = klib::platform::default_paths();
     std::string host = "127.0.0.1";
     uint16_t port = 8085;
-    std::string socket_path = "/run/klibd/vortex.sock";
-    std::string token_file = "/etc/klibd/http.token";
+    std::string socket_path = rutas.socket.string();
+    std::string token_file = rutas.token_file.string();
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -1426,9 +1388,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
-    std::signal(SIGPIPE, SIG_IGN);
+    klib::platform::install_shutdown_handler(signal_handler);
+    klib::platform::suppress_sigpipe();
 
     HttpBridgeServer server(host, port, socket_path, std::move(token));
     return server.run();

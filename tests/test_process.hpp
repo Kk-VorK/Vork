@@ -1,5 +1,7 @@
 #pragma once
 
+#ifndef _WIN32
+
 // Utilidades POSIX para lanzar y limpiar procesos hijos en pruebas de integración:
 // SIGTERM + waitpid con escalado a SIGKILL, espera de sockets/puertos y captura de salida.
 
@@ -249,3 +251,5 @@ inline bool esperarPuerto(uint16_t puerto, int timeout_ms = 4000) {
 }
 
 } // namespace klib::tests
+
+#endif // !_WIN32

@@ -1,5 +1,5 @@
 [Unit]
-Description=klib-redis - Puente RESP/Redis hacia klibd (Capa 3)
+Description=klib-redis - RESP/Redis Bridge to klibd (Layer 3)
 After=klibd.service
 Requires=klibd.service
 

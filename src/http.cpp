@@ -1,6 +1,6 @@
-// src/klib_http.cpp
-// Versión: v2.5.0 — Membrana Plasmática REST/JSON + Panel Web de Observabilidad
-// C++23 puro (cero dependencias externas) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
+// src/http.cpp
+// Version: v2.5.1 — REST/JSON Plasma Membrane + Web Observability Panel
+// Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
 #include <array>
@@ -38,7 +38,7 @@ namespace {
 
 using namespace klib;
 
-constexpr std::size_t MAX_CLIENTES = 128;
+constexpr std::size_t MAX_CLIENTS = 128;
 constexpr std::size_t MAX_HEADER_BYTES = 64 * 1024;
 constexpr std::size_t MAX_BODY_BYTES = 1024 * 1024;
 constexpr std::size_t MAX_HEADER_COUNT = 64;
@@ -46,14 +46,14 @@ constexpr std::size_t DEFAULT_LIST_LIMIT = 100;
 constexpr std::size_t MAX_LIST_LIMIT = 1000;
 constexpr std::chrono::milliseconds REQUEST_DEADLINE{15000};
 
-inline constexpr std::string_view CABECERA_CSP =
+inline constexpr std::string_view CSP_HEADER =
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; object-src 'none'; base-uri 'none'; "
     "frame-ancestors 'none'; form-action 'self'";
 
 std::atomic<bool> g_running{true};
 std::atomic<klib::platform::SocketHandle> g_server_fd{klib::platform::kInvalidSocket};
-std::atomic<std::size_t> g_clientes_activos{0};
+std::atomic<std::size_t> g_active_clients{0};
 
 void signal_handler() noexcept {
     g_running.store(false, std::memory_order_release);
@@ -64,7 +64,7 @@ void signal_handler() noexcept {
     }
 }
 
-bool comparacionConstante(std::string_view a, std::string_view b) noexcept {
+bool constantTimeEquals(std::string_view a, std::string_view b) noexcept {
     if (a.empty() || b.empty()) return false;
     volatile uint8_t diff = (a.size() == b.size()) ? 0 : 1;
     const std::size_t max_len = std::max(a.size(), b.size());
@@ -76,7 +76,7 @@ bool comparacionConstante(std::string_view a, std::string_view b) noexcept {
     return diff == 0;
 }
 
-void limpiezaSeguraMemoria(std::string& s) noexcept {
+void secureZeroMemory(std::string& s) noexcept {
     volatile char* ptr = s.data();
     for (std::size_t i = 0; i < s.size(); ++i) {
         ptr[i] = '\0';
@@ -131,9 +131,9 @@ std::string json_escape(std::string_view s) {
 }
 
 // ============================================================================
-// Serialización y Deserialización Nativa de VorCelda (incluye R3 y Moment)
+// Native VorCell Serialization and Deserialization (including R3 and Moment)
 // ============================================================================
-std::string celda_to_json_value(const klib::VorCelda& celda) {
+std::string cellToJsonValue(const klib::VorCell& cell) {
     return std::visit([](const auto& v) -> std::string {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, bool>) {
@@ -149,13 +149,13 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
             oss << "[" << v.x().value() << "," << v.y().value() << "," << v.z().value() << "]";
             return oss.str();
         } else if constexpr (std::is_same_v<T, klib::Moment>) {
-            const auto valor = [](const auto& x) -> std::string {
+            const auto format = [](const auto& x) -> std::string {
                 std::ostringstream out;
                 out << x;
                 return out.str();
             };
             const auto num = [&](const auto& opt) -> std::string {
-                return opt ? valor(*opt) : std::string("null");
+                return opt ? format(*opt) : std::string("null");
             };
             const auto mem = v.memory();
             const auto disk = v.disk();
@@ -167,12 +167,12 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
                 << "\"cpu_temp_c\":" << num(v.cpuTemp()) << ","
                 << "\"cpu_freq_mhz\":" << num(v.cpuFreqMhz()) << ","
                 << "\"load_1m\":" << num(v.load1m()) << ","
-                << "\"mem_used_mb\":" << (mem ? valor(mem->used_mb) : "null") << ","
-                << "\"mem_total_mb\":" << (mem ? valor(mem->total_mb) : "null") << ","
-                << "\"mem_percent\":" << (mem ? valor(mem->usage_percent) : "null") << ","
-                << "\"disk_used_gb\":" << (disk ? valor(disk->used_gb) : "null") << ","
-                << "\"disk_total_gb\":" << (disk ? valor(disk->total_gb) : "null") << ","
-                << "\"disk_percent\":" << (disk ? valor(disk->usage_percent) : "null") << ","
+                << "\"mem_used_mb\":" << (mem ? format(mem->used_mb) : "null") << ","
+                << "\"mem_total_mb\":" << (mem ? format(mem->total_mb) : "null") << ","
+                << "\"mem_percent\":" << (mem ? format(mem->usage_percent) : "null") << ","
+                << "\"disk_used_gb\":" << (disk ? format(disk->used_gb) : "null") << ","
+                << "\"disk_total_gb\":" << (disk ? format(disk->total_gb) : "null") << ","
+                << "\"disk_percent\":" << (disk ? format(disk->usage_percent) : "null") << ","
                 << "\"uptime\":"
                 << (uptime ? "\"" + json_escape(*uptime) + "\"" : std::string("null"))
                 << "}";
@@ -191,11 +191,11 @@ std::string celda_to_json_value(const klib::VorCelda& celda) {
         } else {
             return "null";
         }
-    }, celda);
+    }, cell);
 }
 
-std::string celda_tipo_nombre(const klib::VorCelda& celda) {
-    switch (celda.index()) {
+std::string cellTypeName(const klib::VorCell& cell) {
+    switch (cell.index()) {
         case 0: return "i64";
         case 1: return "f64";
         case 2: return "bool";
@@ -207,7 +207,7 @@ std::string celda_tipo_nombre(const klib::VorCelda& celda) {
     }
 }
 
-std::optional<klib::R3> parse_r3_array(std::string_view raw) {
+std::optional<klib::R3> parseR3Array(std::string_view raw) {
     std::string s = trim(raw);
     if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
         s = s.substr(1, s.size() - 2);
@@ -228,7 +228,7 @@ std::optional<klib::R3> parse_r3_array(std::string_view raw) {
     }
     if (idx != 3) return std::nullopt;
     klib::R3 vec(coords[0], coords[1], coords[2]);
-    if (!klib::VortexTraits<klib::R3>::validar(vec)) return std::nullopt;
+    if (!klib::VorTraits<klib::R3>::validate(vec)) return std::nullopt;
     return vec;
 }
 
@@ -250,38 +250,38 @@ std::optional<std::vector<uint8_t>> parse_hex_bytes(std::string_view raw) {
     return out;
 }
 
-std::optional<klib::VorCelda> json_to_celda(std::string_view raw_val, std::string_view type_hint) {
+std::optional<klib::VorCell> jsonToCell(std::string_view raw_val, std::string_view type_hint) {
     if (type_hint == "int" || type_hint == "i64") {
         char* endp = nullptr;
         std::string s = trim(raw_val);
         long long v = std::strtoll(s.c_str(), &endp, 10);
         if (endp == s.c_str()) return std::nullopt;
-        return klib::VorCelda{static_cast<int64_t>(v)};
+        return klib::VorCell{static_cast<int64_t>(v)};
     } else if (type_hint == "float" || type_hint == "double" || type_hint == "f64") {
         char* endp = nullptr;
         std::string s = trim(raw_val);
         double v = std::strtod(s.c_str(), &endp);
         if (endp == s.c_str()) return std::nullopt;
-        return klib::VorCelda{v};
+        return klib::VorCell{v};
     } else if (type_hint == "bool") {
         std::string lw = to_lower(trim(raw_val));
-        return klib::VorCelda{lw == "true" || lw == "1"};
+        return klib::VorCell{lw == "true" || lw == "1"};
     } else if (type_hint == "r3") {
-        auto vec = parse_r3_array(raw_val);
+        auto vec = parseR3Array(raw_val);
         if (!vec.has_value()) return std::nullopt;
-        return klib::VorCelda{*vec};
+        return klib::VorCell{*vec};
     } else if (type_hint == "moment") {
         std::string lbl = trim(raw_val);
         if (lbl.empty() || lbl == "now" || lbl == "auto") lbl = "http_snapshot";
         klib::Moment m = klib::Moment::capture(lbl);
-        if (!klib::VortexTraits<klib::Moment>::validar(m)) return std::nullopt;
-        return klib::VorCelda{std::move(m)};
+        if (!klib::VorTraits<klib::Moment>::validate(m)) return std::nullopt;
+        return klib::VorCell{std::move(m)};
     } else if (type_hint == "bytes" || type_hint == "hex") {
         auto bytes = parse_hex_bytes(raw_val);
         if (!bytes.has_value()) return std::nullopt;
-        return klib::VorCelda{std::move(*bytes)};
+        return klib::VorCell{std::move(*bytes)};
     }
-    return klib::VorCelda{std::string(raw_val)};
+    return klib::VorCell{std::string(raw_val)};
 }
 
 std::string url_decode(std::string_view encoded) {
@@ -306,8 +306,8 @@ std::string url_decode(std::string_view encoded) {
     return out;
 }
 
-// Extrae un valor JSON asociado a "key" solo en el nivel superior (evita confusión
-// con claves anidadas o texto dentro de valores).
+// Extracts a JSON value associated with "key" only at the top level (avoids confusion
+// with nested keys or text inside values).
 std::optional<std::string> extract_json_value_raw(std::string_view json, std::string_view key) {
     const std::string pattern = "\"" + std::string(key) + "\"";
     bool in_str = false;
@@ -338,7 +338,7 @@ std::optional<std::string> extract_json_value_raw(std::string_view json, std::st
     while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
     if (pos >= json.size()) return std::nullopt;
 
-    // Caso 1: Cadena entre comillas
+    // Case 1: Quoted string
     if (json[pos] == '"') {
         std::string result;
         for (size_t i = pos + 1; i < json.size(); ++i) {
@@ -364,7 +364,7 @@ std::optional<std::string> extract_json_value_raw(std::string_view json, std::st
         return std::nullopt;
     }
 
-    // Caso 2: Array [...] u Objeto {...}
+    // Case 2: Array [...] or Object {...}
     if (json[pos] == '[' || json[pos] == '{') {
         char open_ch = json[pos];
         char close_ch = (open_ch == '[') ? ']' : '}';
@@ -387,7 +387,7 @@ std::optional<std::string> extract_json_value_raw(std::string_view json, std::st
         return std::nullopt;
     }
 
-    // Caso 3: Número, booleano o null
+    // Case 3: Number, boolean or null
     size_t end = pos;
     while (end < json.size() && json[end] != ',' && json[end] != '}' &&
            !std::isspace(static_cast<unsigned char>(json[end]))) {
@@ -441,25 +441,25 @@ std::map<std::string, std::string> parse_query(std::string_view query) {
 }
 
 // ============================================================================
-// Panel Web: shell mínimo de login (público) + panel/JS de API (autenticados)
+// Web Panel: minimal login shell (public) + API panel/JS (authenticated)
 // ============================================================================
 constexpr std::string_view LOGIN_HTML = R"HTML(<!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>klib — Acceso</title>
+<title>klib — Sign in</title>
 <link rel="stylesheet" href="/ui/style.css">
 </head>
 <body>
 <div class="container login-container">
   <div class="panel login-box">
-    <h1>Acceso a klib</h1>
-    <p class="muted">Introduce el token Bearer para abrir el panel.</p>
+    <h1>Sign in to klib</h1>
+    <p class="muted">Enter the Bearer token to open the panel.</p>
     <form id="login-form" class="form-row">
       <input type="password" id="token" placeholder="Bearer token" autocomplete="off" required>
-      <input type="text" id="vault" value="default" placeholder="Bóveda" size="12">
-      <button type="submit">Conectar</button>
+      <input type="text" id="vault" value="default" placeholder="Vault" size="12">
+      <button type="submit">Connect</button>
     </form>
     <div id="status-msg"></div>
   </div>
@@ -475,13 +475,13 @@ $('vault').value = sessionStorage.getItem('klib_vault') || 'default';
 $('login-form').addEventListener('submit', async ev => {
   ev.preventDefault();
   const tok = $('token').value.trim();
-  $('status-msg').textContent = 'Verificando...';
+  $('status-msg').textContent = 'Verifying...';
   try {
     const res = await fetch('/ui/login', {
       method: 'POST',
       headers: { 'Authorization': 'Bearer ' + tok }
     });
-    if (!res.ok) throw new Error('Token inválido');
+    if (!res.ok) throw new Error('Invalid token');
     sessionStorage.setItem('klib_vault', $('vault').value.trim() || 'default');
     $('token').value = '';
     location.reload();
@@ -492,49 +492,49 @@ $('login-form').addEventListener('submit', async ev => {
 )JS";
 
 constexpr std::string_view DASHBOARD_HTML = R"HTML(<!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>klib — Panel de Observabilidad Celular</title>
+<title>klib — Cellular Observability Panel</title>
 <link rel="stylesheet" href="/ui/style.css">
 </head>
 <body>
 <div class="container">
   <header>
     <div>
-      <h1>klib <span class="badge">Membrana Plasmática</span></h1>
+      <h1>klib <span class="badge">Plasma Membrane</span></h1>
     </div>
     <div class="auth-bar">
-      <input type="text" id="vault" value="default" placeholder="Bóveda" size="12">
-      <button id="btn-connect" type="button">Conectar</button>
-      <button id="btn-save" class="sec" type="button">Volcar .k</button>
-      <button id="btn-logout" class="sec" type="button">Salir</button>
+      <input type="text" id="vault" value="default" placeholder="Vault" size="12">
+      <button id="btn-connect" type="button">Connect</button>
+      <button id="btn-save" class="sec" type="button">Flush .k</button>
+      <button id="btn-logout" class="sec" type="button">Log out</button>
     </div>
   </header>
 
-  <div id="status-msg">Sesión activa. Pulsa Conectar para cargar telemetría y bóvedas.</div>
+  <div id="status-msg">Session active. Press Connect to load telemetry and vaults.</div>
 
   <div class="grid">
-    <div class="card"><h3>Página Kernel ARM64</h3><div class="val" id="m-page">—</div><div class="sub">Alineación memguard</div></div>
-    <div class="card"><h3>Bloques mlock / NoDump</h3><div class="val" id="m-mlock">—</div><div class="sub" id="m-deg">Degradaciones: —</div></div>
-    <div class="card"><h3>CPU &amp; Frecuencia RPi 5</h3><div class="val" id="m-cpu">—</div><div class="sub" id="m-load">Load 1m: —</div></div>
-    <div class="card"><h3>RAM &amp; Disco Raíz</h3><div class="val" id="m-ram">—</div><div class="sub" id="m-disk">Disco: —</div></div>
+    <div class="card"><h3>ARM64 Kernel Page</h3><div class="val" id="m-page">—</div><div class="sub">memguard alignment</div></div>
+    <div class="card"><h3>mlock / NoDump Blocks</h3><div class="val" id="m-mlock">—</div><div class="sub" id="m-deg">Degradations: —</div></div>
+    <div class="card"><h3>CPU &amp; RPi 5 Frequency</h3><div class="val" id="m-cpu">—</div><div class="sub" id="m-load">Load 1m: —</div></div>
+    <div class="card"><h3>RAM &amp; Root Disk</h3><div class="val" id="m-ram">—</div><div class="sub" id="m-disk">Disk: —</div></div>
   </div>
 
   <div class="panel">
     <div class="panel-head">
-      <h2>Explorador Multi-Tabla y Celdas Tipadas</h2>
+      <h2>Multi-Table Explorer and Typed Cells</h2>
       <div class="form-row form-inline">
         <select id="table-select"></select>
-        <input type="text" id="new-table" placeholder="Nueva tabla..." size="14">
-        <button id="btn-create-table" class="sec" type="button">+ Tabla</button>
-        <button id="btn-capture-moment" class="sec" type="button">Capturar Moment</button>
+        <input type="text" id="new-table" placeholder="New table..." size="14">
+        <button id="btn-create-table" class="sec" type="button">+ Table</button>
+        <button id="btn-capture-moment" class="sec" type="button">Capture Moment</button>
       </div>
     </div>
 
     <div class="form-row">
-      <input type="text" id="kv-key" placeholder="Clave (ej. vector_pos)" size="18">
+      <input type="text" id="kv-key" placeholder="Key (e.g. vector_pos)" size="18">
       <select id="kv-type">
         <option value="string">string</option>
         <option value="i64">i64 (int)</option>
@@ -544,13 +544,13 @@ constexpr std::string_view DASHBOARD_HTML = R"HTML(<!DOCTYPE html>
         <option value="moment">moment (snapshot)</option>
         <option value="bytes">bytes (0xhex)</option>
       </select>
-      <input type="text" id="kv-val" placeholder='Valor (ej. [1.5, -2.0, 9.8] o "now")' size="30">
-      <button id="btn-put" type="button">Guardar Celda</button>
+      <input type="text" id="kv-val" placeholder='Value (e.g. [1.5, -2.0, 9.8] or "now")' size="30">
+      <button id="btn-put" type="button">Save Cell</button>
     </div>
 
     <table>
       <thead>
-        <tr><th>Clave</th><th>Tipo</th><th>Valor Serializado</th><th>Timestamp (ns)</th><th>Acción</th></tr>
+        <tr><th>Key</th><th>Type</th><th>Serialized Value</th><th>Timestamp (ns)</th><th>Action</th></tr>
       </thead>
       <tbody id="kv-tbody"></tbody>
     </table>
@@ -624,14 +624,14 @@ async function connect() {
       api('/v1/hardware'),
       api('/v1/tables')
     ]);
-    $('m-page').textContent = `${stats.tamano_pagina_bytes} B`;
-    $('m-mlock').textContent = `${stats.bloques_anclados_mlock} / ${stats.bloques_excluidos_dump}`;
-    $('m-deg').textContent = `Degradaciones: ${stats.degradaciones_mlock} | Registros: ${stats.total_records}`;
+    $('m-page').textContent = `${stats.page_size_bytes} B`;
+    $('m-mlock').textContent = `${stats.mlock_locked_blocks} / ${stats.dump_excluded_blocks}`;
+    $('m-deg').textContent = `Degradations: ${stats.mlock_degradations} | Records: ${stats.total_records}`;
     const m = hw.moment;
     $('m-cpu').textContent = `${m.cpu_temp_c.toFixed(1)} °C`;
     $('m-load').textContent = `${m.cpu_freq_mhz} MHz | Load: ${m.load_1m.toFixed(2)}`;
     $('m-ram').textContent = `${m.mem_used_mb}/${m.mem_total_mb} MB`;
-    $('m-disk').textContent = `Disco: ${m.disk_used_gb.toFixed(1)}/${m.disk_total_gb.toFixed(1)} GB (${m.disk_percent.toFixed(0)}%)`;
+    $('m-disk').textContent = `Disk: ${m.disk_used_gb.toFixed(1)}/${m.disk_total_gb.toFixed(1)} GB (${m.disk_percent.toFixed(0)}%)`;
 
     const sel = $('table-select');
     const prev = sel.value;
@@ -643,7 +643,7 @@ async function connect() {
       sel.appendChild(opt);
     });
     if (list.includes(prev)) sel.value = prev;
-    $('status-msg').textContent = `Conectado a bóveda "${$('vault').value}" — Uptime: ${m.uptime}`;
+    $('status-msg').textContent = `Connected to vault "${$('vault').value}" — Uptime: ${m.uptime}`;
     await loadKeys();
   } catch (e) {
     $('status-msg').textContent = `Error: ${e.message}`;
@@ -673,14 +673,14 @@ async function loadKeys() {
       const btn = document.createElement('button');
       btn.className = 'danger';
       btn.type = 'button';
-      btn.textContent = 'Borrar';
+      btn.textContent = 'Delete';
       btn.addEventListener('click', () => delKey(it.key));
       tdAct.appendChild(btn);
       tr.appendChild(tdAct);
       tbody.appendChild(tr);
     });
   } catch (e) {
-    $('status-msg').textContent = `Error cargando claves: ${e.message}`;
+    $('status-msg').textContent = `Error loading keys: ${e.message}`;
   }
 }
 
@@ -726,7 +726,7 @@ async function delKey(key) {
 
 async function saveVault() {
   const res = await api('/v1/save', { method: 'POST' });
-  $('status-msg').textContent = `Volcado atómico completado en bóveda "${res.vault}".`;
+  $('status-msg').textContent = `Atomic flush completed for vault "${res.vault}".`;
 }
 
 async function logout() {
@@ -774,7 +774,7 @@ struct HttpResponse {
             << "Cache-Control: no-store\r\n"
             << "Referrer-Policy: no-referrer\r\n"
             << "Permissions-Policy: geolocation=(), microphone=(), camera=()\r\n"
-            << "Content-Security-Policy: " << CABECERA_CSP << "\r\n";
+            << "Content-Security-Policy: " << CSP_HEADER << "\r\n";
         if (!set_cookie.empty()) oss << "Set-Cookie: " << set_cookie << "\r\n";
         oss << "Connection: close\r\n\r\n" << body;
         return oss.str();
@@ -810,25 +810,25 @@ public:
           token_(std::move(token)) {}
 
     ~HttpBridgeServer() {
-        limpiezaSeguraMemoria(token_);
+        secureZeroMemory(token_);
     }
 
     int run() {
         std::error_code ec;
-        auto servidor = platform::listen_tcp(host_, port_, 128, &ec);
-        if (!servidor) {
+        auto server = platform::listen_tcp(host_, port_, 128, &ec);
+        if (!server) {
             if (ec == std::errc::invalid_argument) {
-                std::cerr << "[klib-http] Dirección IP inválida: " << host_ << "\n";
+                std::cerr << "[klib-http] Invalid IP address: " << host_ << "\n";
             } else {
-                std::cerr << "[klib-http] Error abriendo TCP " << host_ << ":" << port_
+                std::cerr << "[klib-http] Error opening TCP " << host_ << ":" << port_
                           << ": " << ec.message() << "\n";
             }
             return 1;
         }
-        const platform::SocketHandle fd = *servidor;
+        const platform::SocketHandle fd = *server;
         g_server_fd.store(fd);
 
-        std::cout << "[klib-http] Membrana Plasmática REST/JSON + UI activa en http://"
+        std::cout << "[klib-http] REST/JSON Plasma Membrane + UI active at http://"
                   << host_ << ":" << port_ << " -> IPC(" << socket_path_ << ")\n";
 
         while (g_running.load(std::memory_order_acquire)) {
@@ -838,40 +838,40 @@ public:
                 if (!g_running.load(std::memory_order_acquire)) break;
                 continue;
             }
-            if (g_clientes_activos.load(std::memory_order_relaxed) >= MAX_CLIENTES) {
+            if (g_active_clients.load(std::memory_order_relaxed) >= MAX_CLIENTS) {
                 send_response(*client_fd, {503, "Service Unavailable", "application/json",
                                            R"({"ok":false,"error":"too_many_connections"})"});
                 platform::close_socket(*client_fd);
                 continue;
             }
-            g_clientes_activos.fetch_add(1, std::memory_order_relaxed);
+            g_active_clients.fetch_add(1, std::memory_order_relaxed);
             std::thread(&HttpBridgeServer::handle_client, this, *client_fd).detach();
         }
-        const auto fd_actual = g_server_fd.exchange(platform::kInvalidSocket);
-        if (fd_actual != platform::kInvalidSocket) platform::close_socket(fd_actual);
+        const auto current_fd = g_server_fd.exchange(platform::kInvalidSocket);
+        if (current_fd != platform::kInvalidSocket) platform::close_socket(current_fd);
         return 0;
     }
 
 private:
-    struct Sesion {
+    struct Session {
         std::string token;
-        std::chrono::steady_clock::time_point expira;
+        std::chrono::steady_clock::time_point expires;
     };
-    static constexpr std::chrono::seconds SESION_TTL{3600};
-    static constexpr std::string_view COOKIE_SESION = "klib_session";
+    static constexpr std::chrono::seconds SESSION_TTL{3600};
+    static constexpr std::string_view SESSION_COOKIE = "klib_session";
 
     std::string host_;
     uint16_t port_;
     std::string socket_path_;
     std::string token_;
-    mutable std::mutex mtx_sesiones_;
-    std::unordered_map<std::string, Sesion> sesiones_;
+    mutable std::mutex mtx_sessions_;
+    std::unordered_map<std::string, Session> sessions_;
 
-    struct ClienteGuard {
-        ~ClienteGuard() { g_clientes_activos.fetch_sub(1, std::memory_order_relaxed); }
+    struct ClientGuard {
+        ~ClientGuard() { g_active_clients.fetch_sub(1, std::memory_order_relaxed); }
     };
 
-    [[nodiscard]] static std::string generarIdSesion() {
+    [[nodiscard]] static std::string generateSessionId() {
         std::array<uint8_t, 32> bytes{};
         if (!platform::secure_random_bytes(bytes)) return {};
         static constexpr char HEX[] = "0123456789abcdef";
@@ -884,59 +884,59 @@ private:
         return id;
     }
 
-    [[nodiscard]] std::string crearSesion() {
-        const auto ahora = std::chrono::steady_clock::now();
-        std::lock_guard lock(mtx_sesiones_);
-        for (auto it = sesiones_.begin(); it != sesiones_.end();) {
-            it = (it->second.expira <= ahora) ? sesiones_.erase(it) : std::next(it);
+    [[nodiscard]] std::string createSession() {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(mtx_sessions_);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            it = (it->second.expires <= now) ? sessions_.erase(it) : std::next(it);
         }
-        const std::string id = generarIdSesion();
-        if (!id.empty()) sesiones_[id] = {token_, ahora + SESION_TTL};
+        const std::string id = generateSessionId();
+        if (!id.empty()) sessions_[id] = {token_, now + SESSION_TTL};
         return id;
     }
 
-    [[nodiscard]] bool validarSesion(std::string_view id) const {
+    [[nodiscard]] bool validateSession(std::string_view id) const {
         if (id.empty()) return false;
-        std::lock_guard lock(mtx_sesiones_);
-        const auto it = sesiones_.find(std::string(id));
-        if (it == sesiones_.end() || it->second.expira <= std::chrono::steady_clock::now()) return false;
-        return comparacionConstante(it->second.token, token_);
+        std::lock_guard lock(mtx_sessions_);
+        const auto it = sessions_.find(std::string(id));
+        if (it == sessions_.end() || it->second.expires <= std::chrono::steady_clock::now()) return false;
+        return constantTimeEquals(it->second.token, token_);
     }
 
-    void invalidarSesion(std::string_view id) {
+    void invalidateSession(std::string_view id) {
         if (id.empty()) return;
-        std::lock_guard lock(mtx_sesiones_);
-        sesiones_.erase(std::string(id));
+        std::lock_guard lock(mtx_sessions_);
+        sessions_.erase(std::string(id));
     }
 
-    [[nodiscard]] static std::string cookieValor(const HttpRequest& req, std::string_view nombre) {
+    [[nodiscard]] static std::string cookieValue(const HttpRequest& req, std::string_view name) {
         const auto it = req.headers.find("cookie");
         if (it == req.headers.end()) return {};
         std::string_view cookies = it->second;
         while (!cookies.empty()) {
             const auto semi = cookies.find(';');
-            const std::string par = trim(cookies.substr(0, semi));
+            const std::string pair = trim(cookies.substr(0, semi));
             cookies = (semi == std::string_view::npos) ? std::string_view{} : cookies.substr(semi + 1);
-            const auto eq = par.find('=');
-            if (eq != std::string_view::npos && trim(std::string_view(par).substr(0, eq)) == nombre) {
-                return trim(std::string_view(par).substr(eq + 1));
+            const auto eq = pair.find('=');
+            if (eq != std::string_view::npos && trim(std::string_view(pair).substr(0, eq)) == name) {
+                return trim(std::string_view(pair).substr(eq + 1));
             }
         }
         return {};
     }
 
-    [[nodiscard]] bool tieneBearerValido(const HttpRequest& req) const {
+    [[nodiscard]] bool hasValidBearer(const HttpRequest& req) const {
         const auto it = req.headers.find("authorization");
         if (it == req.headers.end()) return false;
         std::string_view auth = it->second;
         constexpr std::string_view prefix = "Bearer ";
         if (auth.size() <= prefix.size()) return false;
         if (to_lower(auth.substr(0, prefix.size())) != "bearer ") return false;
-        return comparacionConstante(auth.substr(prefix.size()), token_);
+        return constantTimeEquals(auth.substr(prefix.size()), token_);
     }
 
     void handle_client(platform::SocketHandle client_fd) {
-        ClienteGuard guard;
+        ClientGuard guard;
         const auto deadline = std::chrono::steady_clock::now() + REQUEST_DEADLINE;
         (void)platform::set_socket_timeouts(client_fd, std::chrono::seconds(5),
                                             std::chrono::seconds(5));
@@ -1070,12 +1070,12 @@ private:
     }
 
     [[nodiscard]] bool is_authorized(const HttpRequest& req) const {
-        if (tieneBearerValido(req)) return true;
-        return validarSesion(cookieValor(req, COOKIE_SESION));
+        if (hasValidBearer(req)) return true;
+        return validateSession(cookieValue(req, SESSION_COOKIE));
     }
 
-    [[nodiscard]] static std::string cookieSesion(std::string_view id, int max_age) {
-        std::string c(COOKIE_SESION);
+    [[nodiscard]] static std::string cookieSession(std::string_view id, int max_age) {
+        std::string c(SESSION_COOKIE);
         c += '=';
         c += id;
         c += "; HttpOnly; SameSite=Strict; Path=/; Max-Age=";
@@ -1084,7 +1084,7 @@ private:
     }
 
     HttpResponse route_request(const HttpRequest& req) {
-        // Assets estáticos del shell de login (sin información de endpoints ni configuración)
+        // Static login shell assets (no endpoint or configuration information)
         if (req.method == "GET" && req.path == "/ui/style.css") {
             return {200, "OK", "text/css; charset=utf-8", std::string(DASHBOARD_CSS)};
         }
@@ -1092,27 +1092,27 @@ private:
             return {200, "OK", "application/javascript; charset=utf-8", std::string(LOGIN_JS)};
         }
 
-        // Login: valida Bearer y emite cookie de sesión HttpOnly (la API y el panel la usan)
+        // Login: validates Bearer and issues an HttpOnly session cookie (used by the API and panel)
         if (req.method == "POST" && req.path == "/ui/login") {
-            if (!tieneBearerValido(req)) {
+            if (!hasValidBearer(req)) {
                 return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
             }
-            const std::string id = crearSesion();
+            const std::string id = createSession();
             if (id.empty()) {
                 return {503, "Service Unavailable", "application/json", R"({"ok":false,"error":"session_unavailable"})"};
             }
             HttpResponse res{200, "OK", "application/json", R"({"ok":true})"};
-            res.set_cookie = cookieSesion(id, static_cast<int>(SESION_TTL.count()));
+            res.set_cookie = cookieSession(id, static_cast<int>(SESSION_TTL.count()));
             return res;
         }
         if (req.method == "POST" && req.path == "/ui/logout") {
-            invalidarSesion(cookieValor(req, COOKIE_SESION));
+            invalidateSession(cookieValue(req, SESSION_COOKIE));
             HttpResponse res{200, "OK", "application/json", R"({"ok":true})"};
-            res.set_cookie = cookieSesion("", 0);
+            res.set_cookie = cookieSession("", 0);
             return res;
         }
 
-        // Panel web: shell mínimo sin autenticar; HTML/JS completos solo con sesión válida
+        // Web panel: minimal unauthenticated shell; full HTML/JS only with a valid session
         if (req.method == "GET" && (req.path == "/" || req.path == "/ui")) {
             if (!is_authorized(req)) {
                 return {200, "OK", "text/html; charset=utf-8", std::string(LOGIN_HTML)};
@@ -1137,7 +1137,7 @@ private:
             vault = hit->second;
         }
 
-        if (!klib::ipc::nombreBovedaValido(vault)) {
+        if (!klib::ipc::isValidVaultName(vault)) {
             return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
         }
 
@@ -1149,32 +1149,32 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"klib-http\",\"version\":\"2.5.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"klib-http\",\"version\":\"2.5.1\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats
         if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "stats") {
-            klib::ipc::TelemetriaRemota tel{};
-            if (!client.telemetria(tel)) {
+            klib::ipc::RemoteTelemetry tel{};
+            if (!client.telemetry(tel)) {
                 return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"ipc_telemetry_failed"})"};
             }
             std::ostringstream oss;
             oss << "{\"ok\":true,\"vault\":\"" << json_escape(vault) << "\","
-                << "\"tamano_pagina_bytes\":" << tel.tamano_pagina_bytes << ","
-                << "\"bloques_anclados_mlock\":" << tel.bloques_anclados_mlock << ","
-                << "\"bloques_excluidos_dump\":" << tel.bloques_excluidos_dump << ","
-                << "\"degradaciones_mlock\":" << tel.degradaciones_mlock << ","
-                << "\"bovedas_activas\":" << tel.bovedas_activas << ","
+                << "\"page_size_bytes\":" << tel.page_size_bytes << ","
+                << "\"mlock_locked_blocks\":" << tel.mlock_locked_blocks << ","
+                << "\"dump_excluded_blocks\":" << tel.dump_excluded_blocks << ","
+                << "\"mlock_degradations\":" << tel.mlock_degradations << ","
+                << "\"active_vaults\":" << tel.active_vaults << ","
                 << "\"total_records\":" << client.totalRecords() << "}";
             return {200, "OK", "application/json", oss.str()};
         }
 
-        // GET /v1/hardware -> Instantánea Moment en tiempo real de la Raspberry Pi 5
+        // GET /v1/hardware -> live Moment snapshot from the Raspberry Pi 5
         if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "hardware") {
             klib::Moment snap = klib::Moment::capture("live_telemetry");
-            klib::VorCelda celda{snap};
+            klib::VorCell cell{snap};
             return {200, "OK", "application/json",
-                    "{\"ok\":true,\"moment\":" + celda_to_json_value(celda) + "}"};
+                    "{\"ok\":true,\"moment\":" + cellToJsonValue(cell) + "}"};
         }
 
         // POST /v1/save
@@ -1201,7 +1201,7 @@ private:
         // POST /v1/tables/{table} | DELETE /v1/tables/{table}
         if (parts.size() == 3 && parts[0] == "v1" && parts[1] == "tables") {
             const std::string& table = parts[2];
-            if (!klib::ipc::nombreTablaValido(table)) {
+            if (!klib::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
             }
             if (req.method == "POST") {
@@ -1221,14 +1221,14 @@ private:
         // POST /v1/kv/{table}/purge
         if (req.method == "POST" && parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv" && parts[3] == "purge") {
             const std::string& table = parts[2];
-            if (!klib::ipc::nombreTablaValido(table)) {
+            if (!klib::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
             }
             auto before_ns = extract_json_int(req.body, "before_ns");
             if (!before_ns.has_value()) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"missing_before_ns"})"};
             }
-            std::size_t purged = client.purgarAnterioresA(table, *before_ns);
+            std::size_t purged = client.purgeBefore(table, *before_ns);
             return {200, "OK", "application/json",
                     "{\"ok\":true,\"table\":\"" + json_escape(table) +
                     "\",\"purged\":" + std::to_string(purged) + "}"};
@@ -1237,41 +1237,41 @@ private:
         // GET /v1/kv/{table}
         if (req.method == "GET" && parts.size() == 3 && parts[0] == "v1" && parts[1] == "kv") {
             const std::string& table = parts[2];
-            if (!klib::ipc::nombreTablaValido(table)) {
+            if (!klib::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
             }
-            auto parsearLimite = [](std::string_view sv, std::size_t defecto) -> std::optional<std::size_t> {
-                if (sv.empty()) return defecto;
+            auto parseLimit = [](std::string_view sv, std::size_t default_value) -> std::optional<std::size_t> {
+                if (sv.empty()) return default_value;
                 unsigned long long v = 0;
                 const auto [fin, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
                 if (ec != std::errc{} || fin != sv.data() + sv.size()) return std::nullopt;
                 return std::clamp(static_cast<std::size_t>(v), std::size_t{1}, MAX_LIST_LIMIT);
             };
             const std::size_t limit = req.query.contains("limit")
-                                          ? parsearLimite(req.query.at("limit"), DEFAULT_LIST_LIMIT).value_or(0)
+                                          ? parseLimit(req.query.at("limit"), DEFAULT_LIST_LIMIT).value_or(0)
                                           : DEFAULT_LIST_LIMIT;
             if (limit == 0) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_limit"})"};
             }
 
-            std::string start_k = req.query.contains("start") ? req.query.at("start") : "";
-            std::string end_k = req.query.contains("end") ? req.query.at("end") : "\xFF";
+            std::string start_key = req.query.contains("start") ? req.query.at("start") : "";
+            std::string end_key = req.query.contains("end") ? req.query.at("end") : "\xFF";
             std::string prefix = req.query.contains("prefix") ? req.query.at("prefix") : "";
-            if (!klib::ipc::textoClaveValido(start_k, true) ||
-                !klib::ipc::textoClaveValido(end_k, true) ||
-                !klib::ipc::textoClaveValido(prefix, true)) {
+            if (!klib::ipc::isValidKeyText(start_key, true) ||
+                !klib::ipc::isValidKeyText(end_key, true) ||
+                !klib::ipc::isValidKeyText(prefix, true)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_key_filter"})"};
             }
 
-            std::vector<klib::VorDB::ResultadoConsulta> items;
+            std::vector<klib::VorDB::QueryResult> items;
             if (auto it_last = req.query.find("last"); it_last != req.query.end()) {
-                const auto n = parsearLimite(it_last->second, DEFAULT_LIST_LIMIT);
+                const auto n = parseLimit(it_last->second, DEFAULT_LIST_LIMIT);
                 if (!n) {
                     return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_last"})"};
                 }
-                items = client.ultimosN(table, *n);
+                items = client.lastN(table, *n);
             } else if (req.query.contains("start") || req.query.contains("end")) {
-                items = client.scanRange(table, start_k, end_k, limit);
+                items = client.scanRange(table, start_key, end_key, limit);
             } else {
                 items = client.scanPrefix(table, prefix, limit);
             }
@@ -1280,9 +1280,9 @@ private:
             oss << "{\"ok\":true,\"table\":\"" << json_escape(table) << "\",\"count\":" << items.size() << ",\"items\":[";
             for (size_t i = 0; i < items.size(); ++i) {
                 if (i > 0) oss << ",";
-                oss << "{\"key\":\"" << json_escape(items[i].clave) << "\","
-                    << "\"type\":\"" << celda_tipo_nombre(items[i].valor) << "\","
-                    << "\"value\":" << celda_to_json_value(items[i].valor) << ","
+                oss << "{\"key\":\"" << json_escape(items[i].key) << "\","
+                    << "\"type\":\"" << cellTypeName(items[i].value) << "\","
+                    << "\"value\":" << cellToJsonValue(items[i].value) << ","
                     << "\"timestamp_ns\":" << items[i].timestamp_ns << "}";
             }
             oss << "]}";
@@ -1293,20 +1293,20 @@ private:
         if (parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv") {
             const std::string& table = parts[2];
             const std::string& key = parts[3];
-            if (!klib::ipc::nombreTablaValido(table) || !klib::ipc::claveValida(key)) {
+            if (!klib::ipc::isValidTableName(table) || !klib::ipc::isValidKey(key)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_or_key"})"};
             }
 
             if (req.method == "GET") {
-                klib::VorCelda salida{};
-                if (!client.get(table, key, salida)) {
+                klib::VorCell output{};
+                if (!client.get(table, key, output)) {
                     return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
                 }
                 return {200, "OK", "application/json",
                         "{\"ok\":true,\"table\":\"" + json_escape(table) +
                         "\",\"key\":\"" + json_escape(key) +
-                        "\",\"type\":\"" + celda_tipo_nombre(salida) +
-                        "\",\"value\":" + celda_to_json_value(salida) + "}"};
+                        "\",\"type\":\"" + cellTypeName(output) +
+                        "\",\"value\":" + cellToJsonValue(output) + "}"};
             }
 
             if (req.method == "PUT" || req.method == "POST") {
@@ -1323,19 +1323,19 @@ private:
                     }
                 }
 
-                auto celda = json_to_celda(*val, type_hint);
-                if (!celda.has_value()) {
+                auto cell = jsonToCell(*val, type_hint);
+                if (!cell.has_value()) {
                     return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_value_for_type"})"};
                 }
 
-                if (!client.put(table, key, *celda)) {
+                if (!client.put(table, key, *cell)) {
                     return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"put_failed"})"};
                 }
                 return {200, "OK", "application/json",
                         "{\"ok\":true,\"table\":\"" + json_escape(table) +
                         "\",\"key\":\"" + json_escape(key) +
-                        "\",\"type\":\"" + celda_tipo_nombre(*celda) +
-                        "\",\"value\":" + celda_to_json_value(*celda) + "}"};
+                        "\",\"type\":\"" + cellTypeName(*cell) +
+                        "\",\"value\":" + cellToJsonValue(*cell) + "}"};
             }
 
             if (req.method == "DELETE") {
@@ -1355,25 +1355,25 @@ private:
 } // namespace
 
 int main(int argc, char* argv[]) {
-    const auto rutas = klib::platform::default_paths();
+    const auto paths = klib::platform::default_paths();
     std::string host = "127.0.0.1";
     uint16_t port = 8085;
-    std::string socket_path = rutas.socket.string();
-    std::string token_file = rutas.token_file.string();
+    std::string socket_path = paths.socket.string();
+    std::string token_file = paths.token_file.string();
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
-            int valor = 0;
+            int value = 0;
             const std::string_view sv(argv[++i]);
-            const auto [fin, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), valor);
-            if (ec != std::errc{} || fin != sv.data() + sv.size() || valor < 1 || valor > 65535) {
-                std::cerr << "[klib-http] --port inválido: " << sv << "\n";
+            const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+            if (ec != std::errc{} || end != sv.data() + sv.size() || value < 1 || value > 65535) {
+                std::cerr << "[klib-http] invalid --port: " << sv << "\n";
                 return 1;
             }
-            port = static_cast<uint16_t>(valor);
+            port = static_cast<uint16_t>(value);
         } else if (arg == "--socket" && i + 1 < argc) {
             socket_path = argv[++i];
         } else if (arg == "--token-file" && i + 1 < argc) {
@@ -1383,8 +1383,8 @@ int main(int argc, char* argv[]) {
 
     std::string token = load_token(token_file);
     if (token.size() < 32) {
-        std::cerr << "[klib-http] Error fatal: Token ausente o demasiado corto (<32 chars). "
-                  << "Configure KLIB_HTTP_TOKEN o " << token_file << "\n";
+        std::cerr << "[klib-http] Fatal error: missing or too-short token (<32 chars). "
+                  << "Configure KLIB_HTTP_TOKEN or " << token_file << "\n";
         return 1;
     }
 

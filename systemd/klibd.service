@@ -1,5 +1,5 @@
 [Unit]
-Description=klibd - Demonio de Nucleo Cifrado Multi-Boveda (VorDB IPC)
+Description=klibd - Multi-Vault Encrypted Core Daemon (VorDB IPC)
 After=network.target local-fs.target
 
 [Service]

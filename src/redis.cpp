@@ -1,23 +1,20 @@
 #include <algorithm>
-#include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <csignal>
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <netinet/in.h>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
-#include <sys/time.h>
+#include <system_error>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
+#include "klib/core/platform.hpp"
 #include "klib/ipc/client.hpp"
 
 namespace {
@@ -26,20 +23,20 @@ constexpr int MAX_ARGS = 1024;
 constexpr std::size_t MAX_BULK = 1024 * 1024;
 constexpr std::size_t MAX_LINEA = 8 * 1024;
 constexpr std::size_t MAX_CLIENTES = 128;
-constexpr int TIMEO_CLIENTE_SEG = 15;
+constexpr std::chrono::milliseconds TIMEO_CLIENTE{15000};
 constexpr uint32_t DEFAULT_SCAN_LIMIT = 100;
 constexpr uint32_t MAX_SCAN_LIMIT = 1000;
 
 std::atomic<bool> g_ejecutando{true};
-std::atomic<int> g_server_fd{-1};
+std::atomic<klib::platform::SocketHandle> g_server_fd{klib::platform::kInvalidSocket};
 std::atomic<std::size_t> g_clientes_activos{0};
 
-void manejarSenal(int) {
+void manejarSenal() noexcept {
     g_ejecutando.store(false);
-    const int fd = g_server_fd.exchange(-1);
-    if (fd >= 0) {
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+    const auto fd = g_server_fd.exchange(klib::platform::kInvalidSocket);
+    if (fd != klib::platform::kInvalidSocket) {
+        klib::platform::shutdown_socket(fd);
+        klib::platform::close_socket(fd);
     }
 }
 
@@ -133,16 +130,16 @@ std::string respArray(const std::vector<std::string>& items) {
 // ----------------------------------------------------------------------------
 class LectorRESP {
 private:
-    int fd_;
+    klib::platform::SocketHandle fd_;
     std::string buf_;
 
     bool rellenar() {
         if (buf_.size() >= MAX_BULK + MAX_LINEA) return false;
-        char tmp[4096];
+        std::uint8_t tmp[4096];
         const std::size_t libre = std::min(sizeof(tmp), MAX_BULK + MAX_LINEA - buf_.size());
-        const ssize_t n = ::recv(fd_, tmp, libre, 0);
-        if (n <= 0) return false;
-        buf_.append(tmp, static_cast<std::size_t>(n));
+        const auto n = klib::platform::recv_some(fd_, std::span<std::uint8_t>(tmp, libre));
+        if (!n) return false;
+        buf_.append(reinterpret_cast<const char*>(tmp), *n);
         return true;
     }
 
@@ -171,7 +168,7 @@ private:
     }
 
 public:
-    explicit LectorRESP(int fd) : fd_(fd) {}
+    explicit LectorRESP(klib::platform::SocketHandle fd) : fd_(fd) {}
 
     bool siguienteComando(std::vector<std::string>& args) {
         args.clear();
@@ -257,7 +254,7 @@ std::string celdaAString(const klib::VorCelda& celda) {
     }, celda);
 }
 
-void atenderClienteRedis(int client_fd,
+void atenderClienteRedis(klib::platform::SocketHandle client_fd,
                          const std::string& socket_klibd,
                          const std::string& boveda,
                          std::string token) {
@@ -265,9 +262,7 @@ void atenderClienteRedis(int client_fd,
         ~ClienteGuard() { g_clientes_activos.fetch_sub(1, std::memory_order_relaxed); }
     } guard;
 
-    timeval tv{TIMEO_CLIENTE_SEG, 0};
-    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    (void)klib::platform::set_socket_timeouts(client_fd, TIMEO_CLIENTE, TIMEO_CLIENTE);
 
     klib::ipc::VorClient cliente(boveda, socket_klibd);
     std::string tabla_actual = "db0";
@@ -276,13 +271,9 @@ void atenderClienteRedis(int client_fd,
     bool autenticado = token.empty();
 
     auto enviar = [&](const std::string& resp) -> bool {
-        std::size_t total = 0;
-        while (total < resp.size()) {
-            ssize_t n = ::send(client_fd, resp.data() + total, resp.size() - total, MSG_NOSIGNAL);
-            if (n <= 0) return false;
-            total += static_cast<std::size_t>(n);
-        }
-        return true;
+        return klib::platform::send_all(
+            client_fd, std::span<const uint8_t>(
+                           reinterpret_cast<const uint8_t*>(resp.data()), resp.size()));
     };
 
     while (g_ejecutando.load() && lector.siguienteComando(args)) {
@@ -466,7 +457,7 @@ void atenderClienteRedis(int client_fd,
         if (!enviar(respuesta)) break;
     }
 
-    ::close(client_fd);
+    klib::platform::close_socket(client_fd);
 }
 
 } // namespace
@@ -474,7 +465,7 @@ void atenderClienteRedis(int client_fd,
 int main(int argc, char* argv[]) {
     std::string host = "127.0.0.1";
     int port = 6379;
-    std::string socket_klibd = "/run/klibd/vortex.sock";
+    std::string socket_klibd = klib::platform::default_paths().socket.string();
     std::string boveda = "redis";
     std::string token_file;
 
@@ -508,60 +499,50 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::signal(SIGINT, manejarSenal);
-    std::signal(SIGTERM, manejarSenal);
-    std::signal(SIGPIPE, SIG_IGN);
+    klib::platform::install_shutdown_handler(manejarSenal);
+    klib::platform::suppress_sigpipe();
 
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        std::cerr << "[klib-redis] Error creando socket TCP\n";
+    std::error_code ec;
+    auto servidor = klib::platform::listen_tcp(host, static_cast<uint16_t>(port), 64, &ec);
+    if (!servidor) {
+        if (ec == std::errc::invalid_argument) {
+            std::cerr << "[klib-redis] IP invalida: " << host << "\n";
+        } else {
+            std::cerr << "[klib-redis] Error abriendo TCP " << host << ":" << port
+                      << ": " << ec.message() << "\n";
+        }
         return 1;
     }
+    const klib::platform::SocketHandle fd = *servidor;
     g_server_fd.store(fd);
-
-    int opt = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
-        std::cerr << "[klib-redis] IP invalida: " << host << "\n";
-        return 1;
-    }
-
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::cerr << "[klib-redis] Error en bind " << host << ":" << port << "\n";
-        return 1;
-    }
-
-    if (::listen(fd, 64) < 0) {
-        std::cerr << "[klib-redis] Error en listen\n";
-        return 1;
-    }
 
     std::cout << "[klib-redis] Puente RESP activo en " << host << ":" << port
               << " -> klibd (" << socket_klibd << ", boveda='" << boveda << "'"
               << (token.empty() ? ", sin AUTH" : ", AUTH activo") << ")\n";
 
     while (g_ejecutando.load()) {
-        sockaddr_in client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        const int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-        if (cfd < 0) {
+        if (!klib::platform::wait_readable(fd, std::chrono::milliseconds(500))) continue;
+        auto cfd = klib::platform::accept_socket(fd);
+        if (!cfd) {
             if (!g_ejecutando.load()) break;
             continue;
         }
         if (g_clientes_activos.load(std::memory_order_relaxed) >= MAX_CLIENTES) {
             const std::string err = respError("too many connections");
-            ::send(cfd, err.data(), err.size(), MSG_NOSIGNAL);
-            ::close(cfd);
+            (void)klib::platform::send_all(
+                *cfd, std::span<const uint8_t>(
+                          reinterpret_cast<const uint8_t*>(err.data()), err.size()));
+            klib::platform::close_socket(*cfd);
             continue;
         }
         g_clientes_activos.fetch_add(1, std::memory_order_relaxed);
-        std::thread(atenderClienteRedis, cfd, socket_klibd, boveda, token).detach();
+        std::thread(atenderClienteRedis, *cfd, socket_klibd, boveda, token).detach();
     }
 
+    const auto fd_actual = g_server_fd.exchange(klib::platform::kInvalidSocket);
+    if (fd_actual != klib::platform::kInvalidSocket) {
+        klib::platform::close_socket(fd_actual);
+    }
     std::cout << "[klib-redis] Puente detenido limpiamente.\n";
     return 0;
 }

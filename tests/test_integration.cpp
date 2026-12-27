@@ -1,3 +1,5 @@
+#ifndef _WIN32
+
 #include "runner.hpp"
 #include "test_process.hpp"
 #include "test_temp.hpp"
@@ -358,3 +360,5 @@ KLIB_TEST("http/health_auth_kv_y_save") {
     http.detener();
     ent.daemon.detener();
 }
+
+#endif // !_WIN32

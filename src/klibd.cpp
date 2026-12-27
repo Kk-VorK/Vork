@@ -1,3 +1,4 @@
+#include "klib/core/platform.hpp"
 #include "klib/db/vordb.hpp"
 #include "klib/db/wal.hpp"
 #include "klib/fs/vault.hpp"
@@ -5,11 +6,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -19,19 +18,13 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 namespace fs_std = std::filesystem;
 using namespace klib;
@@ -40,11 +33,11 @@ using namespace klib::ipc;
 namespace {
 
 constexpr int MAX_CLIENTES_ACTIVOS = 128;
-constexpr int TIMEO_CLIENTE_SEG = 15;
+constexpr std::chrono::milliseconds TIMEO_CLIENTE{15000};
 
 std::atomic<bool> g_ejecutando{true};
 
-void manejadorSenal(int) noexcept {
+void manejadorSenal() noexcept {
     g_ejecutando.store(false, std::memory_order_release);
 }
 
@@ -62,7 +55,8 @@ private:
     mutable std::shared_mutex mtx_mapa_;
     std::unordered_map<std::string, std::shared_ptr<BovedaGestionada>> bovedas_;
 
-    [[nodiscard]] static std::string construirClaveInterna([[maybe_unused]] uid_t uid, std::string_view nombre) {
+    [[nodiscard]] static std::string construirClaveInterna([[maybe_unused]] std::string_view sujeto,
+                                                          std::string_view nombre) {
         return std::string(nombre);
     }
 
@@ -75,10 +69,11 @@ public:
                             fs_std::perm_options::replace, ec);
     }
 
-    // Obtiene (o carga/reconstruye .k + .w bajo demanda) la bóveda aislada para un UID y nombre
-    [[nodiscard]] std::shared_ptr<BovedaGestionada> obtenerOCrear(uid_t uid, std::string_view nombre) {
+    // Obtiene (o carga/reconstruye .k + .w bajo demanda) la bóveda para una identidad y nombre
+    [[nodiscard]] std::shared_ptr<BovedaGestionada> obtenerOCrear(std::string_view sujeto,
+                                                                  std::string_view nombre) {
         if (!nombreBovedaValido(nombre)) return nullptr;
-        std::string clave_interna = construirClaveInterna(uid, nombre);
+        std::string clave_interna = construirClaveInterna(sujeto, nombre);
 
         {
             std::shared_lock lock(mtx_mapa_);
@@ -154,8 +149,10 @@ public:
     }
 };
 
-// ACL opcional por UID (obtenido por SO_PEERCRED). Sin --acl-file, permite todo.
-// Formato por línea: <uid> = <boveda>:rw|<boveda>:ro[, ...] o <uid> = * [:rw|:ro]
+// ACL opcional por identidad de peer (PeerIdentity::subject).
+// POSIX: uid:<n> (se aceptan también líneas numéricas históricas <n>).
+// Windows: sid:S-1-5-... (se rechazan líneas numéricas).
+// Formato por línea: <sujeto> = <boveda>:rw|<boveda>:ro[, ...] o <sujeto> = * [:rw|:ro]
 class AclBovedas {
 public:
     struct Permiso {
@@ -165,13 +162,38 @@ public:
 
 private:
     bool activa_{false};
-    std::unordered_map<uid_t, std::unordered_map<std::string, Permiso>> reglas_;
-    std::unordered_map<uid_t, Permiso> comodines_;
+    std::unordered_map<std::string, std::unordered_map<std::string, Permiso>> reglas_;
+    std::unordered_map<std::string, Permiso> comodines_;
 
     static std::string_view recortar(std::string_view sv) noexcept {
         while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
         while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
         return sv;
+    }
+
+    static bool normalizarSujeto(std::string_view texto, std::string& salida) {
+        if (texto.empty()) return false;
+#if defined(_WIN32)
+        // En Windows solo se admite el SID emitido por peer_identity; nunca un UID numérico.
+        if (texto.size() <= 4 || texto.substr(0, 4) != "sid:") return false;
+        salida = std::string(texto);
+        return true;
+#else
+        if (texto.substr(0, 4) == "uid:") {
+            const std::string_view numero = texto.substr(4);
+            if (numero.empty()) return false;
+            for (char c : numero) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+            }
+            salida = std::string(texto);
+            return true;
+        }
+        for (char c : texto) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        }
+        salida = "uid:" + std::string(texto);
+        return true;
+#endif
     }
 
     static bool parsearModo(std::string_view modo, Permiso& out) noexcept {
@@ -193,7 +215,7 @@ private:
 
 public:
     [[nodiscard]] bool activa() const noexcept { return activa_; }
-    [[nodiscard]] std::size_t cantidadUids() const noexcept {
+    [[nodiscard]] std::size_t cantidadIdentidades() const noexcept {
         return reglas_.size() + comodines_.size();
     }
 
@@ -219,16 +241,20 @@ public:
                 continue;
             }
             const std::string_view lhs = recortar(sv.substr(0, eq));
-            uid_t uid = 0;
-            const auto [fin, ec] = std::from_chars(lhs.data(), lhs.data() + lhs.size(), uid);
-            if (ec != std::errc{} || fin != lhs.data() + lhs.size()) {
-                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea << " -> UID inválido\n";
+            std::string sujeto;
+            if (!normalizarSujeto(lhs, sujeto)) {
+                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
+#if defined(_WIN32)
+                          << " -> SID inválido (esperado sid:S-1-5-...)\n";
+#else
+                          << " -> UID inválido (esperado uid:<n> o <n>)\n";
+#endif
                 continue;
             }
 
             std::string_view rhs = recortar(sv.substr(eq + 1));
             if (rhs == "*") {
-                fusionar(acl.comodines_[uid], {true, true});
+                fusionar(acl.comodines_[sujeto], {true, true});
                 continue;
             }
 
@@ -253,28 +279,30 @@ public:
                     continue;
                 }
                 if (nombre == "*") {
-                    fusionar(acl.comodines_[uid], permiso);
+                    fusionar(acl.comodines_[sujeto], permiso);
                 } else {
-                    fusionar(acl.reglas_[uid][std::string(nombre)], permiso);
+                    fusionar(acl.reglas_[sujeto][std::string(nombre)], permiso);
                 }
                 alguna_valida = true;
             }
             if (!alguna_valida) {
                 std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
-                          << " -> sin entradas válidas para UID " << uid << "\n";
+                          << " -> sin entradas válidas para identidad " << sujeto << "\n";
             }
         }
         return acl;
     }
 
-    [[nodiscard]] bool permite(uid_t uid, std::string_view boveda, bool escritura) const noexcept {
+    [[nodiscard]] bool permite(std::string_view sujeto, std::string_view boveda,
+                               bool escritura) const noexcept {
         if (!activa_) return true;
-        if (const auto it = reglas_.find(uid); it != reglas_.end()) {
+        const auto it = reglas_.find(std::string(sujeto));
+        if (it != reglas_.end()) {
             if (const auto b = it->second.find(std::string(boveda)); b != it->second.end()) {
                 return escritura ? b->second.escritura : b->second.lectura;
             }
         }
-        if (const auto wc = comodines_.find(uid); wc != comodines_.end()) {
+        if (const auto wc = comodines_.find(std::string(sujeto)); wc != comodines_.end()) {
             return escritura ? wc->second.escritura : wc->second.lectura;
         }
         return false;
@@ -296,30 +324,20 @@ public:
     }
 }
 
-// Lectura y escritura exactas en socket POSIX
-bool leerExacto(int fd, void* dst, std::size_t len) noexcept {
-    std::size_t leidos = 0;
-    auto* ptr = static_cast<uint8_t*>(dst);
-    while (leidos < len) {
-        ssize_t n = ::recv(fd, ptr + leidos, len - leidos, 0);
-        if (n <= 0) return false;
-        leidos += static_cast<std::size_t>(n);
-    }
-    return true;
+bool leerExacto(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
+    if (len == 0) return true;
+    return platform::recv_all(
+        fd, std::span<std::uint8_t>(static_cast<std::uint8_t*>(dst), len));
 }
 
-bool escribirExacto(int fd, const void* src, std::size_t len) noexcept {
-    std::size_t escritos = 0;
-    const auto* ptr = static_cast<const uint8_t*>(src);
-    while (escritos < len) {
-        ssize_t n = ::send(fd, ptr + escritos, len - escritos, MSG_NOSIGNAL);
-        if (n <= 0) return false;
-        escritos += static_cast<std::size_t>(n);
-    }
-    return true;
+bool escribirExacto(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
+    if (len == 0) return true;
+    return platform::send_all(
+        fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
 }
 
-bool enviarRespuesta(int fd, OpCode estado, uint32_t seq_id, const std::vector<uint8_t>& payload = {}) {
+bool enviarRespuesta(platform::SocketHandle fd, OpCode estado, uint32_t seq_id,
+                     const std::vector<uint8_t>& payload = {}) {
     CabeceraKIPC cab;
     cab.opcode = estado;
     cab.payload_len = static_cast<uint32_t>(payload.size());
@@ -331,19 +349,16 @@ bool enviarRespuesta(int fd, OpCode estado, uint32_t seq_id, const std::vector<u
     return true;
 }
 
-void atenderCliente(int client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
-    timeval tv{TIMEO_CLIENTE_SEG, 0};
-    ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+void atenderCliente(platform::SocketHandle client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
+    (void)platform::set_socket_timeouts(client_fd, TIMEO_CLIENTE, TIMEO_CLIENTE);
 
-    // 1. Obtener credenciales reales del proceso cliente vía kernel Linux (SO_PEERCRED)
-    struct ucred cred{};
-    socklen_t cred_len = sizeof(cred);
-    if (::getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0) {
-        ::close(client_fd);
+    // 1. Obtener credenciales reales del proceso cliente mediante la capa de plataforma
+    const auto identidad = platform::peer_identity(client_fd);
+    if (!identidad || !identidad->valid()) {
+        platform::close_socket(client_fd);
         return;
     }
-    const uid_t cliente_uid = cred.uid;
+    const std::string& cliente_sujeto = identidad->subject;
     auto tablaValida = [](std::string_view t, bool permitir_vacia = false) {
         return (permitir_vacia && t.empty()) || nombreTablaValido(t);
     };
@@ -392,12 +407,12 @@ void atenderCliente(int client_fd, GestorBovedas& gestor, const AclBovedas& acl)
             continue;
         }
 
-        if (!acl.permite(cliente_uid, nombre_boveda, esOperacionEscritura(cab.opcode))) {
+        if (!acl.permite(cliente_sujeto, nombre_boveda, esOperacionEscritura(cab.opcode))) {
             enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
             continue;
         }
 
-        auto boveda = gestor.obtenerOCrear(cliente_uid, nombre_boveda);
+        auto boveda = gestor.obtenerOCrear(cliente_sujeto, nombre_boveda);
         if (!boveda) {
             enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
             continue;
@@ -636,7 +651,7 @@ void atenderCliente(int client_fd, GestorBovedas& gestor, const AclBovedas& acl)
         }
     }
 
-    ::close(client_fd);
+    platform::close_socket(client_fd);
 }
 
 // Registro de clientes activos: limita la concurrencia y permite apagar con
@@ -644,14 +659,15 @@ void atenderCliente(int client_fd, GestorBovedas& gestor, const AclBovedas& acl)
 class PoolClientes {
 private:
     struct Entrada {
-        int fd;
+        platform::SocketHandle fd;
         std::thread hilo;
     };
     std::mutex mtx_;
     std::vector<Entrada> entradas_;
 
 public:
-    [[nodiscard]] bool registrar(int client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
+    [[nodiscard]] bool registrar(platform::SocketHandle client_fd, GestorBovedas& gestor,
+                                 const AclBovedas& acl) {
         std::lock_guard lock(mtx_);
         if (entradas_.size() >= MAX_CLIENTES_ACTIVOS) return false;
         entradas_.push_back({client_fd, std::thread([this, client_fd, &gestor, &acl] {
@@ -672,7 +688,7 @@ public:
         std::vector<std::thread> por_unir;
         {
             std::lock_guard lock(mtx_);
-            for (const auto& e : entradas_) ::shutdown(e.fd, SHUT_RDWR);
+            for (const auto& e : entradas_) platform::shutdown_socket(e.fd);
             por_unir.reserve(entradas_.size());
             for (auto& e : entradas_) por_unir.push_back(std::move(e.hilo));
             entradas_.clear();
@@ -686,8 +702,9 @@ public:
 } // namespace
 
 int main(int argc, char* argv[]) {
-    std::string ruta_socket = "/run/klibd/vortex.sock";
-    std::string dir_datos = "/var/lib/klibd";
+    const auto rutas = platform::default_paths();
+    std::string ruta_socket = rutas.socket.string();
+    std::string dir_datos = rutas.data_dir.string();
     std::string ruta_acl;
     int intervalo_guardado_seg = 15;
 
@@ -716,58 +733,28 @@ int main(int argc, char* argv[]) {
         auto cargada = AclBovedas::cargar(ruta_acl);
         if (!cargada) return 1;
         acl = std::move(*cargada);
-        std::cout << "[klibd] ACL activa (" << ruta_acl << "): " << acl.cantidadUids() << " UID(s)\n";
+        std::cout << "[klibd] ACL activa (" << ruta_acl << "): "
+                  << acl.cantidadIdentidades() << " identidad(es)\n";
     }
 
-    std::signal(SIGINT, manejadorSenal);
-    std::signal(SIGTERM, manejadorSenal);
-    std::signal(SIGPIPE, SIG_IGN);
+    platform::install_shutdown_handler(manejadorSenal);
+    platform::suppress_sigpipe();
 
     fs_std::path path_sock(ruta_socket);
     std::error_code ec_fs;
     if (path_sock.has_parent_path()) {
         fs_std::create_directories(path_sock.parent_path(), ec_fs);
     }
-    if (::unlink(ruta_socket.c_str()) != 0 && errno != ENOENT) {
-        std::cerr << "[klibd] No se pudo retirar socket previo " << ruta_socket << "\n";
-        return 1;
-    }
-
-    int server_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (server_fd < 0) {
-        std::cerr << "[klibd] Error fatal creando Unix Domain Socket.\n";
-        return 1;
-    }
-
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (ruta_socket.size() >= sizeof(addr.sun_path)) {
-        std::cerr << "[klibd] Ruta de socket demasiado larga.\n";
-        ::close(server_fd);
-        return 1;
-    }
-    std::strncpy(addr.sun_path, ruta_socket.c_str(), sizeof(addr.sun_path) - 1);
-
-    if (::bind(server_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::cerr << "[klibd] Error haciendo bind en " << ruta_socket << "\n";
-        ::close(server_fd);
-        return 1;
-    }
 
     // Permisos 0660 para acceso local controlado por propietario/grupo
-    if (::chmod(ruta_socket.c_str(), 0660) != 0) {
-        std::cerr << "[klibd] Error fijando permisos del socket.\n";
-        ::close(server_fd);
-        ::unlink(ruta_socket.c_str());
+    std::error_code ec_sock;
+    auto servidor = platform::listen_unix(ruta_socket, 0660, 64, &ec_sock);
+    if (!servidor) {
+        std::cerr << "[klibd] No se pudo abrir Unix Domain Socket en " << ruta_socket
+                  << ": " << ec_sock.message() << "\n";
         return 1;
     }
-
-    if (::listen(server_fd, 64) != 0) {
-        std::cerr << "[klibd] Error en listen().\n";
-        ::close(server_fd);
-        ::unlink(ruta_socket.c_str());
-        return 1;
-    }
+    const platform::SocketHandle server_fd = *servidor;
 
     GestorBovedas gestor(dir_datos);
     PoolClientes pool;
@@ -791,23 +778,15 @@ int main(int argc, char* argv[]) {
         }
     });
 
-    // Bucle principal de aceptación de conexiones con poll()
-    struct pollfd pfd{};
-    pfd.fd = server_fd;
-    pfd.events = POLLIN;
-
+    // Bucle principal de aceptación de conexiones con espera portable
     while (g_ejecutando.load(std::memory_order_acquire)) {
-        int ret = ::poll(&pfd, 1, 500);
-        if (ret <= 0) continue;
+        if (!platform::wait_readable(server_fd, std::chrono::milliseconds(500))) continue;
 
-        if (pfd.revents & POLLIN) {
-            int client_fd = ::accept4(server_fd, nullptr, nullptr, SOCK_CLOEXEC);
-            if (client_fd >= 0) {
-                if (!pool.registrar(client_fd, gestor, acl)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INTERNAL, 0);
-                    ::close(client_fd);
-                }
-            }
+        auto client_fd = platform::accept_socket(server_fd);
+        if (!client_fd) continue;
+        if (!pool.registrar(*client_fd, gestor, acl)) {
+            enviarRespuesta(*client_fd, OpCode::ERR_INTERNAL, 0);
+            platform::close_socket(*client_fd);
         }
     }
 
@@ -816,8 +795,9 @@ int main(int argc, char* argv[]) {
     if (hilo_autosave.joinable()) hilo_autosave.join();
     gestor.guardarSucias(false);
 
-    ::close(server_fd);
-    ::unlink(ruta_socket.c_str());
+    platform::close_socket(server_fd);
+    std::error_code ec_rm;
+    fs_std::remove(ruta_socket, ec_rm);
     std::cout << "[klibd] Apagado limpio completado.\n";
     return 0;
 }

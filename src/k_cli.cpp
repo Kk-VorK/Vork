@@ -1,3 +1,4 @@
+#include "klib/core/platform.hpp"
 #include "klib/ipc/client.hpp"
 
 #include <cstdlib>
@@ -30,7 +31,7 @@ Uso:
   k-save   [--vault BOVEDA] [--sock RUTA]
 
 Variables de entorno opcionales:
-  KLIB_SOCKET   Ruta al socket (por defecto: /run/klibd/vortex.sock)
+  KLIB_SOCKET   Ruta al socket (por defecto, la del sistema o /run/klibd/vortex.sock)
   KLIB_VAULT    Boveda por defecto (por defecto: default)
 )";
 }
@@ -85,10 +86,7 @@ bool parsearValor(const std::string& raw, std::string_view tipo, VorCelda& out) 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    std::string ruta_socket = "/run/klibd/vortex.sock";
-    if (const char* env_sock = std::getenv("KLIB_SOCKET"); env_sock && *env_sock) {
-        ruta_socket = env_sock;
-    }
+    std::string ruta_socket = platform::default_paths().socket.string();
 
     std::string boveda = "default";
     if (const char* env_vault = std::getenv("KLIB_VAULT"); env_vault && *env_vault) {

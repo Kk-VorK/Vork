@@ -1,16 +1,10 @@
 #pragma once
 
+#include "platform.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-
-#if defined(__linux__) || defined(__unix__)
-#include <sys/mman.h>
-#include <unistd.h>
-#define KLIB_HAS_POSIX_MMAN 1
-#else
-#define KLIB_HAS_POSIX_MMAN 0
-#endif
 
 namespace klib::seguridad {
 
@@ -19,8 +13,8 @@ struct TelemetriaMemoria {
     std::size_t tamano_pagina_bytes{4096};
     uint64_t bloques_anclados_mlock{0};
     uint64_t bloques_excluidos_dump{0};
-    uint64_t degradaciones_mlock{0}; // Veces que el kernel denego mlock (ulimit -l / EPERM)
-    bool soporte_posix_activo{KLIB_HAS_POSIX_MMAN == 1};
+    uint64_t degradaciones_mlock{0}; // Veces que el kernel denego mlock/VirtualLock
+    bool soporte_posix_activo{platform::kHasMemoryLock};
 };
 
 namespace detail {
@@ -29,18 +23,12 @@ namespace detail {
     inline std::atomic<uint64_t> g_degradaciones_mlock{0};
 
     [[nodiscard]] inline std::size_t obtenerTamanoPagina() noexcept {
-#if KLIB_HAS_POSIX_MMAN
-        static const std::size_t page_sz = []() noexcept -> std::size_t {
-            long sz = ::sysconf(_SC_PAGESIZE);
-            return (sz > 0) ? static_cast<std::size_t>(sz) : 4096;
-        }();
+        static const std::size_t page_sz = platform::page_size();
         return page_sz;
-#else
-        return 4096;
-#endif
     }
 
-    // Alinea un rango [ptr, ptr + len) a fronteras exactas de pagina del kernel (4KB / 16KB en RPi5)
+    // Alinea un rango [ptr, ptr + len) a fronteras exactas de pagina del kernel
+    // (4 KB / 16 KB en RPi5 / 64 KB en algunas arquitecturas).
     inline bool alinearAPagina(const void* ptr, std::size_t len,
                                uintptr_t& base_alineada, std::size_t& len_alineada) noexcept {
         if (!ptr || len == 0) return false;
@@ -57,31 +45,29 @@ namespace detail {
 
 // Resultado individual de blindaje por bloque
 struct EstadoBlindaje {
-    bool anclado_ram{false};      // Escalon 2: mlock() activo (sin swap)
+    bool anclado_ram{false};      // Escalon 2: mlock/VirtualLock activo (sin swap)
     bool excluido_coredump{false}; // Escalon 1: MADV_DONTDUMP activo
-    bool degradado{false};         // True si mlock() fallo y se degrado elegantemente
+    bool degradado{false};         // True si el anclaje fallo y se degrado elegantemente
 };
 
-// Blinda un bloque de RAM aplicando MADV_DONTDUMP y mlock() con degradacion elegante
+// Blinda un bloque de RAM aplicando exclusion de volcado y anclaje fisico con
+// degradacion elegante. La exclusion MADV_DONTDUMP solo esta disponible en Linux.
 [[nodiscard]] inline EstadoBlindaje blindarRegionRAM(void* ptr, std::size_t len) noexcept {
     EstadoBlindaje estado{};
-#if KLIB_HAS_POSIX_MMAN
     uintptr_t base = 0;
     std::size_t len_pag = 0;
     if (!detail::alinearAPagina(ptr, len, base, len_pag)) return estado;
 
     void* addr = reinterpret_cast<void*>(base);
 
-#if defined(MADV_DONTDUMP)
     // Escalon 1: Excluir paginas de volcados core dump (no requiere privilegios)
-    if (::madvise(addr, len_pag, MADV_DONTDUMP) == 0) {
+    if (platform::kHasDumpExclusion && platform::exclude_from_core_dumps(addr, len_pag)) {
         estado.excluido_coredump = true;
         detail::g_bloques_dump_excluidos.fetch_add(1, std::memory_order_relaxed);
     }
-#endif
 
     // Escalon 2: Anclar en RAM fisica para impedir volcado a swap
-    if (::mlock(addr, len_pag) == 0) {
+    if (platform::lock_memory(addr, len_pag)) {
         estado.anclado_ram = true;
         detail::g_bloques_anclados.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -89,38 +75,24 @@ struct EstadoBlindaje {
         estado.degradado = true;
         detail::g_degradaciones_mlock.fetch_add(1, std::memory_order_relaxed);
     }
-#else
-    (void)ptr;
-    (void)len;
-    estado.degradado = true;
-#endif
     return estado;
 }
 
 // Libera el anclaje de pagina y restaura el comportamiento normal antes de liberar memoria
 inline void desblindarRegionRAM(void* ptr, std::size_t len, const EstadoBlindaje& estado) noexcept {
-#if KLIB_HAS_POSIX_MMAN
     uintptr_t base = 0;
     std::size_t len_pag = 0;
     if (!detail::alinearAPagina(ptr, len, base, len_pag)) return;
 
     void* addr = reinterpret_cast<void*>(base);
 
-    if (estado.anclado_ram) {
-        ::munlock(addr, len_pag);
+    if (estado.anclado_ram && platform::unlock_memory(addr, len_pag)) {
         detail::g_bloques_anclados.fetch_sub(1, std::memory_order_relaxed);
     }
-#if defined(MADV_DODUMP)
-    if (estado.excluido_coredump) {
-        ::madvise(addr, len_pag, MADV_DODUMP);
+    if (estado.excluido_coredump && platform::kHasDumpExclusion &&
+        platform::restore_core_dumps(addr, len_pag)) {
         detail::g_bloques_dump_excluidos.fetch_sub(1, std::memory_order_relaxed);
     }
-#endif
-#else
-    (void)ptr;
-    (void)len;
-    (void)estado;
-#endif
 }
 
 // Instantanea atomica de telemetria para reportes IPC de klibd y Python

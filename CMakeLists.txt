@@ -5,10 +5,27 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(GNUInstallDirs)
+
+option(KLIB_ENABLE_NATIVE_OPT "Compilar con optimizaciones nativas de la CPU (-march=native)" OFF)
+
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
-add_compile_options(-O3 -march=native -Wall -Wextra -Wpedantic)
+
+if(MSVC)
+    add_compile_options(/W4 /permissive-)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic)
+    add_compile_options($<$<CONFIG:Release>:-O3>)
+    if(KLIB_ENABLE_NATIVE_OPT)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-march=native" KLIB_HAS_MARCH_NATIVE)
+        if(KLIB_HAS_MARCH_NATIVE)
+            add_compile_options($<$<CONFIG:Release>:-march=native>)
+        endif()
+    endif()
+endif()
 
 find_package(Threads REQUIRED)
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
@@ -23,6 +40,13 @@ target_include_directories(klib_headers INTERFACE
 target_link_libraries(klib_headers INTERFACE
     Eigen3::Eigen
 )
+if(WIN32)
+    target_link_libraries(klib_headers INTERFACE
+        ws2_32
+        advapi32
+        bcrypt
+    )
+endif()
 
 # ==============================================================================
 # CAPA 2: Membrana Nuclear (Demonio IPC y CLI multicall)
@@ -65,13 +89,14 @@ target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
 # INSTALACIÓN DE BINARIOS
 # ==============================================================================
 install(TARGETS klibd k-cli klib-redis klib-http
-    RUNTIME DESTINATION /usr/local/bin
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # ==============================================================================
 # INSTALACIÓN DE MÓDULO NATIVO Y SDK PYTHON (paquete klib_sdk)
 # ==============================================================================
 install(TARGETS klib
     LIBRARY DESTINATION ${Python3_SITEARCH}
+    RUNTIME DESTINATION ${Python3_SITEARCH}
 )
 
 # Se instala como paquete klib_sdk para no sombrear el módulo nativo klib.so
@@ -93,6 +118,7 @@ add_executable(klib_tests
     tests/test_vault.cpp
     tests/test_integration.cpp
     tests/test_security.cpp
+    tests/test_platform.cpp
 )
 target_link_libraries(klib_tests PRIVATE klib_headers Threads::Threads)
 target_compile_definitions(klib_tests PRIVATE
@@ -108,3 +134,4 @@ add_test(NAME klib_vault    COMMAND klib_tests vault)
 add_test(NAME klib_ipc      COMMAND klib_tests ipc)
 add_test(NAME klib_http     COMMAND klib_tests http)
 add_test(NAME klib_security COMMAND klib_tests security)
+add_test(NAME klib_platform COMMAND klib_tests platform)

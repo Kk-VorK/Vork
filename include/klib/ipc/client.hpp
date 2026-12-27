@@ -5,15 +5,11 @@
 
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 namespace klib::ipc {
 
@@ -32,56 +28,34 @@ private:
     std::string ruta_socket_;
     std::string boveda_;
     mutable std::mutex mtx_sock_;
-    int sock_fd_{-1};
+    platform::SocketHandle sock_fd_{platform::kInvalidSocket};
     uint32_t seq_counter_{1};
 
     void cerrarConexionLocked() noexcept {
-        if (sock_fd_ >= 0) {
-            ::close(sock_fd_);
-            sock_fd_ = -1;
+        if (sock_fd_ != platform::kInvalidSocket) {
+            platform::close_socket(sock_fd_);
+            sock_fd_ = platform::kInvalidSocket;
         }
     }
 
     bool asegurarConexionLocked() noexcept {
-        if (sock_fd_ >= 0) return true;
-        if (ruta_socket_.size() >= sizeof(sockaddr_un::sun_path)) return false;
-
-        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return false;
-
-        struct sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        std::strncpy(addr.sun_path, ruta_socket_.c_str(), sizeof(addr.sun_path) - 1);
-
-        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::close(fd);
-            return false;
-        }
-
-        sock_fd_ = fd;
+        if (sock_fd_ != platform::kInvalidSocket) return true;
+        auto fd = platform::connect_unix(ruta_socket_);
+        if (!fd) return false;
+        sock_fd_ = *fd;
         return true;
     }
 
-    static bool leerExacto(int fd, void* dst, std::size_t len) noexcept {
-        std::size_t leidos = 0;
-        auto* ptr = static_cast<uint8_t*>(dst);
-        while (leidos < len) {
-            ssize_t n = ::recv(fd, ptr + leidos, len - leidos, 0);
-            if (n <= 0) return false;
-            leidos += static_cast<std::size_t>(n);
-        }
-        return true;
+    static bool leerExacto(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
+        if (len == 0) return true;
+        return platform::recv_all(
+            fd, std::span<std::uint8_t>(static_cast<std::uint8_t*>(dst), len));
     }
 
-    static bool escribirExacto(int fd, const void* src, std::size_t len) noexcept {
-        std::size_t escritos = 0;
-        const auto* ptr = static_cast<const uint8_t*>(src);
-        while (escritos < len) {
-            ssize_t n = ::send(fd, ptr + escritos, len - escritos, MSG_NOSIGNAL);
-            if (n <= 0) return false;
-            escritos += static_cast<std::size_t>(n);
-        }
-        return true;
+    static bool escribirExacto(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
+        if (len == 0) return true;
+        return platform::send_all(
+            fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
     }
 
     bool transaccion(OpCode op,
@@ -153,7 +127,7 @@ private:
 
 public:
     explicit VorClient(std::string boveda = "default",
-                       std::string ruta_socket = "/run/klibd/vortex.sock")
+                       std::string ruta_socket = platform::default_paths().socket.string())
         : ruta_socket_(std::move(ruta_socket)), boveda_(std::move(boveda)) {}
 
     ~VorClient() {

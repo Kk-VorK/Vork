@@ -1,5 +1,6 @@
 #include "klib/core/platform.hpp"
 #include "klib/fs/config.hpp"
+#include "klib/fs/inspector.hpp"
 #include "klib/ipc/client.hpp"
 
 #include <cstdlib>
@@ -33,6 +34,7 @@ Usage:
   k-save   [--vault VAULT] [--sock PATH]
   k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
   k-config show <file.x>
+  k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
 
 Optional environment variables:
   KLIB_SOCKET   Path to the socket (default: system path or /run/klibd/vortex.sock)
@@ -111,6 +113,9 @@ int main(int argc, char* argv[]) {
     std::string output_path;
     bool output_set = false;
     std::string config_kind = "generic";
+    bool json_output = false;
+    std::string key_filter;
+    bool key_set = false;
 
     // BusyBox-style detection: if argv[0] starts with "k-" and is not "k-cli"
     std::string prog_name = fs_std::path(argv[0]).filename().string();
@@ -152,6 +157,11 @@ int main(int argc, char* argv[]) {
             output_set = true;
         } else if (arg == "--kind" && i + 1 < argc) {
             config_kind = argv[++i];
+        } else if (arg == "--json") {
+            json_output = true;
+        } else if (arg == "--key" && i + 1 < argc) {
+            key_filter = argv[++i];
+            key_set = true;
         } else if (arg == "--help" || arg == "-h") {
             printHelp();
             return 0;
@@ -343,6 +353,29 @@ int main(int argc, char* argv[]) {
         }
         std::cerr << "Unknown config subcommand: " << sub << "\n";
         return 1;
+    }
+
+    if (command == "inspect") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]\n";
+            return 1;
+        }
+        fs::InspectOptions options;
+        if (table_explicit) options.table = table;
+        if (key_set) options.key = key_filter;
+
+        fs::InspectionResult result;
+        std::string error;
+        if (!fs::Inspector::inspectFile(positional[0], result, &error)) {
+            std::cerr << "Error: " << (error.empty() ? result.error : error) << "\n";
+            return 1;
+        }
+        if (json_output) {
+            std::cout << fs::Inspector::renderJson(result, options);
+        } else {
+            std::cout << fs::Inspector::renderText(result, options);
+        }
+        return fs::Inspector::isHealthy(result) ? 0 : 1;
     }
 
     std::cerr << "Unknown command: " << command << "\n";

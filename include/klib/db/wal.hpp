@@ -29,49 +29,49 @@ enum class WalOp : uint8_t {
     CLEAR      = 0x04
 };
 
-// Write-Ahead Log (WAL) binario append-only para durabilidad ante cortes de energia.
-// Cada registro lleva longitud + payload + checksum FNV-1a de 64 bits; si un apagon
-// deja una entrada truncada al final del archivo, el replay se detiene limpiamente
-// en el ultimo registro integro sin corromper la VorDB.
+// Binary append-only Write-Ahead Log (WAL) for durability across power losses.
+// Each record carries length + payload + 64-bit FNV-1a checksum; if a power outage
+// leaves a truncated entry at the end of the file, replay stops cleanly
+// at the last intact record without corrupting the VorDB.
 class WriteAheadLog {
 private:
-    fs_std::path ruta_;
+    fs_std::path path_;
     mutable std::mutex mtx_;
     platform::FileHandle fd_{platform::kInvalidFileHandle};
-    bool sincronizar_inmediato_{true};
-    uint64_t entradas_pendientes_{0};
+    bool sync_immediate_{true};
+    uint64_t pending_entries_{0};
 
-    [[nodiscard]] bool fdAbierto() const noexcept {
+    [[nodiscard]] bool isFdOpen() const noexcept {
         return fd_ != platform::kInvalidFileHandle;
     }
 
-    bool abrirSiNecesarioLocked() {
-        if (fdAbierto()) return true;
-        if (ruta_.empty()) return false;
+    bool openIfNeededLocked() {
+        if (isFdOpen()) return true;
+        if (path_.empty()) return false;
 
         std::error_code ec;
-        if (ruta_.has_parent_path()) {
-            fs_std::create_directories(ruta_.parent_path(), ec);
+        if (path_.has_parent_path()) {
+            fs_std::create_directories(path_.parent_path(), ec);
         }
 
-        auto abierto = platform::open_file(ruta_, platform::FileOpenMode::Append, 0640);
-        if (!abierto) return false;
-        platform::FileHandle fd = *abierto;
+        auto opened = platform::open_file(path_, platform::FileOpenMode::Append, 0640);
+        if (!opened) return false;
+        platform::FileHandle fd = *opened;
 
-        // Si el archivo esta vacio, escribimos la cabecera magica VORWAL01
-        std::uint64_t tam = 0;
-        if (!platform::file_size(fd, tam)) {
+        // If the file is empty, write the VORWAL01 magic header
+        std::uint64_t size = 0;
+        if (!platform::file_size(fd, size)) {
             platform::close_file(fd);
             return false;
         }
-        if (tam == 0) {
-            const std::span<const std::uint8_t> cabecera(
+        if (size == 0) {
+            const std::span<const std::uint8_t> header(
                 reinterpret_cast<const std::uint8_t*>(MAGIC_WAL.data()), MAGIC_WAL.size());
-            if (!platform::write_all(fd, cabecera)) {
+            if (!platform::write_all(fd, header)) {
                 platform::close_file(fd);
                 return false;
             }
-            if (sincronizar_inmediato_) {
+            if (sync_immediate_) {
                 (void)platform::sync_fd(fd);
             }
         }
@@ -80,18 +80,18 @@ private:
         return true;
     }
 
-    static bool escribirTodo(platform::FileHandle fd, const uint8_t* data, std::size_t len) noexcept {
+    static bool writeAll(platform::FileHandle fd, const uint8_t* data, std::size_t len) noexcept {
         return platform::write_all(fd, std::span<const std::uint8_t>(data, len));
     }
 
-    bool anexarRegistro(std::vector<uint8_t>&& payload) {
+    bool appendRecord(std::vector<uint8_t>&& payload) {
         std::lock_guard lock(mtx_);
-        if (!abrirSiNecesarioLocked()) return false;
+        if (!openIfNeededLocked()) return false;
 
         const uint32_t len = static_cast<uint32_t>(payload.size());
-        const uint64_t hash = seguridad::calcularIntegridad(payload);
+        const uint64_t hash = security::computeIntegrity(payload);
 
-        // Formato en disco: [uint32_t len][payload...][uint64_t fnv1a_64]
+        // On-disk format: [uint32_t len][payload...][uint64_t fnv1a_64]
         std::vector<uint8_t> frame;
         frame.resize(sizeof(uint32_t) + payload.size() + sizeof(uint64_t));
         std::memcpy(frame.data(), &len, sizeof(uint32_t));
@@ -100,122 +100,122 @@ private:
         }
         std::memcpy(frame.data() + sizeof(uint32_t) + payload.size(), &hash, sizeof(uint64_t));
 
-        if (!escribirTodo(fd_, frame.data(), frame.size())) {
+        if (!writeAll(fd_, frame.data(), frame.size())) {
             return false;
         }
 
-        if (sincronizar_inmediato_) {
+        if (sync_immediate_) {
             (void)platform::sync_fd(fd_);
         }
-        entradas_pendientes_++;
+        pending_entries_++;
         return true;
     }
 
 public:
-    explicit WriteAheadLog(fs_std::path ruta = {}, bool fsync_inmediato = true)
-        : ruta_(std::move(ruta)), sincronizar_inmediato_(fsync_inmediato) {}
+    explicit WriteAheadLog(fs_std::path path = {}, bool fsync_immediate = true)
+        : path_(std::move(path)), sync_immediate_(fsync_immediate) {}
 
     ~WriteAheadLog() {
-        cerrar();
+        close();
     }
 
     WriteAheadLog(const WriteAheadLog&) = delete;
     WriteAheadLog& operator=(const WriteAheadLog&) = delete;
 
-    void configurar(fs_std::path ruta, bool fsync_inmediato = true) {
+    void configure(fs_std::path path, bool fsync_immediate = true) {
         std::lock_guard lock(mtx_);
-        if (fdAbierto()) {
+        if (isFdOpen()) {
             platform::close_file(fd_);
             fd_ = platform::kInvalidFileHandle;
         }
-        ruta_ = std::move(ruta);
-        sincronizar_inmediato_ = fsync_inmediato;
-        entradas_pendientes_ = 0;
+        path_ = std::move(path);
+        sync_immediate_ = fsync_immediate;
+        pending_entries_ = 0;
     }
 
-    void cerrar() noexcept {
+    void close() noexcept {
         std::lock_guard lock(mtx_);
-        if (fdAbierto()) {
+        if (isFdOpen()) {
             (void)platform::sync_fd(fd_);
             platform::close_file(fd_);
             fd_ = platform::kInvalidFileHandle;
         }
     }
 
-    [[nodiscard]] uint64_t entradasPendientes() const noexcept {
+    [[nodiscard]] uint64_t pendingEntries() const noexcept {
         std::lock_guard lock(mtx_);
-        return entradas_pendientes_;
+        return pending_entries_;
     }
 
-    [[nodiscard]] const fs_std::path& ruta() const noexcept {
-        return ruta_;
+    [[nodiscard]] const fs_std::path& path() const noexcept {
+        return path_;
     }
 
     // ------------------------------------------------------------------------
-    // Registro de mutaciones (Append-Only)
+    // Mutation recording (Append-Only)
     // ------------------------------------------------------------------------
-    bool registrarPut(std::string_view tabla, std::string_view clave, const VorCelda& valor) {
+    bool recordPut(std::string_view table, std::string_view key, const VorCell& value) {
         ipc::BufferWriter w;
         w.writeU8(static_cast<uint8_t>(WalOp::PUT));
-        w.writeString(tabla);
-        w.writeString(clave);
-        w.writeCelda(valor);
-        return anexarRegistro(std::move(w).extraer());
+        w.writeString(table);
+        w.writeString(key);
+        w.writeCell(value);
+        return appendRecord(std::move(w).extract());
     }
 
-    bool registrarErase(std::string_view tabla, std::string_view clave) {
+    bool recordErase(std::string_view table, std::string_view key) {
         ipc::BufferWriter w;
         w.writeU8(static_cast<uint8_t>(WalOp::ERASE));
-        w.writeString(tabla);
-        w.writeString(clave);
-        return anexarRegistro(std::move(w).extraer());
+        w.writeString(table);
+        w.writeString(key);
+        return appendRecord(std::move(w).extract());
     }
 
-    bool registrarDropTable(std::string_view tabla) {
+    bool recordDropTable(std::string_view table) {
         ipc::BufferWriter w;
         w.writeU8(static_cast<uint8_t>(WalOp::DROP_TABLE));
-        w.writeString(tabla);
-        return anexarRegistro(std::move(w).extraer());
+        w.writeString(table);
+        return appendRecord(std::move(w).extract());
     }
 
-    bool registrarClear() {
+    bool recordClear() {
         ipc::BufferWriter w;
         w.writeU8(static_cast<uint8_t>(WalOp::CLEAR));
-        return anexarRegistro(std::move(w).extraer());
+        return appendRecord(std::move(w).extract());
     }
 
-    // Trunca el WAL tras un volcado completo exitoso de KFileVault::guardarDB
-    bool truncar() {
+    // Truncates the WAL after a successful full dump by KFileVault::saveDB
+    bool truncate() {
         std::lock_guard lock(mtx_);
-        if (ruta_.empty()) return false;
+        if (path_.empty()) return false;
 
-        if (fdAbierto()) {
+        if (isFdOpen()) {
             platform::close_file(fd_);
             fd_ = platform::kInvalidFileHandle;
         }
 
-        auto abierto = platform::open_file(ruta_, platform::FileOpenMode::WriteTruncate, 0640);
-        if (!abierto) return false;
-        platform::FileHandle fd = *abierto;
-        const std::span<const std::uint8_t> cabecera(
+        auto opened = platform::open_file(path_, platform::FileOpenMode::WriteTruncate, 0640);
+        if (!opened) return false;
+        platform::FileHandle fd = *opened;
+        const std::span<const std::uint8_t> header(
             reinterpret_cast<const std::uint8_t*>(MAGIC_WAL.data()), MAGIC_WAL.size());
-        if (!platform::write_all(fd, cabecera)) {
+        if (!platform::write_all(fd, header)) {
             platform::close_file(fd);
             return false;
         }
         (void)platform::sync_fd(fd);
         fd_ = fd;
-        entradas_pendientes_ = 0;
+        pending_entries_ = 0;
         return true;
     }
 
-    // Reconstruye sobre una VorDB las operaciones validas registradas en disco.
-    // Devuelve el numero de operaciones aplicadas con exito.
-    static std::size_t reproducir(const fs_std::path& ruta_wal, VorDB& db) {
+    // Replays valid operations recorded on disk onto a VorDB.
+    // Returns the number of successfully applied operations.
+    static std::size_t replay(const fs_std::path& wal_path, VorDB& db) {
         std::error_code ec;
-        if (!fs_std::exists(ruta_wal, ec)) return 0;
+        if (!fs_std::exists(wal_path, ec)) return 0;
 
-        std::ifstream in(ruta_wal, std::ios::binary);
+        std::ifstream in(wal_path, std::ios::binary);
         if (!in.is_open()) return 0;
 
         std::array<char, 8> magic{};
@@ -224,14 +224,14 @@ public:
             return 0;
         }
 
-        std::size_t aplicadas = 0;
+        std::size_t applied = 0;
         std::vector<uint8_t> payload;
 
         while (in.peek() != std::ifstream::traits_type::eof()) {
             uint32_t len = 0;
             in.read(reinterpret_cast<char*>(&len), sizeof(uint32_t));
             if (in.gcount() != sizeof(uint32_t) || len == 0 || len > ipc::MAX_PAYLOAD_SIZE) {
-                break; // Registro final incompleto tras apagon -> corte seguro
+                break; // Incomplete trailing record after power loss -> safe stop
             }
 
             payload.resize(len);
@@ -240,14 +240,14 @@ public:
                 break;
             }
 
-            uint64_t hash_leido = 0;
-            in.read(reinterpret_cast<char*>(&hash_leido), sizeof(uint64_t));
+            uint64_t read_hash = 0;
+            in.read(reinterpret_cast<char*>(&read_hash), sizeof(uint64_t));
             if (in.gcount() != sizeof(uint64_t)) {
                 break;
             }
 
-            // Verificacion de integridad antes de tocar la VorDB
-            if (seguridad::calcularIntegridad(payload) != hash_leido) {
+            // Integrity verification before touching the VorDB
+            if (security::computeIntegrity(payload) != read_hash) {
                 break;
             }
 
@@ -257,42 +257,42 @@ public:
 
             switch (static_cast<WalOp>(op_raw)) {
                 case WalOp::PUT: {
-                    std::string tabla, clave;
-                    VorCelda val;
-                    if (r.readString(tabla) && r.readString(clave) && r.readCelda(val)) {
-                        if (db.put(tabla, clave, val, PuertoEntrada::IngestaBinaria)) {
-                            aplicadas++;
+                    std::string table, key;
+                    VorCell val;
+                    if (r.readString(table) && r.readString(key) && r.readCell(val)) {
+                        if (db.put(table, key, val, InputPort::IngestBinary)) {
+                            applied++;
                         }
                     }
                     break;
                 }
                 case WalOp::ERASE: {
-                    std::string tabla, clave;
-                    if (r.readString(tabla) && r.readString(clave)) {
-                        if (db.erase(tabla, clave)) {
-                            aplicadas++;
+                    std::string table, key;
+                    if (r.readString(table) && r.readString(key)) {
+                        if (db.erase(table, key)) {
+                            applied++;
                         }
                     }
                     break;
                 }
                 case WalOp::DROP_TABLE: {
-                    std::string tabla;
-                    if (r.readString(tabla)) {
-                        if (db.dropTable(tabla)) {
-                            aplicadas++;
+                    std::string table;
+                    if (r.readString(table)) {
+                        if (db.dropTable(table)) {
+                            applied++;
                         }
                     }
                     break;
                 }
                 case WalOp::CLEAR: {
                     db.clear();
-                    aplicadas++;
+                    applied++;
                     break;
                 }
             }
         }
 
-        return aplicadas;
+        return applied;
     }
 };
 

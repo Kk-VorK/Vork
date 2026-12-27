@@ -17,67 +17,67 @@
 namespace klib {
 
 // ----------------------------------------------------------------------------
-// 1. Enumeraciones de Geometría 3D (Bipirámide Triangular) y Matriz 3x3
+// 1. 3D Geometry Enumerations (Triangular Bipyramid) and 3x3 Board
 // ----------------------------------------------------------------------------
-enum class NodoBipiramide : std::size_t {
-    Constructor = 0, // Polo Norte (+Z)
-    Nuller      = 1, // Núcleo central (0, 0, 0)
-    Setter      = 2, // Ecuador V1: Puerto único de entrada
-    Aduana      = 3, // Ecuador V2: Formator (Sanitización) + Valor (Integridad)
-    Getter      = 4, // Ecuador V3: Puerto único de salida
-    Destructor  = 5  // Polo Sur (-Z)
+enum class BipyramidNode : std::size_t {
+    Constructor = 0, // North Pole (+Z)
+    Nuller      = 1, // Central core (0, 0, 0)
+    Setter      = 2, // Equator V1: Single input port
+    Customs     = 3, // Equator V2: Formatter (Sanitization) + Value (Integrity)
+    Getter      = 4, // Equator V3: Single output port
+    Destructor  = 5  // South Pole (-Z)
 };
 
-enum class PuertoEntrada : std::size_t {
-    IngestaBinaria = 0, // (0,0) Arriba-Izq
-    Lector         = 1, // (0,1) Arriba
-    PythonIn       = 2, // (0,2) Arriba-Der
-    Digitor        = 3  // (1,0) Izquierda
+enum class InputPort : std::size_t {
+    IngestBinary = 0, // (0,0) Top-left
+    Reader       = 1, // (0,1) Top
+    PythonIn     = 2, // (0,2) Top-right
+    Digitizer    = 3  // (1,0) Left
 };
 
-enum class PuertoSalida : std::size_t {
-    Visor                = 5, // (1,2) Derecha
-    PythonOut            = 6, // (2,0) Abajo-Izq
-    Impresor             = 7, // (2,1) Abajo
-    ExportacionAuditoria = 8  // (2,2) Abajo-Der
+enum class OutputPort : std::size_t {
+    Viewer          = 5, // (1,2) Right
+    PythonOut       = 6, // (2,0) Bottom-left
+    Printer         = 7, // (2,1) Bottom
+    AuditExport     = 8  // (2,2) Bottom-right
 };
 
 // ----------------------------------------------------------------------------
-// 2. Utilidades de Seguridad en Memoria (Secure Zeroing, Ofuscación y Checksum)
+// 2. Memory Security Utilities (Secure Zeroing, Obfuscation and Checksum)
 // ----------------------------------------------------------------------------
-namespace seguridad {
+namespace security {
 
-    // Sobrescribe físicamente bytes en RAM evitando que el compilador lo optimice
-    inline void borradoFisicoRAM(void* ptr, std::size_t tamano) noexcept {
-        if (!ptr || tamano == 0) return;
+    // Physically overwrites bytes in RAM preventing the compiler from optimizing it out
+    inline void secureZeroRAM(void* ptr, std::size_t size) noexcept {
+        if (!ptr || size == 0) return;
         volatile unsigned char* p = static_cast<volatile unsigned char*>(ptr);
-        for (std::size_t i = 0; i < tamano; ++i) {
+        for (std::size_t i = 0; i < size; ++i) {
             p[i] = 0;
         }
     }
 
-    // Genera una clave de sesión aleatoria de 64 bits
-    inline uint64_t generarClaveSesion() {
+    // Generates a random 64-bit session key
+    inline uint64_t generateSessionKey() {
         std::random_device rd;
         std::mt19937_64 gen(rd());
-        uint64_t clave = gen();
-        return (clave == 0) ? 0x9E3779B97F4A7C15ULL : clave;
+        uint64_t key = gen();
+        return (key == 0) ? 0x9E3779B97F4A7C15ULL : key;
     }
 
-    // Cifrado/Descifrado de flujo en RAM (XOR rotativo con clave de sesión)
-    inline void aplicarFlujoXOR(std::vector<uint8_t>& buffer, uint64_t clave) noexcept {
+    // In-RAM stream encryption/decryption (rotating XOR with session key)
+    inline void applyXORStream(std::vector<uint8_t>& buffer, uint64_t key) noexcept {
         if (buffer.empty()) return;
-        uint64_t estado = clave;
+        uint64_t state = key;
         for (std::size_t i = 0; i < buffer.size(); ++i) {
-            estado ^= (estado << 13);
-            estado ^= (estado >> 7);
-            estado ^= (estado << 17);
-            buffer[i] ^= static_cast<uint8_t>(estado & 0xFF);
+            state ^= (state << 13);
+            state ^= (state >> 7);
+            state ^= (state << 17);
+            buffer[i] ^= static_cast<uint8_t>(state & 0xFF);
         }
     }
 
-    // Hash FNV-1a de 64 bits para integridad en Aduana
-    inline uint64_t calcularIntegridad(const std::vector<uint8_t>& buffer) noexcept {
+    // 64-bit FNV-1a hash for integrity at Customs
+    inline uint64_t computeIntegrity(const std::vector<uint8_t>& buffer) noexcept {
         uint64_t hash = 14695981039346656037ULL;
         for (uint8_t b : buffer) {
             hash ^= static_cast<uint64_t>(b);
@@ -86,214 +86,214 @@ namespace seguridad {
         return hash;
     }
 
-} // namespace seguridad
+} // namespace security
 
 // ----------------------------------------------------------------------------
-// 3. Clase Principal: VorticeDato<T> (Gobernada por el contrato VortexCompatible)
+// 3. Main Class: VorData<T> (Governed by the VorCompatible contract)
 // ----------------------------------------------------------------------------
-template <VortexCompatible T>
-class VorticeDato {
+template <VorCompatible T>
+class VorData {
 private:
-    std::vector<uint8_t> payload_cifrado_{};
-    seguridad::EstadoBlindaje blindaje_payload_{};
-    uint64_t clave_sesion_{0};
-    uint64_t checksum_integridad_{0};
-    bool valido_{false};
-    NodoBipiramide nodo_actual_{NodoBipiramide::Constructor};
+    std::vector<uint8_t> encrypted_payload_{};
+    security::MemoryLockStatus payload_lock_{};
+    uint64_t session_key_{0};
+    uint64_t integrity_checksum_{0};
+    bool valid_{false};
+    BipyramidNode current_node_{BipyramidNode::Constructor};
 
-    // Registro de actividad del macro-tablero 3x3 (9 celdas: 0-3 Entrada, 4 Núcleo, 5-8 Salida)
-    std::array<uint64_t, 9> telemetria_tablero_{};
+    // Activity log for the 3x3 macro-board (9 cells: 0-3 Input, 4 Core, 5-8 Output)
+    std::array<uint64_t, 9> board_telemetry_{};
 
-    // Transición interna hacia la Aduana (Formator + Valor) - Optimizado C++23 (Zero-Copy)
-    bool procesarBytesEnAduana(std::vector<uint8_t>&& crudo) {
-        nodo_actual_ = NodoBipiramide::Aduana;
+    // Internal transition to Customs (Formatter + Value) - Optimized C++23 (Zero-Copy)
+    bool processBytesAtCustoms(std::vector<uint8_t>&& raw) {
+        current_node_ = BipyramidNode::Customs;
 
-        if (crudo.empty()) {
-            anulacionNucleo();
+        if (raw.empty()) {
+            clearCore();
             return false;
         }
 
-        // 1. Cálculo de firma de integridad antes de cifrar
-        checksum_integridad_ = seguridad::calcularIntegridad(crudo);
+        // 1. Compute integrity signature before encryption
+        integrity_checksum_ = security::computeIntegrity(raw);
 
-        // 2. Desblindaje y limpieza previa de RAM antes de reescribir
-        if (!payload_cifrado_.empty()) {
-            seguridad::borradoFisicoRAM(payload_cifrado_.data(), payload_cifrado_.size());
-            seguridad::desblindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size(), blindaje_payload_);
-            blindaje_payload_ = {};
+        // 2. Unlock and wipe RAM before overwriting
+        if (!encrypted_payload_.empty()) {
+            security::secureZeroRAM(encrypted_payload_.data(), encrypted_payload_.size());
+            security::unlockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size(), payload_lock_);
+            payload_lock_ = {};
         }
 
-        clave_sesion_ = seguridad::generarClaveSesion();
-        seguridad::aplicarFlujoXOR(crudo, clave_sesion_);
+        session_key_ = security::generateSessionKey();
+        security::applyXORStream(raw, session_key_);
 
-        payload_cifrado_ = std::move(crudo);
-        // 3. Blindaje de página en kernel Linux (MADV_DONTDUMP + mlock con degradacion elegante)
-        blindaje_payload_ = seguridad::blindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size());
+        encrypted_payload_ = std::move(raw);
+        // 3. Page locking in Linux kernel (MADV_DONTDUMP + mlock with graceful degradation)
+        payload_lock_ = security::lockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size());
 
-        valido_ = true;
-        telemetria_tablero_[4]++; // Celda central (1,1): Núcleo activo
+        valid_ = true;
+        board_telemetry_[4]++; // Center cell (1,1): Active core
         return true;
     }
 
-    bool procesarEnAduana(const T& candidato) {
-        nodo_actual_ = NodoBipiramide::Aduana;
+    bool processAtCustoms(const T& candidate) {
+        current_node_ = BipyramidNode::Customs;
 
-        // 1. Validación semántica delegada al contrato VortexTraits<T>
-        if (!VortexTraits<T>::validar(candidato)) {
-            anulacionNucleo();
+        // 1. Semantic validation delegated to the VorTraits<T> contract
+        if (!VorTraits<T>::validate(candidate)) {
+            clearCore();
             return false;
         }
 
-        // 2. Serialización a bytes mediante contrato (evitando copia si ya es vector<uint8_t>)
+        // 2. Serialization to bytes through the contract (avoiding a copy if already vector<uint8_t>)
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-            std::vector<uint8_t> copia = candidato;
-            return procesarBytesEnAduana(std::move(copia));
+            std::vector<uint8_t> copy = candidate;
+            return processBytesAtCustoms(std::move(copy));
         } else {
-            return procesarBytesEnAduana(VortexTraits<T>::toBytes(candidato));
+            return processBytesAtCustoms(VorTraits<T>::toBytes(candidate));
         }
     }
 
-    // Descifra temporalmente en memoria local y verifica integridad antes de entregar
-    bool extraerDesdeGetter(T& destino) const {
-        if (!valido_ || payload_cifrado_.empty()) return false;
+    // Temporarily decrypts in local memory and verifies integrity before delivering
+    bool extractFromGetter(T& destination) const {
+        if (!valid_ || encrypted_payload_.empty()) return false;
 
-        std::vector<uint8_t> copia = payload_cifrado_;
-        // Blindar temporalmente el buffer en claro en RAM durante el descifrado
-        auto blindaje_tmp = seguridad::blindarRegionRAM(copia.data(), copia.size());
-        seguridad::aplicarFlujoXOR(copia, clave_sesion_);
+        std::vector<uint8_t> copy = encrypted_payload_;
+        // Temporarily lock the plaintext buffer in RAM during decryption
+        auto temp_lock = security::lockMemoryRegion(copy.data(), copy.size());
+        security::applyXORStream(copy, session_key_);
 
-        // Comprobación de integridad en el paso por Getter
-        if (seguridad::calcularIntegridad(copia) != checksum_integridad_) {
-            seguridad::borradoFisicoRAM(copia.data(), copia.size());
-            seguridad::desblindarRegionRAM(copia.data(), copia.size(), blindaje_tmp);
+        // Integrity check at the Getter step
+        if (security::computeIntegrity(copy) != integrity_checksum_) {
+            security::secureZeroRAM(copy.data(), copy.size());
+            security::unlockMemoryRegion(copy.data(), copy.size(), temp_lock);
             return false;
         }
 
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-            destino = std::move(copia);
-            seguridad::desblindarRegionRAM(destino.data(), destino.size(), blindaje_tmp);
+            destination = std::move(copy);
+            security::unlockMemoryRegion(destination.data(), destination.size(), temp_lock);
         } else {
-            destino = VortexTraits<T>::fromBytes(copia);
-            seguridad::borradoFisicoRAM(copia.data(), copia.size());
-            seguridad::desblindarRegionRAM(copia.data(), copia.size(), blindaje_tmp);
+            destination = VorTraits<T>::fromBytes(copy);
+            security::secureZeroRAM(copy.data(), copy.size());
+            security::unlockMemoryRegion(copy.data(), copy.size(), temp_lock);
         }
         return true;
     }
 
 public:
-    // --- POLO NORTE (+Z): Constructor ---
-    VorticeDato() : nodo_actual_(NodoBipiramide::Constructor) {
-        telemetria_tablero_.fill(0);
+    // --- NORTH POLE (+Z): Constructor ---
+    VorData() : current_node_(BipyramidNode::Constructor) {
+        board_telemetry_.fill(0);
     }
 
-    explicit VorticeDato(const T& inicial) : VorticeDato() {
-        setter(inicial, PuertoEntrada::Digitor);
+    explicit VorData(const T& initial) : VorData() {
+        setter(initial, InputPort::Digitizer);
     }
 
-    // Evitar copias accidentales de memoria cifrada sin control
-    VorticeDato(const VorticeDato&) = delete;
-    VorticeDato& operator=(const VorticeDato&) = delete;
+    // Prevent accidental copies of encrypted memory without control
+    VorData(const VorData&) = delete;
+    VorData& operator=(const VorData&) = delete;
 
-    // Permitir movimiento seguro
-    VorticeDato(VorticeDato&& otro) noexcept {
-        *this = std::move(otro);
+    // Allow safe moves
+    VorData(VorData&& other) noexcept {
+        *this = std::move(other);
     }
 
-    VorticeDato& operator=(VorticeDato&& otro) noexcept {
-        if (this != &otro) {
-            destructorSeguro();
-            payload_cifrado_ = std::move(otro.payload_cifrado_);
-            blindaje_payload_ = otro.blindaje_payload_;
-            otro.blindaje_payload_ = {};
-            clave_sesion_ = otro.clave_sesion_;
-            checksum_integridad_ = otro.checksum_integridad_;
-            valido_ = otro.valido_;
-            nodo_actual_ = otro.nodo_actual_;
-            telemetria_tablero_ = otro.telemetria_tablero_;
-            otro.anulacionNucleo();
+    VorData& operator=(VorData&& other) noexcept {
+        if (this != &other) {
+            safeDestructor();
+            encrypted_payload_ = std::move(other.encrypted_payload_);
+            payload_lock_ = other.payload_lock_;
+            other.payload_lock_ = {};
+            session_key_ = other.session_key_;
+            integrity_checksum_ = other.integrity_checksum_;
+            valid_ = other.valid_;
+            current_node_ = other.current_node_;
+            board_telemetry_ = other.board_telemetry_;
+            other.clearCore();
         }
         return *this;
     }
 
-    // --- NÚCLEO CENTRAL (0,0,0): Nuller ---
-    void anulacionNucleo() noexcept {
-        nodo_actual_ = NodoBipiramide::Nuller;
-        if (!payload_cifrado_.empty()) {
-            seguridad::borradoFisicoRAM(payload_cifrado_.data(), payload_cifrado_.size());
-            seguridad::desblindarRegionRAM(payload_cifrado_.data(), payload_cifrado_.size(), blindaje_payload_);
-            blindaje_payload_ = {};
-            payload_cifrado_.clear();
+    // --- CENTRAL CORE (0,0,0): Nuller ---
+    void clearCore() noexcept {
+        current_node_ = BipyramidNode::Nuller;
+        if (!encrypted_payload_.empty()) {
+            security::secureZeroRAM(encrypted_payload_.data(), encrypted_payload_.size());
+            security::unlockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size(), payload_lock_);
+            payload_lock_ = {};
+            encrypted_payload_.clear();
         }
-        seguridad::borradoFisicoRAM(&clave_sesion_, sizeof(clave_sesion_));
-        seguridad::borradoFisicoRAM(&checksum_integridad_, sizeof(checksum_integridad_));
-        valido_ = false;
+        security::secureZeroRAM(&session_key_, sizeof(session_key_));
+        security::secureZeroRAM(&integrity_checksum_, sizeof(integrity_checksum_));
+        valid_ = false;
     }
 
-    // --- ECUADOR V1: Setter (Puerto único de entrada con 4 canales del tablero) ---
-    bool setter(const T& dato, PuertoEntrada puerto = PuertoEntrada::Digitor) {
-        nodo_actual_ = NodoBipiramide::Setter;
-        telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
-        return procesarEnAduana(dato);
+    // --- EQUATOR V1: Setter (Single input port with 4 board channels) ---
+    bool setter(const T& datum, InputPort port = InputPort::Digitizer) {
+        current_node_ = BipyramidNode::Setter;
+        board_telemetry_[static_cast<std::size_t>(port)]++;
+        return processAtCustoms(datum);
     }
 
-    // Ingesta directa desde flujo binario (Puerto IngestaBinaria / PythonIn)
-    bool ingestarBinario(const std::vector<uint8_t>& bytes,
-                         PuertoEntrada puerto = PuertoEntrada::IngestaBinaria) {
-        nodo_actual_ = NodoBipiramide::Setter;
-        telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
+    // Direct ingestion from a binary stream (IngestBinary / PythonIn port)
+    bool ingestBinary(const std::vector<uint8_t>& bytes,
+                      InputPort port = InputPort::IngestBinary) {
+        current_node_ = BipyramidNode::Setter;
+        board_telemetry_[static_cast<std::size_t>(port)]++;
 
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-            if (!VortexTraits<T>::validar(bytes)) {
-                anulacionNucleo();
+            if (!VorTraits<T>::validate(bytes)) {
+                clearCore();
                 return false;
             }
-            std::vector<uint8_t> copia = bytes;
-            return procesarBytesEnAduana(std::move(copia));
+            std::vector<uint8_t> copy = bytes;
+            return processBytesAtCustoms(std::move(copy));
         } else {
-            T candidato = VortexTraits<T>::fromBytes(bytes);
-            return procesarEnAduana(candidato);
+            T candidate = VorTraits<T>::fromBytes(bytes);
+            return processAtCustoms(candidate);
         }
     }
 
-    // --- ECUADOR V3: Getter (Puerto único de salida con 4 canales del tablero) ---
-    bool getter(T& salida, PuertoSalida puerto = PuertoSalida::Visor) const {
-        const_cast<VorticeDato*>(this)->nodo_actual_ = NodoBipiramide::Getter;
-        const_cast<VorticeDato*>(this)->telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
-        return extraerDesdeGetter(salida);
+    // --- EQUATOR V3: Getter (Single output port with 4 board channels) ---
+    bool getter(T& output, OutputPort port = OutputPort::Viewer) const {
+        const_cast<VorData*>(this)->current_node_ = BipyramidNode::Getter;
+        const_cast<VorData*>(this)->board_telemetry_[static_cast<std::size_t>(port)]++;
+        return extractFromGetter(output);
     }
 
-    // Exportación directa a bytes (Puerto PythonOut / ExportacionAuditoria)
-    std::vector<uint8_t> exportarBinario(PuertoSalida puerto = PuertoSalida::PythonOut) const {
-        const_cast<VorticeDato*>(this)->nodo_actual_ = NodoBipiramide::Getter;
-        const_cast<VorticeDato*>(this)->telemetria_tablero_[static_cast<std::size_t>(puerto)]++;
+    // Direct export to bytes (PythonOut / AuditExport port)
+    std::vector<uint8_t> exportBinary(OutputPort port = OutputPort::PythonOut) const {
+        const_cast<VorData*>(this)->current_node_ = BipyramidNode::Getter;
+        const_cast<VorData*>(this)->board_telemetry_[static_cast<std::size_t>(port)]++;
 
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
             std::vector<uint8_t> temp;
-            if (!extraerDesdeGetter(temp)) return {};
+            if (!extractFromGetter(temp)) return {};
             return temp;
         } else {
             T temp{};
-            if (!extraerDesdeGetter(temp)) return {};
-            return VortexTraits<T>::toBytes(temp);
+            if (!extractFromGetter(temp)) return {};
+            return VorTraits<T>::toBytes(temp);
         }
     }
 
-    // --- CONSULTAS DE ESTADO ---
-    bool esValido() const noexcept { return valido_; }
-    NodoBipiramide nodoActual() const noexcept { return nodo_actual_; }
-    std::size_t bytesEnRAM() const noexcept { return payload_cifrado_.size(); }
-    const std::array<uint64_t, 9>& telemetriaTablero() const noexcept { return telemetria_tablero_; }
-    seguridad::EstadoBlindaje estadoBlindaje() const noexcept { return blindaje_payload_; }
+    // --- STATE QUERIES ---
+    bool isValid() const noexcept { return valid_; }
+    BipyramidNode currentNode() const noexcept { return current_node_; }
+    std::size_t bytesInRAM() const noexcept { return encrypted_payload_.size(); }
+    const std::array<uint64_t, 9>& boardTelemetry() const noexcept { return board_telemetry_; }
+    security::MemoryLockStatus lockStatus() const noexcept { return payload_lock_; }
 
-    // --- POLO SUR (-Z): Destructor ---
-    void destructorSeguro() noexcept {
-        anulacionNucleo();
-        nodo_actual_ = NodoBipiramide::Destructor;
-        telemetria_tablero_.fill(0);
+    // --- SOUTH POLE (-Z): Destructor ---
+    void safeDestructor() noexcept {
+        clearCore();
+        current_node_ = BipyramidNode::Destructor;
+        board_telemetry_.fill(0);
     }
 
-    ~VorticeDato() {
-        destructorSeguro();
+    ~VorData() {
+        safeDestructor();
     }
 };
 

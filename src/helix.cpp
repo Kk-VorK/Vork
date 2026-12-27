@@ -23,8 +23,8 @@ int main() {
 
     auto points = helix.sample(klib::Real(0.0), klib::Real(32.0), klib::Real(0.08), klib::Real(1.2));
 
-    InitWindow(1024, 768, "klib::SpacetimeTrajectory - Helice 3D (R3 x T x Tau)");
-    SetTargetFPS(30); // Más ligero y estable para VGA
+    InitWindow(1024, 768, "klib::SpacetimeTrajectory - 3D Helix (R3 x T x Tau)");
+    SetTargetFPS(30); // Lighter and more stable for VGA
 
     Camera3D camera{};
     camera.position   = Vector3{ 10.0f, 8.0f, 10.0f };
@@ -36,7 +36,7 @@ int main() {
     std::size_t current_idx = 0;
 
     while (!WindowShouldClose()) {
-        // Solo mueve la cámara si mantienes pulsado el botón derecho del ratón
+        // Only moves the camera while holding down the right mouse button
         if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
             UpdateCamera(&camera, CAMERA_FREE);
         }
@@ -59,7 +59,7 @@ int main() {
             DrawSphere(toRaylib(points[current_idx].r), 0.22f, WHITE);
         EndMode3D();
 
-        DrawText("Variedad R^3 x T x Tau | Clic derecho + WASD para mover camara", 20, 20, 18, RAYWHITE);
+        DrawText("Manifold R^3 x T x Tau | Right click + WASD to move camera", 20, 20, 18, RAYWHITE);
         DrawText(points[current_idx].toString().c_str(), 20, 50, 18, SKYBLUE);
 
         EndDrawing();

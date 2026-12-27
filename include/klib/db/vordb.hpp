@@ -25,7 +25,7 @@
 
 namespace klib {
 
-using VorCelda = std::variant<
+using VorCell = std::variant<
     int64_t,
     double,
     bool,
@@ -35,199 +35,199 @@ using VorCelda = std::variant<
     std::vector<uint8_t>
 >;
 
-struct ClaveVortice {
-    [[nodiscard]] static std::string desdeUint64(uint64_t id) {
+struct VorKey {
+    [[nodiscard]] static std::string fromUint64(uint64_t id) {
         uint64_t be = (std::endian::native == std::endian::little) ? std::byteswap(id) : id;
         std::string key(sizeof(uint64_t), '\0');
         std::memcpy(key.data(), &be, sizeof(uint64_t));
         return key;
     }
 
-    [[nodiscard]] static std::string compuesta(std::string_view prefijo, uint64_t id) {
+    [[nodiscard]] static std::string composite(std::string_view prefix, uint64_t id) {
         std::string key;
-        key.reserve(prefijo.size() + sizeof(uint64_t));
-        key.append(prefijo);
-        key.append(desdeUint64(id));
+        key.reserve(prefix.size() + sizeof(uint64_t));
+        key.append(prefix);
+        key.append(fromUint64(id));
         return key;
     }
 };
 
 class VorDB {
 public:
-    static constexpr std::string_view TABLA_DEFAULT = "default";
+    static constexpr std::string_view DEFAULT_TABLE = "default";
 
-    struct ResultadoConsulta {
-        std::string clave;
-        VorCelda valor;
+    struct QueryResult {
+        std::string key;
+        VorCell value;
         int64_t timestamp_ns{0};
     };
 
 private:
-    struct RegistroSellado {
-        uint8_t tipo_id{0};
-        uint32_t nodo_tiempo{core::NODO_NULO};
-        VorticeDato<std::vector<uint8_t>> vortice_blob;
+    struct SealedRecord {
+        uint8_t type_id{0};
+        uint32_t time_node{core::NULL_NODE};
+        VorData<std::vector<uint8_t>> vor_blob;
     };
 
-    struct TablaVortice {
-        std::map<std::string, RegistroSellado, std::less<>> registros;
-        core::LineaTemporal linea_tiempo;
-        std::unordered_map<uint32_t, std::string> indice_cronologico;
+    struct VorTable {
+        std::map<std::string, SealedRecord, std::less<>> records;
+        core::Timeline timeline;
+        std::unordered_map<uint32_t, std::string> chronological_index;
 
-        void limpiarSeguro() noexcept {
-            for (auto& [_, reg] : registros) {
-                reg.vortice_blob.destructorSeguro();
+        void clearSafe() noexcept {
+            for (auto& [_, rec] : records) {
+                rec.vor_blob.safeDestructor();
             }
-            registros.clear();
-            indice_cronologico.clear();
-            linea_tiempo = core::LineaTemporal{};
+            records.clear();
+            chronological_index.clear();
+            timeline = core::Timeline{};
         }
     };
 
     mutable std::shared_mutex mtx_;
-    std::unordered_map<std::string, TablaVortice> tablas_;
+    std::unordered_map<std::string, VorTable> tables_;
 
     template <typename T>
-    [[nodiscard]] static std::vector<uint8_t> empaquetarValor(const T& val) {
-        return VortexTraits<T>::toBytes(val);
+    [[nodiscard]] static std::vector<uint8_t> packValue(const T& val) {
+        return VorTraits<T>::toBytes(val);
     }
 
     template <typename T>
-    [[nodiscard]] static T desempaquetarValor(const std::vector<uint8_t>& buf) {
-        return VortexTraits<T>::fromBytes(buf);
+    [[nodiscard]] static T unpackValue(const std::vector<uint8_t>& buf) {
+        return VorTraits<T>::fromBytes(buf);
     }
 
-    [[nodiscard]] static bool extraerCelda(const RegistroSellado& reg,
-                                           VorCelda& salida,
-                                           PuertoSalida puerto) {
-        if (!reg.vortice_blob.esValido()) return false;
+    [[nodiscard]] static bool extractCell(const SealedRecord& rec,
+                                          VorCell& output,
+                                          OutputPort port) {
+        if (!rec.vor_blob.isValid()) return false;
         std::vector<uint8_t> buf;
-        if (!reg.vortice_blob.getter(buf, puerto)) return false;
+        if (!rec.vor_blob.getter(buf, port)) return false;
 
-        switch (reg.tipo_id) {
-            case 0: salida = desempaquetarValor<int64_t>(buf); return true;
-            case 1: salida = desempaquetarValor<double>(buf); return true;
-            case 2: salida = desempaquetarValor<bool>(buf); return true;
-            case 3: salida = desempaquetarValor<std::string>(buf); return true;
-            case 4: salida = desempaquetarValor<R3>(buf); return true;
-            case 5: salida = desempaquetarValor<Moment>(buf); return true;
-            case 6: salida = desempaquetarValor<std::vector<uint8_t>>(buf); return true;
+        switch (rec.type_id) {
+            case 0: output = unpackValue<int64_t>(buf); return true;
+            case 1: output = unpackValue<double>(buf); return true;
+            case 2: output = unpackValue<bool>(buf); return true;
+            case 3: output = unpackValue<std::string>(buf); return true;
+            case 4: output = unpackValue<R3>(buf); return true;
+            case 5: output = unpackValue<Moment>(buf); return true;
+            case 6: output = unpackValue<std::vector<uint8_t>>(buf); return true;
             default: return false;
         }
     }
 
-    void clearSinLock() noexcept {
-        for (auto& [_, tabla] : tablas_) {
-            tabla.limpiarSeguro();
+    void clearWithoutLock() noexcept {
+        for (auto& [_, table] : tables_) {
+            table.clearSafe();
         }
-        tablas_.clear();
+        tables_.clear();
     }
 
-    static void aplicarCifradoBoveda(std::vector<uint8_t>& datos, uint64_t semilla) noexcept {
-        uint64_t estado = semilla ^ 0x9E3779B97F4A7C15ULL;
-        for (std::size_t i = 0; i < datos.size(); ++i) {
-            estado ^= estado << 13;
-            estado ^= estado >> 7;
-            estado ^= estado << 17;
-            datos[i] ^= static_cast<uint8_t>((estado >> ((i % 8) * 8)) & 0xFF);
+    static void applyVaultCipher(std::vector<uint8_t>& data, uint64_t seed) noexcept {
+        uint64_t state = seed ^ 0x9E3779B97F4A7C15ULL;
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data[i] ^= static_cast<uint8_t>((state >> ((i % 8) * 8)) & 0xFF);
         }
     }
 
-    [[nodiscard]] static uint64_t calcularChecksum(const std::vector<uint8_t>& datos) noexcept {
+    [[nodiscard]] static uint64_t computeChecksum(const std::vector<uint8_t>& data) noexcept {
         uint64_t hash = 14695981039346656037ULL;
-        for (uint8_t b : datos) {
+        for (uint8_t b : data) {
             hash ^= b;
             hash *= 1099511628211ULL;
         }
         return hash;
     }
 
-    bool cargarEsquemaV1(const std::vector<uint8_t>& cuerpo) {
-        if (cuerpo.size() < sizeof(uint32_t)) return false;
+    bool loadSchemaV1(const std::vector<uint8_t>& body) {
+        if (body.size() < sizeof(uint32_t)) return false;
         uint32_t count = 0;
-        std::memcpy(&count, cuerpo.data(), sizeof(uint32_t));
-        const uint8_t* ptr = cuerpo.data() + sizeof(uint32_t);
-        const uint8_t* fin = cuerpo.data() + cuerpo.size();
+        std::memcpy(&count, body.data(), sizeof(uint32_t));
+        const uint8_t* ptr = body.data() + sizeof(uint32_t);
+        const uint8_t* end = body.data() + body.size();
 
-        auto& tabla_def = tablas_[std::string(TABLA_DEFAULT)];
+        auto& default_table = tables_[std::string(DEFAULT_TABLE)];
 
         for (uint32_t i = 0; i < count; ++i) {
-            if (ptr + sizeof(uint32_t) > fin) return false;
+            if (ptr + sizeof(uint32_t) > end) return false;
             uint32_t klen = 0;
             std::memcpy(&klen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
 
-            if (ptr + klen + 1 + sizeof(uint32_t) > fin) return false;
-            std::string clave(reinterpret_cast<const char*>(ptr), klen); ptr += klen;
-            uint8_t tipo = *ptr; ptr += 1;
+            if (ptr + klen + 1 + sizeof(uint32_t) > end) return false;
+            std::string key(reinterpret_cast<const char*>(ptr), klen); ptr += klen;
+            uint8_t type = *ptr; ptr += 1;
 
             uint32_t blen = 0;
             std::memcpy(&blen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
-            if (ptr + blen > fin) return false;
+            if (ptr + blen > end) return false;
 
-            std::vector<uint8_t> blob_sellado(ptr, ptr + blen);
+            std::vector<uint8_t> sealed_blob(ptr, ptr + blen);
             ptr += blen;
 
-            uint32_t nodo_ts = tabla_def.linea_tiempo.registrar();
-            RegistroSellado reg;
-            reg.tipo_id = tipo;
-            reg.nodo_tiempo = nodo_ts;
-            if (!reg.vortice_blob.ingestarBinario(blob_sellado, PuertoEntrada::IngestaBinaria)) {
+            uint32_t node_ts = default_table.timeline.record();
+            SealedRecord rec;
+            rec.type_id = type;
+            rec.time_node = node_ts;
+            if (!rec.vor_blob.ingestBinary(sealed_blob, InputPort::IngestBinary)) {
                 return false;
             }
-            tabla_def.indice_cronologico[nodo_ts] = clave;
-            tabla_def.registros[std::move(clave)] = std::move(reg);
+            default_table.chronological_index[node_ts] = key;
+            default_table.records[std::move(key)] = std::move(rec);
         }
         return true;
     }
 
-    bool cargarEsquemaV2(const std::vector<uint8_t>& cuerpo) {
-        if (cuerpo.size() < sizeof(uint32_t)) return false;
-        uint32_t num_tablas = 0;
-        std::memcpy(&num_tablas, cuerpo.data(), sizeof(uint32_t));
-        const uint8_t* ptr = cuerpo.data() + sizeof(uint32_t);
-        const uint8_t* fin = cuerpo.data() + cuerpo.size();
+    bool loadSchemaV2(const std::vector<uint8_t>& body) {
+        if (body.size() < sizeof(uint32_t)) return false;
+        uint32_t num_tables = 0;
+        std::memcpy(&num_tables, body.data(), sizeof(uint32_t));
+        const uint8_t* ptr = body.data() + sizeof(uint32_t);
+        const uint8_t* end = body.data() + body.size();
 
-        for (uint32_t t = 0; t < num_tablas; ++t) {
-            if (ptr + sizeof(uint32_t) > fin) return false;
+        for (uint32_t t = 0; t < num_tables; ++t) {
+            if (ptr + sizeof(uint32_t) > end) return false;
             uint32_t tlen = 0;
             std::memcpy(&tlen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
 
-            if (ptr + tlen + sizeof(uint32_t) > fin) return false;
-            std::string nombre_tabla(reinterpret_cast<const char*>(ptr), tlen); ptr += tlen;
+            if (ptr + tlen + sizeof(uint32_t) > end) return false;
+            std::string table_name(reinterpret_cast<const char*>(ptr), tlen); ptr += tlen;
 
             uint32_t count = 0;
             std::memcpy(&count, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
 
-            auto& tabla = tablas_[std::move(nombre_tabla)];
+            auto& table = tables_[std::move(table_name)];
 
             for (uint32_t i = 0; i < count; ++i) {
-                if (ptr + sizeof(uint32_t) > fin) return false;
+                if (ptr + sizeof(uint32_t) > end) return false;
                 uint32_t klen = 0;
                 std::memcpy(&klen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
 
-                if (ptr + klen + 1 + sizeof(int64_t) + sizeof(uint32_t) > fin) return false;
-                std::string clave(reinterpret_cast<const char*>(ptr), klen); ptr += klen;
-                uint8_t tipo = *ptr; ptr += 1;
+                if (ptr + klen + 1 + sizeof(int64_t) + sizeof(uint32_t) > end) return false;
+                std::string key(reinterpret_cast<const char*>(ptr), klen); ptr += klen;
+                uint8_t type = *ptr; ptr += 1;
 
                 int64_t ts_ns = 0;
                 std::memcpy(&ts_ns, ptr, sizeof(int64_t)); ptr += sizeof(int64_t);
 
                 uint32_t blen = 0;
                 std::memcpy(&blen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
-                if (ptr + blen > fin) return false;
+                if (ptr + blen > end) return false;
 
-                std::vector<uint8_t> blob_sellado(ptr, ptr + blen);
+                std::vector<uint8_t> sealed_blob(ptr, ptr + blen);
                 ptr += blen;
 
-                uint32_t nodo_ts = tabla.linea_tiempo.registrar(ts_ns);
-                RegistroSellado reg;
-                reg.tipo_id = tipo;
-                reg.nodo_tiempo = nodo_ts;
-                if (!reg.vortice_blob.ingestarBinario(blob_sellado, PuertoEntrada::IngestaBinaria)) {
+                uint32_t node_ts = table.timeline.record(ts_ns);
+                SealedRecord rec;
+                rec.type_id = type;
+                rec.time_node = node_ts;
+                if (!rec.vor_blob.ingestBinary(sealed_blob, InputPort::IngestBinary)) {
                     return false;
                 }
-                tabla.indice_cronologico[nodo_ts] = clave;
-                tabla.registros[std::move(clave)] = std::move(reg);
+                table.chronological_index[node_ts] = key;
+                table.records[std::move(key)] = std::move(rec);
             }
         }
         return true;
@@ -236,366 +236,366 @@ private:
 public:
     VorDB() = default;
 
-    [[nodiscard]] static seguridad::TelemetriaMemoria estadoSeguridadRAM() noexcept {
-        return seguridad::obtenerTelemetriaMemoria();
+    [[nodiscard]] static security::MemoryTelemetry ramSecurityStatus() noexcept {
+        return security::getMemoryTelemetry();
     }
 
-    bool createTable(std::string_view nombre_tabla) {
-        if (nombre_tabla.empty()) return false;
+    bool createTable(std::string_view table_name) {
+        if (table_name.empty()) return false;
         std::unique_lock lock(mtx_);
-        auto [_, insertada] = tablas_.try_emplace(std::string(nombre_tabla));
-        return insertada;
+        auto [_, inserted] = tables_.try_emplace(std::string(table_name));
+        return inserted;
     }
 
-    bool dropTable(std::string_view nombre_tabla) {
+    bool dropTable(std::string_view table_name) {
         std::unique_lock lock(mtx_);
-        auto it = tablas_.find(std::string(nombre_tabla));
-        if (it == tablas_.end()) return false;
-        it->second.limpiarSeguro();
-        tablas_.erase(it);
+        auto it = tables_.find(std::string(table_name));
+        if (it == tables_.end()) return false;
+        it->second.clearSafe();
+        tables_.erase(it);
         return true;
     }
 
-    [[nodiscard]] bool hasTable(std::string_view nombre_tabla) const {
+    [[nodiscard]] bool hasTable(std::string_view table_name) const {
         std::shared_lock lock(mtx_);
-        return tablas_.contains(std::string(nombre_tabla));
+        return tables_.contains(std::string(table_name));
     }
 
     [[nodiscard]] std::vector<std::string> tables() const {
         std::shared_lock lock(mtx_);
-        std::vector<std::string> lista;
-        lista.reserve(tablas_.size());
-        for (const auto& [nombre, _] : tablas_) lista.push_back(nombre);
-        return lista;
+        std::vector<std::string> names;
+        names.reserve(tables_.size());
+        for (const auto& [name, _] : tables_) names.push_back(name);
+        return names;
     }
 
-    bool put(std::string_view nombre_tabla,
-             std::string_view clave,
-             const VorCelda& valor,
-             PuertoEntrada puerto = PuertoEntrada::PythonIn) {
-        if (nombre_tabla.empty() || clave.empty()) return false;
+    bool put(std::string_view table_name,
+             std::string_view key,
+             const VorCell& value,
+             InputPort port = InputPort::PythonIn) {
+        if (table_name.empty() || key.empty()) return false;
 
-        std::vector<uint8_t> bytes_crudos;
-        bool valido = std::visit([&](const auto& v) -> bool {
+        std::vector<uint8_t> raw_bytes;
+        bool valid = std::visit([&](const auto& v) -> bool {
             using T = std::decay_t<decltype(v)>;
-            if (!VortexTraits<T>::validar(v)) return false;
-            bytes_crudos = empaquetarValor(v);
+            if (!VorTraits<T>::validate(v)) return false;
+            raw_bytes = packValue(v);
             return true;
-        }, valor);
+        }, value);
 
-        if (!valido) return false;
+        if (!valid) return false;
 
         std::unique_lock lock(mtx_);
-        auto& tabla = tablas_[std::string(nombre_tabla)];
-        std::string clave_str(clave);
+        auto& table = tables_[std::string(table_name)];
+        std::string key_str(key);
 
-        if (auto it = tabla.registros.find(clave_str); it != tabla.registros.end()) {
-            tabla.indice_cronologico.erase(it->second.nodo_tiempo);
-            tabla.linea_tiempo.desenlazar(it->second.nodo_tiempo);
-            it->second.vortice_blob.destructorSeguro();
+        if (auto it = table.records.find(key_str); it != table.records.end()) {
+            table.chronological_index.erase(it->second.time_node);
+            table.timeline.unlink(it->second.time_node);
+            it->second.vor_blob.safeDestructor();
         }
 
-        uint32_t nuevo_nodo = tabla.linea_tiempo.registrar();
-        auto& reg = tabla.registros[clave_str];
-        reg.tipo_id = static_cast<uint8_t>(valor.index());
-        reg.nodo_tiempo = nuevo_nodo;
+        uint32_t new_node = table.timeline.record();
+        auto& rec = table.records[key_str];
+        rec.type_id = static_cast<uint8_t>(value.index());
+        rec.time_node = new_node;
 
-        if (!reg.vortice_blob.setter(bytes_crudos, puerto)) {
-            tabla.linea_tiempo.desenlazar(nuevo_nodo);
-            tabla.registros.erase(clave_str);
+        if (!rec.vor_blob.setter(raw_bytes, port)) {
+            table.timeline.unlink(new_node);
+            table.records.erase(key_str);
             return false;
         }
 
-        tabla.indice_cronologico[nuevo_nodo] = std::move(clave_str);
+        table.chronological_index[new_node] = std::move(key_str);
         return true;
     }
 
-    bool get(std::string_view nombre_tabla,
-             std::string_view clave,
-             VorCelda& salida,
-             PuertoSalida puerto = PuertoSalida::PythonOut) const {
+    bool get(std::string_view table_name,
+             std::string_view key,
+             VorCell& output,
+             OutputPort port = OutputPort::PythonOut) const {
         std::shared_lock lock(mtx_);
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return false;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return false;
 
-        auto it_reg = it_tabla->second.registros.find(clave);
-        if (it_reg == it_tabla->second.registros.end()) return false;
+        auto it_rec = it_table->second.records.find(key);
+        if (it_rec == it_table->second.records.end()) return false;
 
-        return extraerCelda(it_reg->second, salida, puerto);
+        return extractCell(it_rec->second, output, port);
     }
 
-    bool erase(std::string_view nombre_tabla, std::string_view clave) {
+    bool erase(std::string_view table_name, std::string_view key) {
         std::unique_lock lock(mtx_);
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return false;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return false;
 
-        auto& tabla = it_tabla->second;
-        auto it_reg = tabla.registros.find(clave);
-        if (it_reg == tabla.registros.end()) return false;
+        auto& table = it_table->second;
+        auto it_rec = table.records.find(key);
+        if (it_rec == table.records.end()) return false;
 
-        tabla.indice_cronologico.erase(it_reg->second.nodo_tiempo);
-        tabla.linea_tiempo.desenlazar(it_reg->second.nodo_tiempo);
-        it_reg->second.vortice_blob.destructorSeguro();
-        tabla.registros.erase(it_reg);
+        table.chronological_index.erase(it_rec->second.time_node);
+        table.timeline.unlink(it_rec->second.time_node);
+        it_rec->second.vor_blob.safeDestructor();
+        table.records.erase(it_rec);
         return true;
     }
 
-    [[nodiscard]] std::vector<ResultadoConsulta> scanPrefix(
-        std::string_view nombre_tabla,
-        std::string_view prefijo,
-        std::size_t limite = 0,
-        PuertoSalida puerto = PuertoSalida::PythonOut) const {
+    [[nodiscard]] std::vector<QueryResult> scanPrefix(
+        std::string_view table_name,
+        std::string_view prefix,
+        std::size_t limit = 0,
+        OutputPort port = OutputPort::PythonOut) const {
 
         std::shared_lock lock(mtx_);
-        std::vector<ResultadoConsulta> resultados;
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return resultados;
+        std::vector<QueryResult> results;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return results;
 
-        const auto& tabla = it_tabla->second;
-        for (auto it = tabla.registros.lower_bound(prefijo); it != tabla.registros.end(); ++it) {
-            if (!it->first.starts_with(prefijo)) break;
+        const auto& table = it_table->second;
+        for (auto it = table.records.lower_bound(prefix); it != table.records.end(); ++it) {
+            if (!it->first.starts_with(prefix)) break;
 
-            VorCelda val;
-            if (extraerCelda(it->second, val, puerto)) {
-                int64_t ts = (it->second.nodo_tiempo != core::NODO_NULO)
-                                 ? tabla.linea_tiempo.obtener(it->second.nodo_tiempo).timestamp_ns
+            VorCell val;
+            if (extractCell(it->second, val, port)) {
+                int64_t ts = (it->second.time_node != core::NULL_NODE)
+                                 ? table.timeline.get(it->second.time_node).timestamp_ns
                                  : 0;
-                resultados.push_back({it->first, std::move(val), ts});
-                if (limite > 0 && resultados.size() >= limite) break;
+                results.push_back({it->first, std::move(val), ts});
+                if (limit > 0 && results.size() >= limit) break;
             }
         }
-        return resultados;
+        return results;
     }
 
-    [[nodiscard]] std::vector<ResultadoConsulta> scanRange(
-        std::string_view nombre_tabla,
-        std::string_view inicio_inclusivo,
-        std::string_view fin_exclusivo,
-        std::size_t limite = 0,
-        PuertoSalida puerto = PuertoSalida::PythonOut) const {
+    [[nodiscard]] std::vector<QueryResult> scanRange(
+        std::string_view table_name,
+        std::string_view inclusive_start,
+        std::string_view exclusive_end,
+        std::size_t limit = 0,
+        OutputPort port = OutputPort::PythonOut) const {
 
         std::shared_lock lock(mtx_);
-        std::vector<ResultadoConsulta> resultados;
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return resultados;
+        std::vector<QueryResult> results;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return results;
 
-        const auto& tabla = it_tabla->second;
-        for (auto it = tabla.registros.lower_bound(inicio_inclusivo); it != tabla.registros.end(); ++it) {
-            if (!fin_exclusivo.empty() && it->first >= fin_exclusivo) break;
+        const auto& table = it_table->second;
+        for (auto it = table.records.lower_bound(inclusive_start); it != table.records.end(); ++it) {
+            if (!exclusive_end.empty() && it->first >= exclusive_end) break;
 
-            VorCelda val;
-            if (extraerCelda(it->second, val, puerto)) {
-                int64_t ts = (it->second.nodo_tiempo != core::NODO_NULO)
-                                 ? tabla.linea_tiempo.obtener(it->second.nodo_tiempo).timestamp_ns
+            VorCell val;
+            if (extractCell(it->second, val, port)) {
+                int64_t ts = (it->second.time_node != core::NULL_NODE)
+                                 ? table.timeline.get(it->second.time_node).timestamp_ns
                                  : 0;
-                resultados.push_back({it->first, std::move(val), ts});
-                if (limite > 0 && resultados.size() >= limite) break;
+                results.push_back({it->first, std::move(val), ts});
+                if (limit > 0 && results.size() >= limit) break;
             }
         }
-        return resultados;
+        return results;
     }
 
-    [[nodiscard]] std::vector<ResultadoConsulta> ultimosN(
-        std::string_view nombre_tabla,
+    [[nodiscard]] std::vector<QueryResult> lastN(
+        std::string_view table_name,
         std::size_t n,
-        PuertoSalida puerto = PuertoSalida::PythonOut) const {
+        OutputPort port = OutputPort::PythonOut) const {
 
         std::shared_lock lock(mtx_);
-        std::vector<ResultadoConsulta> resultados;
-        if (n == 0) return resultados;
+        std::vector<QueryResult> results;
+        if (n == 0) return results;
 
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return resultados;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return results;
 
-        const auto& tabla = it_tabla->second;
-        uint32_t curr = tabla.linea_tiempo.masReciente();
+        const auto& table = it_table->second;
+        uint32_t curr = table.timeline.newest();
 
-        while (curr != core::NODO_NULO && resultados.size() < n) {
-            const auto& nodo = tabla.linea_tiempo.obtener(curr);
-            if (auto it_clave = tabla.indice_cronologico.find(curr);
-                it_clave != tabla.indice_cronologico.end()) {
-                if (auto it_reg = tabla.registros.find(it_clave->second);
-                    it_reg != tabla.registros.end()) {
-                    VorCelda val;
-                    if (extraerCelda(it_reg->second, val, puerto)) {
-                        resultados.push_back({it_clave->second, std::move(val), nodo.timestamp_ns});
+        while (curr != core::NULL_NODE && results.size() < n) {
+            const auto& node = table.timeline.get(curr);
+            if (auto it_key = table.chronological_index.find(curr);
+                it_key != table.chronological_index.end()) {
+                if (auto it_rec = table.records.find(it_key->second);
+                    it_rec != table.records.end()) {
+                    VorCell val;
+                    if (extractCell(it_rec->second, val, port)) {
+                        results.push_back({it_key->second, std::move(val), node.timestamp_ns});
                     }
                 }
             }
-            curr = nodo.prev;
+            curr = node.prev;
         }
-        return resultados;
+        return results;
     }
 
-    std::size_t purgarAnterioresA(std::string_view nombre_tabla, int64_t limite_timestamp_ns) {
+    std::size_t purgeBefore(std::string_view table_name, int64_t timestamp_limit_ns) {
         std::unique_lock lock(mtx_);
-        auto it_tabla = tablas_.find(std::string(nombre_tabla));
-        if (it_tabla == tablas_.end()) return 0;
+        auto it_table = tables_.find(std::string(table_name));
+        if (it_table == tables_.end()) return 0;
 
-        auto& tabla = it_tabla->second;
-        std::size_t eliminados = 0;
-        uint32_t curr = tabla.linea_tiempo.masAntiguo();
+        auto& table = it_table->second;
+        std::size_t removed = 0;
+        uint32_t curr = table.timeline.oldest();
 
-        while (curr != core::NODO_NULO) {
-            const auto& nodo = tabla.linea_tiempo.obtener(curr);
-            if (nodo.timestamp_ns >= limite_timestamp_ns) {
+        while (curr != core::NULL_NODE) {
+            const auto& node = table.timeline.get(curr);
+            if (node.timestamp_ns >= timestamp_limit_ns) {
                 break;
             }
 
-            uint32_t siguiente = nodo.next;
+            uint32_t next = node.next;
 
-            if (auto it_clave = tabla.indice_cronologico.find(curr);
-                it_clave != tabla.indice_cronologico.end()) {
-                if (auto it_reg = tabla.registros.find(it_clave->second);
-                    it_reg != tabla.registros.end()) {
-                    it_reg->second.vortice_blob.destructorSeguro();
-                    tabla.registros.erase(it_reg);
+            if (auto it_key = table.chronological_index.find(curr);
+                it_key != table.chronological_index.end()) {
+                if (auto it_rec = table.records.find(it_key->second);
+                    it_rec != table.records.end()) {
+                    it_rec->second.vor_blob.safeDestructor();
+                    table.records.erase(it_rec);
                 }
-                tabla.indice_cronologico.erase(it_clave);
+                table.chronological_index.erase(it_key);
             }
 
-            tabla.linea_tiempo.desenlazar(curr);
-            eliminados++;
-            curr = siguiente;
+            table.timeline.unlink(curr);
+            removed++;
+            curr = next;
         }
 
-        return eliminados;
+        return removed;
     }
 
-    std::size_t purgarExpirados(std::string_view nombre_tabla, int64_t ttl_segundos) {
-        if (ttl_segundos <= 0) return 0;
-        const auto ahora = std::chrono::system_clock::now().time_since_epoch();
-        const int64_t ahora_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ahora).count();
-        const int64_t ttl_ns = ttl_segundos * 1'000'000'000LL;
-        return purgarAnterioresA(nombre_tabla, ahora_ns - ttl_ns);
+    std::size_t purgeExpired(std::string_view table_name, int64_t ttl_seconds) {
+        if (ttl_seconds <= 0) return 0;
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+        const int64_t ttl_ns = ttl_seconds * 1'000'000'000LL;
+        return purgeBefore(table_name, now_ns - ttl_ns);
     }
 
-    bool put(const std::string& clave, const VorCelda& valor, PuertoEntrada puerto = PuertoEntrada::PythonIn) {
-        return put(TABLA_DEFAULT, clave, valor, puerto);
+    bool put(const std::string& key, const VorCell& value, InputPort port = InputPort::PythonIn) {
+        return put(DEFAULT_TABLE, key, value, port);
     }
 
-    bool get(const std::string& clave, VorCelda& salida, PuertoSalida puerto = PuertoSalida::PythonOut) const {
-        return get(TABLA_DEFAULT, clave, salida, puerto);
+    bool get(const std::string& key, VorCell& output, OutputPort port = OutputPort::PythonOut) const {
+        return get(DEFAULT_TABLE, key, output, port);
     }
 
-    bool erase(const std::string& clave) {
-        return erase(TABLA_DEFAULT, clave);
+    bool erase(const std::string& key) {
+        return erase(DEFAULT_TABLE, key);
     }
 
     void clear() noexcept {
         std::unique_lock lock(mtx_);
-        clearSinLock();
+        clearWithoutLock();
     }
 
-    [[nodiscard]] std::size_t size(std::string_view nombre_tabla = TABLA_DEFAULT) const {
+    [[nodiscard]] std::size_t size(std::string_view table_name = DEFAULT_TABLE) const {
         std::shared_lock lock(mtx_);
-        auto it = tablas_.find(std::string(nombre_tabla));
-        return (it != tablas_.end()) ? it->second.registros.size() : 0;
+        auto it = tables_.find(std::string(table_name));
+        return (it != tables_.end()) ? it->second.records.size() : 0;
     }
 
     [[nodiscard]] std::size_t totalRecords() const noexcept {
         std::shared_lock lock(mtx_);
         std::size_t total = 0;
-        for (const auto& [_, tabla] : tablas_) total += tabla.registros.size();
+        for (const auto& [_, table] : tables_) total += table.records.size();
         return total;
     }
 
-    [[nodiscard]] bool contains(std::string_view clave, std::string_view nombre_tabla = TABLA_DEFAULT) const {
+    [[nodiscard]] bool contains(std::string_view key, std::string_view table_name = DEFAULT_TABLE) const {
         std::shared_lock lock(mtx_);
-        auto it = tablas_.find(std::string(nombre_tabla));
-        return (it != tablas_.end()) && it->second.registros.contains(clave);
+        auto it = tables_.find(std::string(table_name));
+        return (it != tables_.end()) && it->second.records.contains(key);
     }
 
-    [[nodiscard]] std::vector<std::string> keys(std::string_view nombre_tabla = TABLA_DEFAULT) const {
+    [[nodiscard]] std::vector<std::string> keys(std::string_view table_name = DEFAULT_TABLE) const {
         std::shared_lock lock(mtx_);
-        std::vector<std::string> lista;
-        auto it = tablas_.find(std::string(nombre_tabla));
-        if (it == tablas_.end()) return lista;
+        std::vector<std::string> keys_list;
+        auto it = tables_.find(std::string(table_name));
+        if (it == tables_.end()) return keys_list;
 
-        lista.reserve(it->second.registros.size());
-        for (const auto& [k, _] : it->second.registros) lista.push_back(k);
-        return lista;
+        keys_list.reserve(it->second.records.size());
+        for (const auto& [k, _] : it->second.records) keys_list.push_back(k);
+        return keys_list;
     }
 
-    [[nodiscard]] std::vector<uint8_t> empaquetarDB() const {
+    [[nodiscard]] std::vector<uint8_t> packDB() const {
         std::shared_lock lock(mtx_);
-        std::vector<uint8_t> cuerpo;
-        uint32_t num_tablas = static_cast<uint32_t>(tablas_.size());
-        cuerpo.resize(sizeof(uint32_t));
-        std::memcpy(cuerpo.data(), &num_tablas, sizeof(uint32_t));
+        std::vector<uint8_t> body;
+        uint32_t num_tables = static_cast<uint32_t>(tables_.size());
+        body.resize(sizeof(uint32_t));
+        std::memcpy(body.data(), &num_tables, sizeof(uint32_t));
 
-        for (const auto& [nombre_tabla, tabla] : tablas_) {
-            uint32_t tlen = static_cast<uint32_t>(nombre_tabla.size());
-            uint32_t count = static_cast<uint32_t>(tabla.registros.size());
+        for (const auto& [table_name, table] : tables_) {
+            uint32_t tlen = static_cast<uint32_t>(table_name.size());
+            uint32_t count = static_cast<uint32_t>(table.records.size());
 
-            std::size_t pos_t = cuerpo.size();
-            cuerpo.resize(pos_t + sizeof(uint32_t) + tlen + sizeof(uint32_t));
-            uint8_t* ptr_t = cuerpo.data() + pos_t;
+            std::size_t table_pos = body.size();
+            body.resize(table_pos + sizeof(uint32_t) + tlen + sizeof(uint32_t));
+            uint8_t* table_ptr = body.data() + table_pos;
 
-            std::memcpy(ptr_t, &tlen, sizeof(uint32_t));   ptr_t += sizeof(uint32_t);
-            std::memcpy(ptr_t, nombre_tabla.data(), tlen); ptr_t += tlen;
-            std::memcpy(ptr_t, &count, sizeof(uint32_t));
+            std::memcpy(table_ptr, &tlen, sizeof(uint32_t));         table_ptr += sizeof(uint32_t);
+            std::memcpy(table_ptr, table_name.data(), tlen);         table_ptr += tlen;
+            std::memcpy(table_ptr, &count, sizeof(uint32_t));
 
-            for (const auto& [clave, reg] : tabla.registros) {
-                auto blob_sellado = reg.vortice_blob.exportarBinario(PuertoSalida::ExportacionAuditoria);
-                uint32_t klen = static_cast<uint32_t>(clave.size());
-                uint32_t blen = static_cast<uint32_t>(blob_sellado.size());
-                int64_t ts_ns = (reg.nodo_tiempo != core::NODO_NULO)
-                                    ? tabla.linea_tiempo.obtener(reg.nodo_tiempo).timestamp_ns
+            for (const auto& [key, rec] : table.records) {
+                auto sealed_blob = rec.vor_blob.exportBinary(OutputPort::AuditExport);
+                uint32_t klen = static_cast<uint32_t>(key.size());
+                uint32_t blen = static_cast<uint32_t>(sealed_blob.size());
+                int64_t ts_ns = (rec.time_node != core::NULL_NODE)
+                                    ? table.timeline.get(rec.time_node).timestamp_ns
                                     : 0;
 
-                std::size_t pos = cuerpo.size();
-                cuerpo.resize(pos + sizeof(uint32_t) + klen + 1 + sizeof(int64_t) + sizeof(uint32_t) + blen);
-                uint8_t* ptr = cuerpo.data() + pos;
+                std::size_t pos = body.size();
+                body.resize(pos + sizeof(uint32_t) + klen + 1 + sizeof(int64_t) + sizeof(uint32_t) + blen);
+                uint8_t* ptr = body.data() + pos;
 
                 std::memcpy(ptr, &klen, sizeof(uint32_t));   ptr += sizeof(uint32_t);
-                std::memcpy(ptr, clave.data(), klen);        ptr += klen;
-                *ptr = reg.tipo_id;                          ptr += 1;
+                std::memcpy(ptr, key.data(), klen);          ptr += klen;
+                *ptr = rec.type_id;                          ptr += 1;
                 std::memcpy(ptr, &ts_ns, sizeof(int64_t));   ptr += sizeof(int64_t);
                 std::memcpy(ptr, &blen, sizeof(uint32_t));   ptr += sizeof(uint32_t);
-                std::memcpy(ptr, blob_sellado.data(), blen);
+                std::memcpy(ptr, sealed_blob.data(), blen);
             }
         }
 
         lock.unlock();
 
         std::random_device rd;
-        uint64_t semilla = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
-        if (semilla == 0) semilla = 0x123456789ABCDEF0ULL;
+        uint64_t seed = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
+        if (seed == 0) seed = 0x123456789ABCDEF0ULL;
 
-        uint64_t checksum = calcularChecksum(cuerpo);
-        aplicarCifradoBoveda(cuerpo, semilla);
+        uint64_t checksum = computeChecksum(body);
+        applyVaultCipher(body, seed);
 
-        std::vector<uint8_t> out(24 + cuerpo.size());
+        std::vector<uint8_t> out(24 + body.size());
         const char magic[8] = { 'V', 'O', 'R', 'D', 'B', '0', '0', '2' };
         std::memcpy(out.data(),      magic,     8);
-        std::memcpy(out.data() + 8,  &semilla,  8);
+        std::memcpy(out.data() + 8,  &seed,     8);
         std::memcpy(out.data() + 16, &checksum, 8);
-        std::memcpy(out.data() + 24, cuerpo.data(), cuerpo.size());
+        std::memcpy(out.data() + 24, body.data(), body.size());
         return out;
     }
 
-    bool desempaquetarDB(const std::vector<uint8_t>& raw) {
+    bool unpackDB(const std::vector<uint8_t>& raw) {
         if (raw.size() < 24) return false;
 
-        const bool es_v1 = (std::memcmp(raw.data(), "VORDB001", 8) == 0);
-        const bool es_v2 = (std::memcmp(raw.data(), "VORDB002", 8) == 0);
-        if (!es_v1 && !es_v2) return false;
+        const bool is_v1 = (std::memcmp(raw.data(), "VORDB001", 8) == 0);
+        const bool is_v2 = (std::memcmp(raw.data(), "VORDB002", 8) == 0);
+        if (!is_v1 && !is_v2) return false;
 
-        uint64_t semilla = 0, checksum_esperado = 0;
-        std::memcpy(&semilla,           raw.data() + 8,  8);
-        std::memcpy(&checksum_esperado, raw.data() + 16, 8);
+        uint64_t seed = 0, expected_checksum = 0;
+        std::memcpy(&seed,              raw.data() + 8,  8);
+        std::memcpy(&expected_checksum, raw.data() + 16, 8);
 
-        std::vector<uint8_t> cuerpo(raw.begin() + 24, raw.end());
-        aplicarCifradoBoveda(cuerpo, semilla);
+        std::vector<uint8_t> body(raw.begin() + 24, raw.end());
+        applyVaultCipher(body, seed);
 
-        if (calcularChecksum(cuerpo) != checksum_esperado) return false;
+        if (computeChecksum(body) != expected_checksum) return false;
 
         std::unique_lock lock(mtx_);
-        clearSinLock();
-        const bool ok = es_v2 ? cargarEsquemaV2(cuerpo) : cargarEsquemaV1(cuerpo);
+        clearWithoutLock();
+        const bool ok = is_v2 ? loadSchemaV2(body) : loadSchemaV1(body);
         if (!ok) {
-            clearSinLock();
+            clearWithoutLock();
             return false;
         }
         return true;

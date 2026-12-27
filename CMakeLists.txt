@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(klib VERSION 2.5.0 LANGUAGES CXX)
+project(klib VERSION 2.5.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(GNUInstallDirs)
 
-option(KLIB_ENABLE_NATIVE_OPT "Compilar con optimizaciones nativas de la CPU (-march=native)" OFF)
+option(KLIB_ENABLE_NATIVE_OPT "Build with native CPU optimizations (-march=native)" OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -32,7 +32,7 @@ find_package(Eigen3 3.4 REQUIRED NO_MODULE)
 find_package(Python3 3.13 COMPONENTS Interpreter Development REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
-# Cabeceras de la Célula Eucariota (Capa 1 y Capa 2)
+# Eukaryotic Cell headers (Layer 1 and Layer 2)
 add_library(klib_headers INTERFACE)
 target_include_directories(klib_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -49,7 +49,7 @@ if(WIN32)
 endif()
 
 # ==============================================================================
-# CAPA 2: Membrana Nuclear (Demonio IPC y CLI multicall)
+# LAYER 2: Nuclear Membrane (IPC daemon and multicall CLI)
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/klibd.cpp")
     add_executable(klibd src/klibd.cpp)
@@ -62,7 +62,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/k_cli.cpp")
 endif()
 
 # ==============================================================================
-# CAPA 3: Membrana Plasmática (Puentes externos RESP y HTTP/REST)
+# LAYER 3: Plasma Membrane (external RESP and HTTP/REST bridges)
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/redis.cpp")
     add_executable(klib-redis src/redis.cpp)
@@ -75,7 +75,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http.cpp")
 endif()
 
 # ==============================================================================
-# BINDINGS PYTHON 3.13 (Única instancia del módulo)
+# PYTHON 3.13 BINDINGS (Single module instance)
 # ==============================================================================
 pybind11_add_module(klib MODULE
     py/module.cpp
@@ -86,28 +86,28 @@ pybind11_add_module(klib MODULE
 target_link_libraries(klib PRIVATE klib_headers Threads::Threads)
 
 # ==============================================================================
-# INSTALACIÓN DE BINARIOS
+# BINARY INSTALLATION
 # ==============================================================================
 install(TARGETS klibd k-cli klib-redis klib-http
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # ==============================================================================
-# INSTALACIÓN DE MÓDULO NATIVO Y SDK PYTHON (paquete klib_sdk)
+# NATIVE MODULE AND PYTHON SDK INSTALLATION (klib_sdk package)
 # ==============================================================================
 install(TARGETS klib
     LIBRARY DESTINATION ${Python3_SITEARCH}
     RUNTIME DESTINATION ${Python3_SITEARCH}
 )
 
-# Se instala como paquete klib_sdk para no sombrear el módulo nativo klib.so
-# (en Debian Python3_SITEARCH y Python3_SITELIB coinciden).
+# Installed as the klib_sdk package to avoid shadowing the native klib.so module
+# (on Debian Python3_SITEARCH and Python3_SITELIB are the same).
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/"
     DESTINATION "${Python3_SITELIB}/klib_sdk"
     FILES_MATCHING PATTERN "*.py"
 )
 
 # ==============================================================================
-# PRUEBAS UNITARIAS CTest (C++23, runner propio sin dependencias externas)
+# CTest UNIT TESTS (C++23, custom runner with no external dependencies)
 # ==============================================================================
 enable_testing()
 add_executable(klib_tests

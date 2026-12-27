@@ -1,8 +1,8 @@
 #pragma once
 
-// Capa de abstraccion multiplataforma de klib.
-// Header-only; concentra las primitivas de memoria, archivos, sockets,
-// identidad de peer, hardware y utilidades dependientes del sistema operativo.
+// Cross-platform abstraction layer for klib.
+// Header-only; centralizes memory, file, socket, peer identity, hardware
+// and operating-system-dependent utility primitives.
 
 #include <algorithm>
 #include <atomic>
@@ -96,7 +96,7 @@ inline constexpr bool kHasDumpExclusion = false;
 #endif
 
 // ---------------------------------------------------------------------------
-// Memoria y paginas
+// Memory and pages
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] inline std::size_t page_size() noexcept {
@@ -154,7 +154,7 @@ inline constexpr bool kHasDumpExclusion = false;
 }
 
 // ---------------------------------------------------------------------------
-// Archivos, sincronizacion y escritura atomica
+// Files, synchronization and atomic writes
 // ---------------------------------------------------------------------------
 
 #if defined(_WIN32)
@@ -175,8 +175,8 @@ enum class FileOpenMode {
 
 namespace detail {
 
-inline void asignar_error(std::error_code* ec, std::error_code valor) noexcept {
-    if (ec) *ec = valor;
+inline void assign_error(std::error_code* ec, std::error_code value) noexcept {
+    if (ec) *ec = value;
 }
 
 inline std::error_code error_errno(int err) noexcept {
@@ -205,62 +205,62 @@ inline std::uint64_t current_pid() noexcept {
 }
 
 inline std::atomic<std::uint64_t>& temp_counter() noexcept {
-    static std::atomic<std::uint64_t> contador{0};
-    return contador;
+    static std::atomic<std::uint64_t> counter{0};
+    return counter;
 }
 
 } // namespace detail
 
 [[nodiscard]] inline std::optional<FileHandle> open_file(
-    const std::filesystem::path& ruta,
-    FileOpenMode modo,
+    const std::filesystem::path& path,
+    FileOpenMode mode,
     unsigned posix_mode = 0600,
     std::error_code* ec = nullptr) noexcept {
 #if defined(_WIN32)
-    DWORD acceso = GENERIC_READ;
-    DWORD disposicion = OPEN_EXISTING;
-    switch (modo) {
+    DWORD access = GENERIC_READ;
+    DWORD disposition = OPEN_EXISTING;
+    switch (mode) {
         case FileOpenMode::ReadOnly:
-            acceso = GENERIC_READ;
-            disposicion = OPEN_EXISTING;
+            access = GENERIC_READ;
+            disposition = OPEN_EXISTING;
             break;
         case FileOpenMode::WriteTruncate:
-            acceso = GENERIC_WRITE;
-            disposicion = CREATE_ALWAYS;
+            access = GENERIC_WRITE;
+            disposition = CREATE_ALWAYS;
             break;
         case FileOpenMode::WriteExclusive:
-            acceso = GENERIC_WRITE;
-            disposicion = CREATE_NEW;
+            access = GENERIC_WRITE;
+            disposition = CREATE_NEW;
             break;
         case FileOpenMode::Append:
-            acceso = FILE_APPEND_DATA | SYNCHRONIZE | GENERIC_READ;
-            disposicion = OPEN_ALWAYS;
+            access = FILE_APPEND_DATA | SYNCHRONIZE | GENERIC_READ;
+            disposition = OPEN_ALWAYS;
             break;
     }
     SECURITY_ATTRIBUTES sa{};
     PSECURITY_DESCRIPTOR sd = nullptr;
-    const bool con_sd = ::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    const bool with_sd = ::ConvertStringSecurityDescriptorToSecurityDescriptorW(
         L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &sd, nullptr) != 0;
-    if (con_sd) {
+    if (with_sd) {
         sa.nLength = sizeof(sa);
         sa.lpSecurityDescriptor = sd;
         sa.bInheritHandle = FALSE;
     }
     const HANDLE h = ::CreateFileW(
-        ruta.c_str(), acceso, FILE_SHARE_READ, con_sd ? &sa : nullptr,
-        disposicion, FILE_ATTRIBUTE_NORMAL, nullptr);
-    const DWORD error_creacion = (h == INVALID_HANDLE_VALUE) ? ::GetLastError() : 0;
+        path.c_str(), access, FILE_SHARE_READ, with_sd ? &sa : nullptr,
+        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD creation_error = (h == INVALID_HANDLE_VALUE) ? ::GetLastError() : 0;
     if (sd) ::LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) {
-        detail::asignar_error(ec, std::error_code(
-            static_cast<int>(error_creacion), std::system_category()));
+        detail::assign_error(ec, std::error_code(
+            static_cast<int>(creation_error), std::system_category()));
         return std::nullopt;
     }
     (void)posix_mode;
     return static_cast<FileHandle>(h);
 #else
     int flags = O_RDONLY;
-    switch (modo) {
+    switch (mode) {
         case FileOpenMode::ReadOnly:
             flags = O_RDONLY;
             break;
@@ -279,10 +279,10 @@ inline std::atomic<std::uint64_t>& temp_counter() noexcept {
 #endif
     int fd = -1;
     do {
-        fd = ::open(ruta.c_str(), flags, static_cast<mode_t>(posix_mode & 0777u));
+        fd = ::open(path.c_str(), flags, static_cast<mode_t>(posix_mode & 0777u));
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
 #ifndef O_CLOEXEC
@@ -302,47 +302,47 @@ inline void close_file(FileHandle fd) noexcept {
 #endif
 }
 
-[[nodiscard]] inline bool file_size(FileHandle fd, std::uint64_t& tamano) noexcept {
-    tamano = 0;
+[[nodiscard]] inline bool file_size(FileHandle fd, std::uint64_t& size) noexcept {
+    size = 0;
     if (fd == kInvalidFileHandle) return false;
 #if defined(_WIN32)
     LARGE_INTEGER li{};
     if (!::GetFileSizeEx(static_cast<HANDLE>(fd), &li) || li.QuadPart < 0) return false;
-    tamano = static_cast<std::uint64_t>(li.QuadPart);
+    size = static_cast<std::uint64_t>(li.QuadPart);
     return true;
 #else
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < 0) return false;
-    tamano = static_cast<std::uint64_t>(st.st_size);
+    size = static_cast<std::uint64_t>(st.st_size);
     return true;
 #endif
 }
 
 [[nodiscard]] inline bool write_all(
     FileHandle fd,
-    std::span<const std::uint8_t> datos) noexcept {
+    std::span<const std::uint8_t> data) noexcept {
     if (fd == kInvalidFileHandle) return false;
-    std::size_t escritos = 0;
+    std::size_t written = 0;
 #if defined(_WIN32)
     HANDLE h = static_cast<HANDLE>(fd);
-    while (escritos < datos.size()) {
-        const std::size_t restante = datos.size() - escritos;
-        const DWORD lote = static_cast<DWORD>(
-            std::min<std::size_t>(restante, static_cast<std::size_t>(0xFFFFFFFFu)));
+    while (written < data.size()) {
+        const std::size_t remaining = data.size() - written;
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(remaining, static_cast<std::size_t>(0xFFFFFFFFu)));
         DWORD n = 0;
-        if (!::WriteFile(h, datos.data() + escritos, lote, &n, nullptr) || n == 0) return false;
-        escritos += static_cast<std::size_t>(n);
+        if (!::WriteFile(h, data.data() + written, chunk, &n, nullptr) || n == 0) return false;
+        written += static_cast<std::size_t>(n);
     }
     return true;
 #else
-    while (escritos < datos.size()) {
-        const ssize_t n = ::write(fd, datos.data() + escritos, datos.size() - escritos);
+    while (written < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        escritos += static_cast<std::size_t>(n);
+        written += static_cast<std::size_t>(n);
     }
     return true;
 #endif
@@ -377,63 +377,63 @@ inline void close_file(FileHandle fd) noexcept {
 }
 
 [[nodiscard]] inline bool read_file(
-    const std::filesystem::path& ruta,
-    std::vector<std::uint8_t>& salida,
+    const std::filesystem::path& path,
+    std::vector<std::uint8_t>& output,
     std::error_code* ec = nullptr) noexcept {
-    salida.clear();
+    output.clear();
     std::error_code open_ec;
-    auto fh = open_file(ruta, FileOpenMode::ReadOnly, 0, &open_ec);
+    auto fh = open_file(path, FileOpenMode::ReadOnly, 0, &open_ec);
     if (!fh) {
-        detail::asignar_error(ec, open_ec);
+        detail::assign_error(ec, open_ec);
         return false;
     }
-    std::uint64_t tam = 0;
-    if (!file_size(*fh, tam) || tam > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    std::uint64_t size = 0;
+    if (!file_size(*fh, size) || size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
         close_file(*fh);
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return false;
     }
-    salida.resize(static_cast<std::size_t>(tam));
-    std::size_t leidos = 0;
+    output.resize(static_cast<std::size_t>(size));
+    std::size_t read_count = 0;
     bool ok = true;
 #if defined(_WIN32)
     HANDLE h = static_cast<HANDLE>(*fh);
-    while (leidos < salida.size()) {
-        const std::size_t restante = salida.size() - leidos;
-        const DWORD lote = static_cast<DWORD>(
-            std::min<std::size_t>(restante, static_cast<std::size_t>(0xFFFFFFFFu)));
+    while (read_count < output.size()) {
+        const std::size_t remaining = output.size() - read_count;
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(remaining, static_cast<std::size_t>(0xFFFFFFFFu)));
         DWORD n = 0;
-        if (!::ReadFile(h, salida.data() + leidos, lote, &n, nullptr)) {
+        if (!::ReadFile(h, output.data() + read_count, chunk, &n, nullptr)) {
             ok = false;
             break;
         }
         if (n == 0) break;
-        leidos += static_cast<std::size_t>(n);
+        read_count += static_cast<std::size_t>(n);
     }
 #else
-    while (leidos < salida.size()) {
-        const ssize_t n = ::read(*fh, salida.data() + leidos, salida.size() - leidos);
+    while (read_count < output.size()) {
+        const ssize_t n = ::read(*fh, output.data() + read_count, output.size() - read_count);
         if (n < 0) {
             if (errno == EINTR) continue;
             ok = false;
             break;
         }
         if (n == 0) break;
-        leidos += static_cast<std::size_t>(n);
+        read_count += static_cast<std::size_t>(n);
     }
 #endif
-    if (ok && leidos != salida.size()) ok = false;
-    if (!ok) salida.clear();
-    if (!ok) detail::asignar_error(ec, std::make_error_code(std::errc::io_error));
+    if (ok && read_count != output.size()) ok = false;
+    if (!ok) output.clear();
+    if (!ok) detail::assign_error(ec, std::make_error_code(std::errc::io_error));
     close_file(*fh);
     return ok;
 }
 
 namespace detail {
 #if !defined(_WIN32)
-inline bool sync_parent_directory(const std::filesystem::path& destino, std::error_code* ec) noexcept {
-    std::filesystem::path padre = destino.parent_path();
-    if (padre.empty()) padre = std::filesystem::path(".");
+inline bool sync_parent_directory(const std::filesystem::path& destination, std::error_code* ec) noexcept {
+    std::filesystem::path parent = destination.parent_path();
+    if (parent.empty()) parent = std::filesystem::path(".");
     int flags = O_RDONLY;
 #ifdef O_DIRECTORY
     flags |= O_DIRECTORY;
@@ -443,10 +443,10 @@ inline bool sync_parent_directory(const std::filesystem::path& destino, std::err
 #endif
     int dfd = -1;
     do {
-        dfd = ::open(padre.c_str(), flags);
+        dfd = ::open(parent.c_str(), flags);
     } while (dfd < 0 && errno == EINTR);
     if (dfd < 0) {
-        asignar_error(ec, error_errno(errno));
+        assign_error(ec, error_errno(errno));
         return false;
     }
     int rc = -1;
@@ -456,7 +456,7 @@ inline bool sync_parent_directory(const std::filesystem::path& destino, std::err
     const int saved = (rc == 0) ? 0 : errno;
     ::close(dfd);
     if (rc != 0 && saved != EINVAL && saved != ENOTSUP && saved != EROFS) {
-        asignar_error(ec, error_errno(saved));
+        assign_error(ec, error_errno(saved));
         return false;
     }
     return true;
@@ -465,63 +465,63 @@ inline bool sync_parent_directory(const std::filesystem::path& destino, std::err
 } // namespace detail
 
 [[nodiscard]] inline bool atomic_write_file(
-    const std::filesystem::path& destino,
-    std::span<const std::uint8_t> datos,
+    const std::filesystem::path& destination,
+    std::span<const std::uint8_t> data,
     unsigned posix_mode = 0600,
     std::error_code* ec = nullptr) noexcept {
-    if (destino.empty()) {
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+    if (destination.empty()) {
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return false;
     }
     const std::uint64_t pid = detail::current_pid();
-    for (int intento = 0; intento < 16; ++intento) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
         const std::uint64_t seq = detail::temp_counter().fetch_add(1, std::memory_order_relaxed);
-        std::filesystem::path tmp = destino;
+        std::filesystem::path tmp = destination;
         tmp += std::filesystem::path(".tmp." + std::to_string(pid) + "." + std::to_string(seq));
 
         std::error_code open_ec;
         auto fh = open_file(tmp, FileOpenMode::WriteExclusive, posix_mode, &open_ec);
         if (!fh) {
             if (open_ec == std::errc::file_exists) continue;
-            detail::asignar_error(ec, open_ec);
+            detail::assign_error(ec, open_ec);
             return false;
         }
 
-        bool ok = write_all(*fh, datos);
+        bool ok = write_all(*fh, data);
         if (ok) ok = sync_fd(*fh);
         close_file(*fh);
         if (!ok) {
             std::filesystem::remove(tmp, open_ec);
-            detail::asignar_error(ec, std::make_error_code(std::errc::io_error));
+            detail::assign_error(ec, std::make_error_code(std::errc::io_error));
             return false;
         }
 
 #if defined(_WIN32)
-        if (!::MoveFileExW(tmp.c_str(), destino.c_str(),
+        if (!::MoveFileExW(tmp.c_str(), destination.c_str(),
                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             const std::error_code err = std::error_code(
                 static_cast<int>(::GetLastError()), std::system_category());
             ::DeleteFileW(tmp.c_str());
-            detail::asignar_error(ec, err);
+            detail::assign_error(ec, err);
             return false;
         }
         return true;
 #else
-        if (::rename(tmp.c_str(), destino.c_str()) != 0) {
+        if (::rename(tmp.c_str(), destination.c_str()) != 0) {
             const int saved = errno;
             ::unlink(tmp.c_str());
-            detail::asignar_error(ec, detail::error_errno(saved));
+            detail::assign_error(ec, detail::error_errno(saved));
             return false;
         }
-        return detail::sync_parent_directory(destino, ec);
+        return detail::sync_parent_directory(destination, ec);
 #endif
     }
-    detail::asignar_error(ec, std::make_error_code(std::errc::file_exists));
+    detail::assign_error(ec, std::make_error_code(std::errc::file_exists));
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// Sockets, timeouts e identidad del peer
+// Sockets, timeouts and peer identity
 // ---------------------------------------------------------------------------
 
 #if defined(_WIN32)
@@ -546,27 +546,27 @@ namespace detail {
 #if defined(_WIN32)
 inline std::string utf16_to_utf8(const wchar_t* data, std::size_t len) noexcept {
     if (!data || len == 0) return {};
-    const int necesario = ::WideCharToMultiByte(
+    const int needed = ::WideCharToMultiByte(
         CP_UTF8, 0, data, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
-    if (necesario <= 0) return {};
-    std::string out(static_cast<std::size_t>(necesario), '\0');
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
     (void)::WideCharToMultiByte(
-        CP_UTF8, 0, data, static_cast<int>(len), out.data(), necesario, nullptr, nullptr);
+        CP_UTF8, 0, data, static_cast<int>(len), out.data(), needed, nullptr, nullptr);
     return out;
 }
 
-inline std::string socket_path_string(const std::filesystem::path& ruta) noexcept {
-    const std::wstring& nativa = ruta.native();
-    return utf16_to_utf8(nativa.c_str(), nativa.size());
+inline std::string socket_path_string(const std::filesystem::path& path) noexcept {
+    const std::wstring& native = path.native();
+    return utf16_to_utf8(native.c_str(), native.size());
 }
 #else
-inline std::string socket_path_string(const std::filesystem::path& ruta) noexcept {
-    return ruta.string();
+inline std::string socket_path_string(const std::filesystem::path& path) noexcept {
+    return path.string();
 }
 #endif
 
-inline bool fill_sockaddr_un(const std::filesystem::path& ruta, sockaddr_un& addr) noexcept {
-    const std::string s = socket_path_string(ruta);
+inline bool fill_sockaddr_un(const std::filesystem::path& path, sockaddr_un& addr) noexcept {
+    const std::string s = socket_path_string(path);
     if (s.empty() || s.size() >= sizeof(addr.sun_path)) return false;
     addr = {};
     addr.sun_family = AF_UNIX;
@@ -631,7 +631,7 @@ inline int to_native_socket(SocketHandle s) noexcept {
 }
 #endif
 
-inline bool send_flags_soportados() noexcept { return true; }
+inline bool send_flags_supported() noexcept { return true; }
 
 } // namespace detail
 
@@ -663,10 +663,10 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 #if defined(_WIN32)
     const DWORD r = static_cast<DWORD>(std::min<std::int64_t>(recv_ms, 0xFFFFFFFFLL));
     const DWORD t = static_cast<DWORD>(std::min<std::int64_t>(send_ms, 0xFFFFFFFFLL));
-    const SOCKET nativo = detail::to_native_socket(s);
-    return ::setsockopt(nativo, SOL_SOCKET, SO_RCVTIMEO,
+    const SOCKET native_sock = detail::to_native_socket(s);
+    return ::setsockopt(native_sock, SOL_SOCKET, SO_RCVTIMEO,
                         reinterpret_cast<const char*>(&r), sizeof(r)) == 0 &&
-           ::setsockopt(nativo, SOL_SOCKET, SO_SNDTIMEO,
+           ::setsockopt(native_sock, SOL_SOCKET, SO_SNDTIMEO,
                         reinterpret_cast<const char*>(&t), sizeof(t)) == 0;
 #else
     const auto to_timeval = [](std::int64_t ms) noexcept {
@@ -682,14 +682,14 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 #endif
 }
 
-[[nodiscard]] inline bool set_tcp_nodelay(SocketHandle s, bool activar) noexcept {
+[[nodiscard]] inline bool set_tcp_nodelay(SocketHandle s, bool enable) noexcept {
     if (s == kInvalidSocket) return false;
 #if defined(_WIN32)
-    const BOOL v = activar ? TRUE : FALSE;
+    const BOOL v = enable ? TRUE : FALSE;
     return ::setsockopt(detail::to_native_socket(s), IPPROTO_TCP, TCP_NODELAY,
                         reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
 #else
-    const int v = activar ? 1 : 0;
+    const int v = enable ? 1 : 0;
     return ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v)) == 0;
 #endif
 }
@@ -719,38 +719,38 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 }
 
 [[nodiscard]] inline std::optional<SocketHandle> connect_unix(
-    const std::filesystem::path& ruta,
+    const std::filesystem::path& path,
     std::error_code* ec = nullptr) noexcept {
     ensure_socket_runtime();
     sockaddr_un addr{};
-    if (!detail::fill_sockaddr_un(ruta, addr)) {
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+    if (!detail::fill_sockaddr_un(path, addr)) {
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return std::nullopt;
     }
 #if defined(_WIN32)
     const SOCKET fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == INVALID_SOCKET) {
-        detail::asignar_error(ec, detail::error_wsa());
+        detail::assign_error(ec, detail::error_wsa());
         return std::nullopt;
     }
     if (!detail::configure_socket_common(static_cast<SocketHandle>(fd)) ||
         ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         const std::error_code err = detail::error_wsa();
         (void)::closesocket(fd);
-        detail::asignar_error(ec, err);
+        detail::assign_error(ec, err);
         return std::nullopt;
     }
     return static_cast<SocketHandle>(fd);
 #else
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
     if (!detail::configure_socket_common(fd)) {
         const int saved = errno;
         ::close(fd);
-        detail::asignar_error(ec, detail::error_errno(saved));
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     int rc = -1;
@@ -760,7 +760,7 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     if (rc != 0) {
         const int saved = errno;
         ::close(fd);
-        detail::asignar_error(ec, detail::error_errno(saved));
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     return fd;
@@ -768,51 +768,51 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 }
 
 [[nodiscard]] inline std::optional<SocketHandle> listen_unix(
-    const std::filesystem::path& ruta,
+    const std::filesystem::path& path,
     unsigned posix_mode = 0660,
     int backlog = 64,
     std::error_code* ec = nullptr) noexcept {
     ensure_socket_runtime();
     sockaddr_un addr{};
-    if (!detail::fill_sockaddr_un(ruta, addr)) {
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+    if (!detail::fill_sockaddr_un(path, addr)) {
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return std::nullopt;
     }
 #if defined(_WIN32)
-    (void)::DeleteFileW(ruta.c_str());
+    (void)::DeleteFileW(path.c_str());
     const SOCKET fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == INVALID_SOCKET) {
-        detail::asignar_error(ec, detail::error_wsa());
+        detail::assign_error(ec, detail::error_wsa());
         return std::nullopt;
     }
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
         ::listen(fd, backlog) != 0) {
         const std::error_code err = detail::error_wsa();
         (void)::closesocket(fd);
-        (void)::DeleteFileW(ruta.c_str());
-        detail::asignar_error(ec, err);
+        (void)::DeleteFileW(path.c_str());
+        detail::assign_error(ec, err);
         return std::nullopt;
     }
     (void)posix_mode;
     return static_cast<SocketHandle>(fd);
 #else
-    if (::unlink(ruta.c_str()) != 0 && errno != ENOENT) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
     if (!detail::configure_socket_common(fd) || !detail::set_socket_nonblocking(fd) ||
         ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::chmod(ruta.c_str(), static_cast<mode_t>(posix_mode & 0777u)) != 0 ||
+        ::chmod(path.c_str(), static_cast<mode_t>(posix_mode & 0777u)) != 0 ||
         ::listen(fd, backlog) != 0) {
         const int saved = errno;
         ::close(fd);
-        (void)::unlink(ruta.c_str());
-        detail::asignar_error(ec, detail::error_errno(saved));
+        (void)::unlink(path.c_str());
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     return fd;
@@ -820,33 +820,33 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 }
 
 [[nodiscard]] inline std::optional<SocketHandle> accept_socket(
-    SocketHandle servidor,
+    SocketHandle server,
     std::error_code* ec = nullptr) noexcept {
-    if (servidor == kInvalidSocket) {
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+    if (server == kInvalidSocket) {
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return std::nullopt;
     }
     ensure_socket_runtime();
 #if defined(_WIN32)
-    const SOCKET fd = ::accept(detail::to_native_socket(servidor), nullptr, nullptr);
+    const SOCKET fd = ::accept(detail::to_native_socket(server), nullptr, nullptr);
     if (fd == INVALID_SOCKET) {
-        detail::asignar_error(ec, detail::error_wsa());
+        detail::assign_error(ec, detail::error_wsa());
         return std::nullopt;
     }
     return static_cast<SocketHandle>(fd);
 #else
     int fd = -1;
     do {
-        fd = ::accept(servidor, nullptr, nullptr);
+        fd = ::accept(server, nullptr, nullptr);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
     if (!detail::configure_socket_common(fd)) {
         const int saved = errno;
         ::close(fd);
-        detail::asignar_error(ec, detail::error_errno(saved));
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     return fd;
@@ -855,22 +855,22 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 
 [[nodiscard]] inline std::optional<SocketHandle> listen_tcp(
     std::string_view host,
-    std::uint16_t puerto,
+    std::uint16_t port,
     int backlog = 128,
     std::error_code* ec = nullptr) noexcept {
     ensure_socket_runtime();
     const std::string host_str(host);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(puerto);
+    addr.sin_port = htons(port);
     if (::inet_pton(AF_INET, host_str.c_str(), &addr.sin_addr) != 1) {
-        detail::asignar_error(ec, std::make_error_code(std::errc::invalid_argument));
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
         return std::nullopt;
     }
 #if defined(_WIN32)
     const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd == INVALID_SOCKET) {
-        detail::asignar_error(ec, detail::error_wsa());
+        detail::assign_error(ec, detail::error_wsa());
         return std::nullopt;
     }
     const BOOL opt = TRUE;
@@ -880,20 +880,20 @@ inline void shutdown_socket(SocketHandle s) noexcept {
         ::listen(fd, backlog) != 0) {
         const std::error_code err = detail::error_wsa();
         (void)::closesocket(fd);
-        detail::asignar_error(ec, err);
+        detail::assign_error(ec, err);
         return std::nullopt;
     }
     return static_cast<SocketHandle>(fd);
 #else
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        detail::asignar_error(ec, detail::error_errno(errno));
+        detail::assign_error(ec, detail::error_errno(errno));
         return std::nullopt;
     }
     if (!detail::configure_socket_common(fd)) {
         const int saved = errno;
         ::close(fd);
-        detail::asignar_error(ec, detail::error_errno(saved));
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     const int opt = 1;
@@ -902,7 +902,7 @@ inline void shutdown_socket(SocketHandle s) noexcept {
         ::listen(fd, backlog) != 0) {
         const int saved = errno;
         ::close(fd);
-        detail::asignar_error(ec, detail::error_errno(saved));
+        detail::assign_error(ec, detail::error_errno(saved));
         return std::nullopt;
     }
     return fd;
@@ -911,18 +911,18 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 
 [[nodiscard]] inline bool send_all(
     SocketHandle s,
-    std::span<const std::uint8_t> datos) noexcept {
+    std::span<const std::uint8_t> data) noexcept {
     if (s == kInvalidSocket) return false;
-    std::size_t enviados = 0;
+    std::size_t sent = 0;
 #if defined(_WIN32)
     const SOCKET fd = detail::to_native_socket(s);
-    while (enviados < datos.size()) {
-        const std::size_t restante = datos.size() - enviados;
-        const int lote = static_cast<int>(
-            std::min<std::size_t>(restante, 0x7FFFFFFFu));
-        const int n = ::send(fd, reinterpret_cast<const char*>(datos.data() + enviados), lote, 0);
+    while (sent < data.size()) {
+        const std::size_t remaining = data.size() - sent;
+        const int chunk = static_cast<int>(
+            std::min<std::size_t>(remaining, 0x7FFFFFFFu));
+        const int n = ::send(fd, reinterpret_cast<const char*>(data.data() + sent), chunk, 0);
         if (n <= 0) return false;
-        enviados += static_cast<std::size_t>(n);
+        sent += static_cast<std::size_t>(n);
     }
     return true;
 #else
@@ -930,15 +930,15 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
 #endif
-    while (enviados < datos.size()) {
+    while (sent < data.size()) {
         ssize_t n = -1;
-        n = ::send(s, datos.data() + enviados, datos.size() - enviados, flags);
+        n = ::send(s, data.data() + sent, data.size() - sent, flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        enviados += static_cast<std::size_t>(n);
+        sent += static_cast<std::size_t>(n);
     }
     return true;
 #endif
@@ -946,49 +946,49 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 
 [[nodiscard]] inline bool recv_all(
     SocketHandle s,
-    std::span<std::uint8_t> destino) noexcept {
+    std::span<std::uint8_t> destination) noexcept {
     if (s == kInvalidSocket) return false;
-    std::size_t recibidos = 0;
+    std::size_t received = 0;
 #if defined(_WIN32)
     const SOCKET fd = detail::to_native_socket(s);
-    while (recibidos < destino.size()) {
-        const std::size_t restante = destino.size() - recibidos;
-        const int lote = static_cast<int>(
-            std::min<std::size_t>(restante, 0x7FFFFFFFu));
-        const int n = ::recv(fd, reinterpret_cast<char*>(destino.data() + recibidos), lote, 0);
+    while (received < destination.size()) {
+        const std::size_t remaining = destination.size() - received;
+        const int chunk = static_cast<int>(
+            std::min<std::size_t>(remaining, 0x7FFFFFFFu));
+        const int n = ::recv(fd, reinterpret_cast<char*>(destination.data() + received), chunk, 0);
         if (n <= 0) return false;
-        recibidos += static_cast<std::size_t>(n);
+        received += static_cast<std::size_t>(n);
     }
     return true;
 #else
-    while (recibidos < destino.size()) {
-        const ssize_t n = ::recv(s, destino.data() + recibidos, destino.size() - recibidos, 0);
+    while (received < destination.size()) {
+        const ssize_t n = ::recv(s, destination.data() + received, destination.size() - received, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        recibidos += static_cast<std::size_t>(n);
+        received += static_cast<std::size_t>(n);
     }
     return true;
 #endif
 }
 
-// Lee al menos un byte disponible sin exigir completar el buffer (para tramas
-// incrementales como HTTP o RESP). Devuelve std::nullopt en EOF, timeout o error.
+// Reads at least one available byte without requiring the buffer to be filled (for incremental
+// frames such as HTTP or RESP). Returns std::nullopt on EOF, timeout or error.
 [[nodiscard]] inline std::optional<std::size_t> recv_some(
     SocketHandle s,
-    std::span<std::uint8_t> destino) noexcept {
-    if (s == kInvalidSocket || destino.empty()) return std::nullopt;
+    std::span<std::uint8_t> destination) noexcept {
+    if (s == kInvalidSocket || destination.empty()) return std::nullopt;
 #if defined(_WIN32)
-    const int lote = static_cast<int>(
-        std::min<std::size_t>(destino.size(), 0x7FFFFFFFu));
+    const int chunk = static_cast<int>(
+        std::min<std::size_t>(destination.size(), 0x7FFFFFFFu));
     const int n = ::recv(detail::to_native_socket(s),
-                         reinterpret_cast<char*>(destino.data()), lote, 0);
+                         reinterpret_cast<char*>(destination.data()), chunk, 0);
 #else
     ssize_t n = -1;
     do {
-        n = ::recv(s, destino.data(), destino.size(), 0);
+        n = ::recv(s, destination.data(), destination.size(), 0);
     } while (n < 0 && errno == EINTR);
 #endif
     if (n <= 0) return std::nullopt;
@@ -1009,35 +1009,35 @@ struct PeerIdentity {
 #if defined(_WIN32)
     ensure_socket_runtime();
     ULONG pid = 0;
-    DWORD devueltos = 0;
+    DWORD bytes_returned = 0;
     if (::WSAIoctl(detail::to_native_socket(s), SIO_AF_UNIX_GETPEERPID,
-                   nullptr, 0, &pid, sizeof(pid), &devueltos,
+                   nullptr, 0, &pid, sizeof(pid), &bytes_returned,
                    nullptr, nullptr) == SOCKET_ERROR) {
         return std::nullopt;
     }
     PeerIdentity id{};
     id.pid = static_cast<std::uint64_t>(pid);
-    HANDLE proceso = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (proceso) {
+    HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process) {
         HANDLE token = nullptr;
-        if (::OpenProcessToken(proceso, TOKEN_QUERY, &token)) {
-            DWORD tam = 0;
-            (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &tam);
-            if (tam > 0) {
-                std::vector<std::uint8_t> buf(tam);
-                if (::GetTokenInformation(token, TokenUser, buf.data(), tam, &tam)) {
-                    auto* usuario = reinterpret_cast<TOKEN_USER*>(buf.data());
-                    LPWSTR sid_texto = nullptr;
-                    if (::ConvertSidToStringSidW(usuario->User.Sid, &sid_texto)) {
-                        const std::wstring ws(sid_texto);
+        if (::OpenProcessToken(process, TOKEN_QUERY, &token)) {
+            DWORD size = 0;
+            (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+            if (size > 0) {
+                std::vector<std::uint8_t> buf(size);
+                if (::GetTokenInformation(token, TokenUser, buf.data(), size, &size)) {
+                    auto* user = reinterpret_cast<TOKEN_USER*>(buf.data());
+                    LPWSTR sid_text = nullptr;
+                    if (::ConvertSidToStringSidW(user->User.Sid, &sid_text)) {
+                        const std::wstring ws(sid_text);
                         id.subject = "sid:" + detail::utf16_to_utf8(ws.c_str(), ws.size());
-                        ::LocalFree(sid_texto);
+                        ::LocalFree(sid_text);
                     }
                 }
             }
             ::CloseHandle(token);
         }
-        ::CloseHandle(proceso);
+        ::CloseHandle(process);
     }
     if (id.subject.empty()) id.subject = "pid:" + std::to_string(*id.pid);
     return id;
@@ -1074,7 +1074,7 @@ struct PeerIdentity {
 }
 
 // ---------------------------------------------------------------------------
-// Rutas por defecto y utilidades de entorno
+// Default paths and environment utilities
 // ---------------------------------------------------------------------------
 
 struct DefaultPaths {
@@ -1085,15 +1085,15 @@ struct DefaultPaths {
 
 namespace detail {
 inline std::optional<std::filesystem::path> env_path(
-    [[maybe_unused]] const char* nombre_posix,
-    [[maybe_unused]] const wchar_t* nombre_win) noexcept {
+    [[maybe_unused]] const char* posix_name,
+    [[maybe_unused]] const wchar_t* win_name) noexcept {
 #if defined(_WIN32)
     wchar_t buffer[32768];
-    const DWORD n = ::GetEnvironmentVariableW(nombre_win, buffer, 32768);
+    const DWORD n = ::GetEnvironmentVariableW(win_name, buffer, 32768);
     if (n > 0 && n < 32768) return std::filesystem::path(std::wstring(buffer, n));
     return std::nullopt;
 #else
-    const char* v = std::getenv(nombre_posix);
+    const char* v = std::getenv(posix_name);
     if (v && *v) return std::filesystem::path(v);
     return std::nullopt;
 #endif
@@ -1128,7 +1128,7 @@ inline std::optional<std::filesystem::path> env_path(
 }
 
 // ---------------------------------------------------------------------------
-// Utilidades: hora local, aleatoriedad y senales
+// Utilities: local time, randomness and signals
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] inline bool localtime_safe(std::time_t t, std::tm& out) noexcept {
@@ -1143,33 +1143,33 @@ inline std::optional<std::filesystem::path> env_path(
 [[nodiscard]] inline bool secure_random_bytes(std::span<std::uint8_t> out) noexcept {
     if (out.empty()) return true;
 #if defined(_WIN32)
-    std::size_t hecho = 0;
-    while (hecho < out.size()) {
-        const ULONG lote = static_cast<ULONG>(
-            std::min<std::size_t>(out.size() - hecho, 0xFFFFFFFFu));
-        if (::BCryptGenRandom(nullptr, out.data() + hecho, lote,
+    std::size_t done = 0;
+    while (done < out.size()) {
+        const ULONG chunk = static_cast<ULONG>(
+            std::min<std::size_t>(out.size() - done, 0xFFFFFFFFu));
+        if (::BCryptGenRandom(nullptr, out.data() + done, chunk,
                               BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
             return false;
         }
-        hecho += static_cast<std::size_t>(lote);
+        done += static_cast<std::size_t>(chunk);
     }
     return true;
 #elif defined(__APPLE__)
     ::arc4random_buf(out.data(), out.size());
     return true;
 #else
-    std::size_t hecho = 0;
+    std::size_t done = 0;
 #if defined(__linux__)
-    while (hecho < out.size()) {
-        const ssize_t n = ::getrandom(out.data() + hecho, out.size() - hecho, 0);
+    while (done < out.size()) {
+        const ssize_t n = ::getrandom(out.data() + done, out.size() - done, 0);
         if (n > 0) {
-            hecho += static_cast<std::size_t>(n);
+            done += static_cast<std::size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
         break;
     }
-    if (hecho == out.size()) return true;
+    if (done == out.size()) return true;
 #endif
     int flags = O_RDONLY;
 #ifdef O_CLOEXEC
@@ -1177,17 +1177,17 @@ inline std::optional<std::filesystem::path> env_path(
 #endif
     const int fd = ::open("/dev/urandom", flags);
     if (fd < 0) return false;
-    while (hecho < out.size()) {
-        const ssize_t n = ::read(fd, out.data() + hecho, out.size() - hecho);
+    while (done < out.size()) {
+        const ssize_t n = ::read(fd, out.data() + done, out.size() - done);
         if (n > 0) {
-            hecho += static_cast<std::size_t>(n);
+            done += static_cast<std::size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
         break;
     }
     ::close(fd);
-    return hecho == out.size();
+    return done == out.size();
 #endif
 }
 
@@ -1199,8 +1199,8 @@ inline void shutdown_signal_trampoline(int) noexcept {
 }
 
 #if defined(_WIN32)
-inline BOOL WINAPI console_ctrl_handler(DWORD tipo) noexcept {
-    if (tipo == CTRL_C_EVENT || tipo == CTRL_BREAK_EVENT || tipo == CTRL_CLOSE_EVENT) {
+inline BOOL WINAPI console_ctrl_handler(DWORD type) noexcept {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
         if (g_shutdown_handler) g_shutdown_handler();
         return TRUE;
     }
@@ -1240,8 +1240,8 @@ struct MemoryBytes {
 };
 
 namespace detail {
-inline std::optional<double> read_first_double(const std::filesystem::path& ruta) noexcept {
-    std::ifstream f(ruta);
+inline std::optional<double> read_first_double(const std::filesystem::path& path) noexcept {
+    std::ifstream f(path);
     if (!f.is_open()) return std::nullopt;
     double v = 0.0;
     if (!(f >> v)) return std::nullopt;
@@ -1251,29 +1251,29 @@ inline std::optional<double> read_first_double(const std::filesystem::path& ruta
 inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
     std::istringstream ls(line);
     std::string key;
-    std::uint64_t valor = 0;
-    if (!(ls >> key >> valor)) return false;
-    kb = valor;
+    std::uint64_t value = 0;
+    if (!(ls >> key >> value)) return false;
+    kb = value;
     return true;
 }
 } // namespace detail
 
 [[nodiscard]] inline std::optional<double> hardware_cpu_temperature_c() noexcept {
 #if defined(__linux__)
-    if (auto directo = detail::read_first_double("/sys/class/thermal/thermal_zone0/temp");
-        directo && *directo != 0.0) {
-        return *directo / 1000.0;
+    if (auto direct = detail::read_first_double("/sys/class/thermal/thermal_zone0/temp");
+        direct && *direct != 0.0) {
+        return *direct / 1000.0;
     }
     std::error_code ec;
     try {
         const std::filesystem::path dir("/sys/class/thermal");
-        for (const auto& entrada : std::filesystem::directory_iterator(dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
             if (ec) break;
-            const std::string nombre = entrada.path().filename().string();
-            if (nombre.rfind("thermal_zone", 0) != 0) continue;
-            if (auto valor = detail::read_first_double(entrada.path() / "temp");
-                valor && *valor != 0.0) {
-                return *valor / 1000.0;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("thermal_zone", 0) != 0) continue;
+            if (auto value = detail::read_first_double(entry.path() / "temp");
+                value && *value != 0.0) {
+                return *value / 1000.0;
             }
         }
     } catch (...) {
@@ -1295,8 +1295,8 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
     return static_cast<int>(*khz / 1000.0);
 #elif defined(__APPLE__)
     std::uint64_t hz = 0;
-    std::size_t tam = sizeof(hz);
-    if (::sysctlbyname("hw.cpufrequency", &hz, &tam, nullptr, 0) != 0 || hz == 0) {
+    std::size_t size = sizeof(hz);
+    if (::sysctlbyname("hw.cpufrequency", &hz, &size, nullptr, 0) != 0 || hz == 0) {
         return std::nullopt;
     }
     return static_cast<int>(hz / 1000000ULL);
@@ -1311,8 +1311,8 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
     std::ifstream f("/proc/meminfo");
     if (!f.is_open()) return std::nullopt;
     std::uint64_t kb_total = 0;
-    std::uint64_t kb_disponible = 0;
-    std::uint64_t kb_libre = 0;
+    std::uint64_t kb_available = 0;
+    std::uint64_t kb_free = 0;
     std::uint64_t kb_buffers = 0;
     std::uint64_t kb_cached = 0;
     std::string line;
@@ -1320,36 +1320,36 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
         std::uint64_t kb = 0;
         if (!detail::parse_kb_line(line, kb)) continue;
         if (line.rfind("MemTotal:", 0) == 0) kb_total = kb;
-        else if (line.rfind("MemAvailable:", 0) == 0) kb_disponible = kb;
-        else if (line.rfind("MemFree:", 0) == 0) kb_libre = kb;
+        else if (line.rfind("MemAvailable:", 0) == 0) kb_available = kb;
+        else if (line.rfind("MemFree:", 0) == 0) kb_free = kb;
         else if (line.rfind("Buffers:", 0) == 0) kb_buffers = kb;
         else if (line.rfind("Cached:", 0) == 0) kb_cached = kb;
     }
     if (kb_total == 0) return std::nullopt;
-    if (kb_disponible == 0) kb_disponible = kb_libre + kb_buffers + kb_cached;
+    if (kb_available == 0) kb_available = kb_free + kb_buffers + kb_cached;
     out.total = kb_total * 1024ULL;
-    out.available = kb_disponible * 1024ULL;
+    out.available = kb_available * 1024ULL;
     if (out.available > out.total) out.available = out.total;
     return out;
 #elif defined(__APPLE__)
     std::uint64_t total = 0;
-    std::size_t tam = sizeof(total);
-    if (::sysctlbyname("hw.memsize", &total, &tam, nullptr, 0) != 0 || total == 0) {
+    std::size_t size = sizeof(total);
+    if (::sysctlbyname("hw.memsize", &total, &size, nullptr, 0) != 0 || total == 0) {
         return std::nullopt;
     }
     out.total = total;
     const mach_port_t host = ::mach_host_self();
-    vm_size_t pagina = 0;
-    if (::host_page_size(host, &pagina) == KERN_SUCCESS && pagina > 0) {
+    vm_size_t page_size = 0;
+    if (::host_page_size(host, &page_size) == KERN_SUCCESS && page_size > 0) {
         vm_statistics64_data_t vm{};
         mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
         if (::host_statistics64(host, HOST_VM_INFO64,
                                 reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
-            const std::uint64_t paginas =
+            const std::uint64_t pages =
                 static_cast<std::uint64_t>(vm.free_count) +
                 static_cast<std::uint64_t>(vm.inactive_count) +
                 static_cast<std::uint64_t>(vm.speculative_count);
-            out.available = paginas * static_cast<std::uint64_t>(pagina);
+            out.available = pages * static_cast<std::uint64_t>(page_size);
             if (out.available > out.total) out.available = out.total;
         }
     }
@@ -1369,13 +1369,13 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
 
 [[nodiscard]] inline std::optional<double> hardware_load_average_1m() noexcept {
 #if defined(__linux__)
-    if (auto valor = detail::read_first_double("/proc/loadavg"); valor && *valor >= 0.0) {
-        return valor;
+    if (auto value = detail::read_first_double("/proc/loadavg"); value && *value >= 0.0) {
+        return value;
     }
     return std::nullopt;
 #elif defined(__APPLE__)
-    double carga = 0.0;
-    if (::getloadavg(&carga, 1) == 1) return carga;
+    double load = 0.0;
+    if (::getloadavg(&load, 1) == 1) return load;
     return std::nullopt;
 #else
     return std::nullopt;
@@ -1384,18 +1384,18 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
 
 [[nodiscard]] inline std::optional<double> hardware_uptime_seconds() noexcept {
 #if defined(__linux__)
-    if (auto valor = detail::read_first_double("/proc/uptime"); valor && *valor >= 0.0) {
-        return valor;
+    if (auto value = detail::read_first_double("/proc/uptime"); value && *value >= 0.0) {
+        return value;
     }
     return std::nullopt;
 #elif defined(__APPLE__)
     int mib[2] = {CTL_KERN, KERN_BOOTTIME};
-    timeval arranque{};
-    std::size_t tam = sizeof(arranque);
-    if (::sysctl(mib, 2, &arranque, &tam, nullptr, 0) == 0) {
-        const std::time_t ahora = ::time(nullptr);
-        if (ahora >= arranque.tv_sec) {
-            return static_cast<double>(ahora - arranque.tv_sec);
+    timeval boot{};
+    std::size_t size = sizeof(boot);
+    if (::sysctl(mib, 2, &boot, &size, nullptr, 0) == 0) {
+        const std::time_t now = ::time(nullptr);
+        if (now >= boot.tv_sec) {
+            return static_cast<double>(now - boot.tv_sec);
         }
     }
     return std::nullopt;
@@ -1411,9 +1411,9 @@ inline bool parse_kb_line(const std::string& line, std::uint64_t& kb) noexcept {
     wchar_t buffer[64];
     const DWORD n = ::GetEnvironmentVariableW(L"SystemDrive", buffer, 64);
     if (n > 0 && n < 64) {
-        std::wstring raiz(buffer, n);
-        if (raiz.back() != L'\\') raiz.push_back(L'\\');
-        return std::filesystem::path(raiz);
+        std::wstring root(buffer, n);
+        if (root.back() != L'\\') root.push_back(L'\\');
+        return std::filesystem::path(root);
     }
     return std::filesystem::path(L"C:\\");
 #else

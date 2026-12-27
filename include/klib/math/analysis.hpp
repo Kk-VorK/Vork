@@ -11,30 +11,30 @@
 
 namespace klib {
 
-// Clasificación topológica de puntos críticos y singularidades
+// Topological classification of critical points and singularities
 enum class CriticalPointType {
-    Sink,           // Sumidero / Nodo estable: Re(λ) < 0 para todo λ
-    Source,         // Fuente / Nodo inestable: Re(λ) > 0 para todo λ
-    Saddle,         // Punto de silla: Re(λ) con signos opuestos
-    StableFocus,    // Foco / Espiral estable: complejos con Re(λ) < 0
-    UnstableFocus,  // Foco / Espiral inestable: complejos con Re(λ) > 0
-    Center,         // Centro / Órbita cerrada: imaginarios puros Re(λ) ≈ 0
-    Degenerate,     // Degenerado / No hiperbólico: algún λ ≈ 0
-    Singularity     // Polo o discontinuidad: ||F(x)|| -> ∞ o NaN
+    Sink,           // Sink / Stable node: Re(λ) < 0 for all λ
+    Source,         // Source / Unstable node: Re(λ) > 0 for all λ
+    Saddle,         // Saddle point: Re(λ) with opposite signs
+    StableFocus,    // Focus / Stable spiral: complex with Re(λ) < 0
+    UnstableFocus,  // Focus / Unstable spiral: complex with Re(λ) > 0
+    Center,         // Center / Closed orbit: pure imaginary Re(λ) ≈ 0
+    Degenerate,     // Degenerate / Non-hyperbolic: some λ ≈ 0
+    Singularity     // Pole or discontinuity: ||F(x)|| -> ∞ or NaN
 };
 
 inline std::string toString(CriticalPointType type) {
     switch (type) {
-        case CriticalPointType::Sink:          return "Sumidero (Nodo Estable)";
-        case CriticalPointType::Source:        return "Fuente (Nodo Inestable)";
-        case CriticalPointType::Saddle:        return "Punto de Silla (Inestable)";
-        case CriticalPointType::StableFocus:   return "Foco Espiral Estable";
-        case CriticalPointType::UnstableFocus: return "Foco Espiral Inestable";
-        case CriticalPointType::Center:        return "Centro (Orbita Cerrada)";
-        case CriticalPointType::Degenerate:    return "Punto Degenerado (det(J)=0)";
-        case CriticalPointType::Singularity:   return "SINGULARIDAD / Polo Fisico";
+        case CriticalPointType::Sink:          return "Sink (Stable Node)";
+        case CriticalPointType::Source:        return "Source (Unstable Node)";
+        case CriticalPointType::Saddle:        return "Saddle Point (Unstable)";
+        case CriticalPointType::StableFocus:   return "Stable Spiral Focus";
+        case CriticalPointType::UnstableFocus: return "Unstable Spiral Focus";
+        case CriticalPointType::Center:        return "Center (Closed Orbit)";
+        case CriticalPointType::Degenerate:    return "Degenerate Point (det(J)=0)";
+        case CriticalPointType::Singularity:   return "SINGULARITY / Physical Pole";
     }
-    return "Desconocido";
+    return "Unknown";
 }
 
 template <std::size_t N>
@@ -49,7 +49,7 @@ struct CriticalPoint {
 };
 
 // ============================================================================
-// CAPA 3: ANALIZADOR DE CAMPOS VECTORIALES EN R^N (Motor con Eigen)
+// LAYER 3: VECTOR FIELD ANALYZER IN R^N (Eigen-powered engine)
 // ============================================================================
 template <std::size_t N>
 class FieldAnalyzer {
@@ -57,7 +57,7 @@ public:
     using MatrixN = Eigen::Matrix<double, N, N>;
     using VectorN = Eigen::Matrix<double, N, 1>;
 
-    // 1. Calcula la Matriz Jacobiana J_ij = ∂F_i / ∂x_j en un punto x
+    // 1. Computes the Jacobian matrix J_ij = ∂F_i / ∂x_j at a point x
     static MatrixN jacobian(const VectorField<N>& field, const R<N>& x, Real h = Real(1e-6)) {
         MatrixN J;
         for (std::size_t j = 0; j < N; ++j) {
@@ -69,12 +69,12 @@ public:
         return J;
     }
 
-    // 2. Clasifica un punto dado (detectando si es singularidad o analizando autovalores)
+    // 2. Classifies a given point (detecting singularities or analyzing eigenvalues)
     static CriticalPoint<N> classify(const VectorField<N>& field, const R<N>& x, double tol = 1e-6) {
         CriticalPoint<N> cp;
         cp.position = x;
 
-        // Comprueba si el campo diverge o no está definido (Singularidad)
+        // Checks if the field diverges or is undefined (Singularity)
         R<N> val = field(x);
         double mag = val.norm().value();
         if (std::isnan(mag) || std::isinf(mag) || mag > 1e8) {
@@ -88,7 +88,7 @@ public:
             return cp;
         }
 
-        // Calcula autovalores complejos mediante Eigen
+        // Computes complex eigenvalues using Eigen
         Eigen::EigenSolver<MatrixN> solver(J, false);
         auto evals = solver.eigenvalues();
 
@@ -110,7 +110,7 @@ public:
             else has_zero_real = true;
         }
 
-        // Lógica de clasificación topológica
+        // Topological classification logic
         if (has_pos_real && has_neg_real) {
             cp.type = CriticalPointType::Saddle;
         } else if (has_zero_real && has_imag && !has_pos_real && !has_neg_real) {
@@ -128,7 +128,7 @@ public:
         return cp;
     }
 
-    // 3. Busca un punto crítico o singularidad partiendo de una semilla (Newton-Raphson)
+    // 3. Searches for a critical point or singularity starting from a seed (Newton-Raphson)
     static std::optional<CriticalPoint<N>> findCriticalPoint(
         const VectorField<N>& field,
         R<N> guess,
@@ -139,12 +139,12 @@ public:
             R<N> f_val = field(guess);
             double norm = f_val.norm().value();
 
-            // Si el campo explota cerca de un polo (ej. 1/r^2), hemos localizado una singularidad
+            // If the field blows up near a pole (e.g. 1/r^2), we have located a singularity
             if (std::isnan(norm) || std::isinf(norm) || norm > 1e8) {
                 return classify(field, guess, tol);
             }
 
-            // Convergencia: F(x) ≈ 0
+            // Convergence: F(x) ≈ 0
             if (norm < tol) {
                 return classify(field, guess, 1e-5);
             }
@@ -157,7 +157,7 @@ public:
             VectorN F_vec;
             for (std::size_t i = 0; i < N; ++i) F_vec[i] = f_val[i].value();
 
-            // Resuelve J * delta = -F (más estable numéricamente que invertir J)
+            // Solves J * delta = -F (numerically more stable than inverting J)
             VectorN delta = J.colPivHouseholderQr().solve(-F_vec);
             if (!delta.allFinite()) return std::nullopt;
 

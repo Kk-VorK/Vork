@@ -32,288 +32,288 @@ using namespace klib::ipc;
 
 namespace {
 
-constexpr int MAX_CLIENTES_ACTIVOS = 128;
-constexpr std::chrono::milliseconds TIMEO_CLIENTE{15000};
+constexpr int MAX_ACTIVE_CLIENTS = 128;
+constexpr std::chrono::milliseconds CLIENT_TIMEOUT{15000};
 
-std::atomic<bool> g_ejecutando{true};
+std::atomic<bool> g_running{true};
 
-void manejadorSenal() noexcept {
-    g_ejecutando.store(false, std::memory_order_release);
+void signalHandler() noexcept {
+    g_running.store(false, std::memory_order_release);
 }
 
-struct BovedaGestionada {
+struct ManagedVault {
     VorDB db;
     db::WriteAheadLog wal;
-    fs_std::path ruta_archivo;
-    fs_std::path ruta_wal;
-    std::atomic<bool> sucia{false};
+    fs_std::path file_path;
+    fs_std::path wal_path;
+    std::atomic<bool> dirty{false};
 };
 
-class GestorBovedas {
+class VaultManager {
 private:
-    fs_std::path dir_datos_;
-    mutable std::shared_mutex mtx_mapa_;
-    std::unordered_map<std::string, std::shared_ptr<BovedaGestionada>> bovedas_;
+    fs_std::path data_dir_;
+    mutable std::shared_mutex mtx_map_;
+    std::unordered_map<std::string, std::shared_ptr<ManagedVault>> vaults_;
 
-    [[nodiscard]] static std::string construirClaveInterna([[maybe_unused]] std::string_view sujeto,
-                                                          std::string_view nombre) {
-        return std::string(nombre);
+    [[nodiscard]] static std::string buildInternalKey([[maybe_unused]] std::string_view subject,
+                                                      std::string_view name) {
+        return std::string(name);
     }
 
 public:
-    explicit GestorBovedas(fs_std::path dir_datos) : dir_datos_(std::move(dir_datos)) {
+    explicit VaultManager(fs_std::path data_dir) : data_dir_(std::move(data_dir)) {
         std::error_code ec;
-        fs_std::create_directories(dir_datos_, ec);
-        fs_std::permissions(dir_datos_,
+        fs_std::create_directories(data_dir_, ec);
+        fs_std::permissions(data_dir_,
                             fs_std::perms::owner_all | fs_std::perms::group_read | fs_std::perms::group_exec,
                             fs_std::perm_options::replace, ec);
     }
 
-    // Obtiene (o carga/reconstruye .k + .w bajo demanda) la bóveda para una identidad y nombre
-    [[nodiscard]] std::shared_ptr<BovedaGestionada> obtenerOCrear(std::string_view sujeto,
-                                                                  std::string_view nombre) {
-        if (!nombreBovedaValido(nombre)) return nullptr;
-        std::string clave_interna = construirClaveInterna(sujeto, nombre);
+    // Gets (or loads/rebuilds .k + .w on demand) the vault for an identity and name
+    [[nodiscard]] std::shared_ptr<ManagedVault> getOrCreate(std::string_view subject,
+                                                            std::string_view name) {
+        if (!isValidVaultName(name)) return nullptr;
+        std::string internal_key = buildInternalKey(subject, name);
 
         {
-            std::shared_lock lock(mtx_mapa_);
-            if (auto it = bovedas_.find(clave_interna); it != bovedas_.end()) {
+            std::shared_lock lock(mtx_map_);
+            if (auto it = vaults_.find(internal_key); it != vaults_.end()) {
                 return it->second;
             }
         }
 
-        std::unique_lock lock(mtx_mapa_);
-        if (auto it = bovedas_.find(clave_interna); it != bovedas_.end()) {
+        std::unique_lock lock(mtx_map_);
+        if (auto it = vaults_.find(internal_key); it != vaults_.end()) {
             return it->second;
         }
 
-        auto boveda = std::make_shared<BovedaGestionada>();
-        boveda->ruta_archivo = dir_datos_ / (clave_interna + ".k");
-        boveda->ruta_wal     = dir_datos_ / (clave_interna + ".w");
+        auto vault = std::make_shared<ManagedVault>();
+        vault->file_path = data_dir_ / (internal_key + ".k");
+        vault->wal_path  = data_dir_ / (internal_key + ".w");
 
-        if (fs_std::exists(boveda->ruta_archivo)) {
-            if (!fs::KFileVault::cargarDB(boveda->db, boveda->ruta_archivo.string())) {
-                std::cerr << "[klibd] Aviso: fallo al cargar " << boveda->ruta_archivo
-                          << ", iniciando bóveda vacía.\n";
+        if (fs_std::exists(vault->file_path)) {
+            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string())) {
+                std::cerr << "[klibd] Warning: failed to load " << vault->file_path
+                          << ", starting with an empty vault.\n";
             } else {
-                std::cout << "[klibd] Bóveda cargada: " << boveda->ruta_archivo.filename()
-                          << " (" << boveda->db.totalRecords() << " registros)\n";
+                std::cout << "[klibd] Vault loaded: " << vault->file_path.filename()
+                          << " (" << vault->db.totalRecords() << " records)\n";
             }
         }
 
-        // Recuperación ante corte de luz: reproducir operaciones del diario .w si existe
-        if (fs_std::exists(boveda->ruta_wal)) {
-            std::size_t recuperadas = db::WriteAheadLog::reproducir(boveda->ruta_wal, boveda->db);
-            if (recuperadas > 0) {
-                std::cout << "[klibd] WAL recuperado (" << boveda->ruta_wal.filename()
-                          << "): " << recuperadas << " operación(es) aplicadas.\n";
-                boveda->sucia.store(true, std::memory_order_release);
+        // Power-loss recovery: replay operations from the .w journal if present
+        if (fs_std::exists(vault->wal_path)) {
+            std::size_t recovered = db::WriteAheadLog::replay(vault->wal_path, vault->db);
+            if (recovered > 0) {
+                std::cout << "[klibd] WAL replayed (" << vault->wal_path.filename()
+                          << "): " << recovered << " operation(s) applied.\n";
+                vault->dirty.store(true, std::memory_order_release);
             }
         }
 
-        boveda->wal.configurar(boveda->ruta_wal, true);
-        bovedas_[clave_interna] = boveda;
-        return boveda;
+        vault->wal.configure(vault->wal_path, true);
+        vaults_[internal_key] = vault;
+        return vault;
     }
 
-    // Persiste en disco únicamente las bóvedas modificadas (dirty == true) y compacta su .w
-    std::size_t guardarSucias(bool forzar_todas = false) {
-        std::vector<std::shared_ptr<BovedaGestionada>> lista;
+    // Persists only modified vaults (dirty == true) to disk and compacts their .w
+    std::size_t saveDirty(bool force_all = false) {
+        std::vector<std::shared_ptr<ManagedVault>> list;
         {
-            std::shared_lock lock(mtx_mapa_);
-            lista.reserve(bovedas_.size());
-            for (const auto& [_, ptr] : bovedas_) {
-                lista.push_back(ptr);
+            std::shared_lock lock(mtx_map_);
+            list.reserve(vaults_.size());
+            for (const auto& [_, ptr] : vaults_) {
+                list.push_back(ptr);
             }
         }
 
-        std::size_t guardadas = 0;
-        for (const auto& b : lista) {
-            bool estaba_sucia = b->sucia.exchange(false, std::memory_order_acq_rel);
-            if (estaba_sucia || forzar_todas) {
-                if (fs::KFileVault::guardarDB(b->db, b->ruta_archivo.string())) {
-                    b->wal.truncar();
-                    guardadas++;
+        std::size_t saved = 0;
+        for (const auto& v : list) {
+            bool was_dirty = v->dirty.exchange(false, std::memory_order_acq_rel);
+            if (was_dirty || force_all) {
+                if (fs::KFileVault::saveDB(v->db, v->file_path.string())) {
+                    v->wal.truncate();
+                    saved++;
                 } else {
-                    b->sucia.store(true, std::memory_order_release);
-                    std::cerr << "[klibd] Error guardando " << b->ruta_archivo << "\n";
+                    v->dirty.store(true, std::memory_order_release);
+                    std::cerr << "[klibd] Error saving " << v->file_path << "\n";
                 }
             }
         }
-        return guardadas;
+        return saved;
     }
 
-    [[nodiscard]] std::size_t cantidadBovedasActivas() const {
-        std::shared_lock lock(mtx_mapa_);
-        return bovedas_.size();
+    [[nodiscard]] std::size_t activeVaultCount() const {
+        std::shared_lock lock(mtx_map_);
+        return vaults_.size();
     }
 };
 
-// ACL opcional por identidad de peer (PeerIdentity::subject).
-// POSIX: uid:<n> (se aceptan también líneas numéricas históricas <n>).
-// Windows: sid:S-1-5-... (se rechazan líneas numéricas).
-// Formato por línea: <sujeto> = <boveda>:rw|<boveda>:ro[, ...] o <sujeto> = * [:rw|:ro]
-class AclBovedas {
+// Optional ACL by peer identity (PeerIdentity::subject).
+// POSIX: uid:<n> (historical numeric lines <n> are also accepted).
+// Windows: sid:S-1-5-... (numeric lines are rejected).
+// Per-line format: <subject> = <vault>:rw|<vault>:ro[, ...] or <subject> = * [:rw|:ro]
+class VaultAcl {
 public:
-    struct Permiso {
-        bool lectura{false};
-        bool escritura{false};
+    struct Permission {
+        bool read{false};
+        bool write{false};
     };
 
 private:
-    bool activa_{false};
-    std::unordered_map<std::string, std::unordered_map<std::string, Permiso>> reglas_;
-    std::unordered_map<std::string, Permiso> comodines_;
+    bool active_{false};
+    std::unordered_map<std::string, std::unordered_map<std::string, Permission>> rules_;
+    std::unordered_map<std::string, Permission> wildcards_;
 
-    static std::string_view recortar(std::string_view sv) noexcept {
+    static std::string_view trim(std::string_view sv) noexcept {
         while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
         while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
         return sv;
     }
 
-    static bool normalizarSujeto(std::string_view texto, std::string& salida) {
-        if (texto.empty()) return false;
+    static bool normalizeSubject(std::string_view text, std::string& output) {
+        if (text.empty()) return false;
 #if defined(_WIN32)
-        // En Windows solo se admite el SID emitido por peer_identity; nunca un UID numérico.
-        if (texto.size() <= 4 || texto.substr(0, 4) != "sid:") return false;
-        salida = std::string(texto);
+        // On Windows only the SID emitted by peer_identity is allowed; never a numeric UID.
+        if (text.size() <= 4 || text.substr(0, 4) != "sid:") return false;
+        output = std::string(text);
         return true;
 #else
-        if (texto.substr(0, 4) == "uid:") {
-            const std::string_view numero = texto.substr(4);
-            if (numero.empty()) return false;
-            for (char c : numero) {
+        if (text.substr(0, 4) == "uid:") {
+            const std::string_view number = text.substr(4);
+            if (number.empty()) return false;
+            for (char c : number) {
                 if (!std::isdigit(static_cast<unsigned char>(c))) return false;
             }
-            salida = std::string(texto);
+            output = std::string(text);
             return true;
         }
-        for (char c : texto) {
+        for (char c : text) {
             if (!std::isdigit(static_cast<unsigned char>(c))) return false;
         }
-        salida = "uid:" + std::string(texto);
+        output = "uid:" + std::string(text);
         return true;
 #endif
     }
 
-    static bool parsearModo(std::string_view modo, Permiso& out) noexcept {
-        if (modo == "rw" || modo == "*") {
+    static bool parseMode(std::string_view mode, Permission& out) noexcept {
+        if (mode == "rw" || mode == "*") {
             out = {true, true};
             return true;
         }
-        if (modo == "ro") {
+        if (mode == "ro") {
             out = {true, false};
             return true;
         }
         return false;
     }
 
-    static void fusionar(Permiso& destino, Permiso origen) noexcept {
-        destino.lectura = destino.lectura || origen.lectura;
-        destino.escritura = destino.escritura || origen.escritura;
+    static void merge(Permission& dest, Permission src) noexcept {
+        dest.read = dest.read || src.read;
+        dest.write = dest.write || src.write;
     }
 
 public:
-    [[nodiscard]] bool activa() const noexcept { return activa_; }
-    [[nodiscard]] std::size_t cantidadIdentidades() const noexcept {
-        return reglas_.size() + comodines_.size();
+    [[nodiscard]] bool isActive() const noexcept { return active_; }
+    [[nodiscard]] std::size_t identityCount() const noexcept {
+        return rules_.size() + wildcards_.size();
     }
 
-    static std::optional<AclBovedas> cargar(const std::string& ruta) {
-        std::ifstream ifs(ruta);
+    static std::optional<VaultAcl> load(const std::string& path) {
+        std::ifstream ifs(path);
         if (!ifs.is_open()) {
-            std::cerr << "[klibd] No se pudo abrir --acl-file: " << ruta << "\n";
+            std::cerr << "[klibd] Could not open --acl-file: " << path << "\n";
             return std::nullopt;
         }
 
-        AclBovedas acl;
-        acl.activa_ = true;
-        std::string linea;
-        std::size_t num_linea = 0;
-        while (std::getline(ifs, linea)) {
-            ++num_linea;
-            const std::string_view sv = recortar(linea);
+        VaultAcl acl;
+        acl.active_ = true;
+        std::string line;
+        std::size_t line_number = 0;
+        while (std::getline(ifs, line)) {
+            ++line_number;
+            const std::string_view sv = trim(line);
             if (sv.empty() || sv.front() == '#') continue;
 
             const auto eq = sv.find('=');
             if (eq == std::string_view::npos) {
-                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea << " -> línea inválida\n";
+                std::cerr << "[klibd] ACL " << path << ":" << line_number << " -> invalid line\n";
                 continue;
             }
-            const std::string_view lhs = recortar(sv.substr(0, eq));
-            std::string sujeto;
-            if (!normalizarSujeto(lhs, sujeto)) {
-                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
+            const std::string_view lhs = trim(sv.substr(0, eq));
+            std::string subject;
+            if (!normalizeSubject(lhs, subject)) {
+                std::cerr << "[klibd] ACL " << path << ":" << line_number
 #if defined(_WIN32)
-                          << " -> SID inválido (esperado sid:S-1-5-...)\n";
+                          << " -> invalid SID (expected sid:S-1-5-...)\n";
 #else
-                          << " -> UID inválido (esperado uid:<n> o <n>)\n";
+                          << " -> invalid UID (expected uid:<n> or <n>)\n";
 #endif
                 continue;
             }
 
-            std::string_view rhs = recortar(sv.substr(eq + 1));
+            std::string_view rhs = trim(sv.substr(eq + 1));
             if (rhs == "*") {
-                fusionar(acl.comodines_[sujeto], {true, true});
+                merge(acl.wildcards_[subject], {true, true});
                 continue;
             }
 
-            bool alguna_valida = false;
-            std::size_t inicio = 0;
-            while (inicio < rhs.size()) {
-                std::size_t coma = rhs.find(',', inicio);
-                if (coma == std::string_view::npos) coma = rhs.size();
-                const std::string_view entrada = recortar(rhs.substr(inicio, coma - inicio));
-                inicio = coma + 1;
-                if (entrada.empty()) continue;
+            bool any_valid = false;
+            std::size_t start = 0;
+            while (start < rhs.size()) {
+                std::size_t comma = rhs.find(',', start);
+                if (comma == std::string_view::npos) comma = rhs.size();
+                const std::string_view entry = trim(rhs.substr(start, comma - start));
+                start = comma + 1;
+                if (entry.empty()) continue;
 
-                const auto colon = entrada.find(':');
-                const std::string_view nombre = recortar(entrada.substr(0, colon));
-                const std::string_view modo = (colon == std::string_view::npos)
+                const auto colon = entry.find(':');
+                const std::string_view name = trim(entry.substr(0, colon));
+                const std::string_view mode = (colon == std::string_view::npos)
                                                   ? std::string_view("rw")
-                                                  : recortar(entrada.substr(colon + 1));
-                Permiso permiso{};
-                if (!parsearModo(modo, permiso) || (nombre != "*" && !nombreBovedaValido(nombre))) {
-                    std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
-                              << " -> entrada ignorada: " << entrada << "\n";
+                                                  : trim(entry.substr(colon + 1));
+                Permission permission{};
+                if (!parseMode(mode, permission) || (name != "*" && !isValidVaultName(name))) {
+                    std::cerr << "[klibd] ACL " << path << ":" << line_number
+                              << " -> ignored entry: " << entry << "\n";
                     continue;
                 }
-                if (nombre == "*") {
-                    fusionar(acl.comodines_[sujeto], permiso);
+                if (name == "*") {
+                    merge(acl.wildcards_[subject], permission);
                 } else {
-                    fusionar(acl.reglas_[sujeto][std::string(nombre)], permiso);
+                    merge(acl.rules_[subject][std::string(name)], permission);
                 }
-                alguna_valida = true;
+                any_valid = true;
             }
-            if (!alguna_valida) {
-                std::cerr << "[klibd] ACL " << ruta << ":" << num_linea
-                          << " -> sin entradas válidas para identidad " << sujeto << "\n";
+            if (!any_valid) {
+                std::cerr << "[klibd] ACL " << path << ":" << line_number
+                          << " -> no valid entries for identity " << subject << "\n";
             }
         }
         return acl;
     }
 
-    [[nodiscard]] bool permite(std::string_view sujeto, std::string_view boveda,
-                               bool escritura) const noexcept {
-        if (!activa_) return true;
-        const auto it = reglas_.find(std::string(sujeto));
-        if (it != reglas_.end()) {
-            if (const auto b = it->second.find(std::string(boveda)); b != it->second.end()) {
-                return escritura ? b->second.escritura : b->second.lectura;
+    [[nodiscard]] bool allows(std::string_view subject, std::string_view vault,
+                              bool write) const noexcept {
+        if (!active_) return true;
+        const auto it = rules_.find(std::string(subject));
+        if (it != rules_.end()) {
+            if (const auto b = it->second.find(std::string(vault)); b != it->second.end()) {
+                return write ? b->second.write : b->second.read;
             }
         }
-        if (const auto wc = comodines_.find(std::string(sujeto)); wc != comodines_.end()) {
-            return escritura ? wc->second.escritura : wc->second.lectura;
+        if (const auto wc = wildcards_.find(std::string(subject)); wc != wildcards_.end()) {
+            return write ? wc->second.write : wc->second.read;
         }
         return false;
     }
 };
 
-[[nodiscard]] bool esOperacionEscritura(OpCode op) noexcept {
+[[nodiscard]] bool isWriteOperation(OpCode op) noexcept {
     switch (op) {
         case OpCode::PUT:
         case OpCode::ERASE:
-        case OpCode::PURGAR_TTL:
+        case OpCode::PURGE_TTL:
         case OpCode::CREATE_TABLE:
         case OpCode::DROP_TABLE:
         case OpCode::CLEAR_VAULT:
@@ -324,329 +324,329 @@ public:
     }
 }
 
-bool leerExacto(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
+bool readExact(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
     if (len == 0) return true;
     return platform::recv_all(
         fd, std::span<std::uint8_t>(static_cast<std::uint8_t*>(dst), len));
 }
 
-bool escribirExacto(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
+bool writeExact(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
     if (len == 0) return true;
     return platform::send_all(
         fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
 }
 
-bool enviarRespuesta(platform::SocketHandle fd, OpCode estado, uint32_t seq_id,
-                     const std::vector<uint8_t>& payload = {}) {
-    CabeceraKIPC cab;
-    cab.opcode = estado;
-    cab.payload_len = static_cast<uint32_t>(payload.size());
-    cab.secuencia_id = seq_id;
-    auto hdr_bytes = cab.serializar();
+bool sendResponse(platform::SocketHandle fd, OpCode status, uint32_t seq_id,
+                  const std::vector<uint8_t>& payload = {}) {
+    KIPCHeader header;
+    header.opcode = status;
+    header.payload_len = static_cast<uint32_t>(payload.size());
+    header.sequence_id = seq_id;
+    auto header_bytes = header.serialize();
 
-    if (!escribirExacto(fd, hdr_bytes.data(), hdr_bytes.size())) return false;
-    if (!payload.empty() && !escribirExacto(fd, payload.data(), payload.size())) return false;
+    if (!writeExact(fd, header_bytes.data(), header_bytes.size())) return false;
+    if (!payload.empty() && !writeExact(fd, payload.data(), payload.size())) return false;
     return true;
 }
 
-void atenderCliente(platform::SocketHandle client_fd, GestorBovedas& gestor, const AclBovedas& acl) {
-    (void)platform::set_socket_timeouts(client_fd, TIMEO_CLIENTE, TIMEO_CLIENTE);
+void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const VaultAcl& acl) {
+    (void)platform::set_socket_timeouts(client_fd, CLIENT_TIMEOUT, CLIENT_TIMEOUT);
 
-    // 1. Obtener credenciales reales del proceso cliente mediante la capa de plataforma
-    const auto identidad = platform::peer_identity(client_fd);
-    if (!identidad || !identidad->valid()) {
+    // 1. Obtain the client process's real credentials through the platform layer
+    const auto identity = platform::peer_identity(client_fd);
+    if (!identity || !identity->valid()) {
         platform::close_socket(client_fd);
         return;
     }
-    const std::string& cliente_sujeto = identidad->subject;
-    auto tablaValida = [](std::string_view t, bool permitir_vacia = false) {
-        return (permitir_vacia && t.empty()) || nombreTablaValido(t);
+    const std::string& client_subject = identity->subject;
+    auto validTable = [](std::string_view t, bool allow_empty = false) {
+        return (allow_empty && t.empty()) || isValidTableName(t);
     };
 
-    std::array<uint8_t, HEADER_SIZE> hdr_raw{};
+    std::array<uint8_t, HEADER_SIZE> header_raw{};
     std::vector<uint8_t> payload_in;
 
-    while (g_ejecutando.load(std::memory_order_acquire)) {
-        if (!leerExacto(client_fd, hdr_raw.data(), HEADER_SIZE)) break;
+    while (g_running.load(std::memory_order_acquire)) {
+        if (!readExact(client_fd, header_raw.data(), HEADER_SIZE)) break;
 
-        CabeceraKIPC cab;
-        if (!CabeceraKIPC::deserializar(hdr_raw, cab)) {
-            enviarRespuesta(client_fd, OpCode::ERR_INVALID, 0);
+        KIPCHeader header;
+        if (!KIPCHeader::deserialize(header_raw, header)) {
+            sendResponse(client_fd, OpCode::ERR_INVALID, 0);
             break;
         }
 
-        payload_in.resize(cab.payload_len);
-        if (cab.payload_len > 0 && !leerExacto(client_fd, payload_in.data(), cab.payload_len)) {
+        payload_in.resize(header.payload_len);
+        if (header.payload_len > 0 && !readExact(client_fd, payload_in.data(), header.payload_len)) {
             break;
         }
 
         BufferReader reader(payload_in);
         BufferWriter writer;
 
-        if (cab.opcode == OpCode::PING) {
+        if (header.opcode == OpCode::PING) {
             writer.writeString("PONG_KLIBD_V2");
-            enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
             continue;
         }
 
-        if (cab.opcode == OpCode::TELEMETRIA) {
-            auto tm = VorDB::estadoSeguridadRAM();
-            writer.writeU64(static_cast<uint64_t>(tm.tamano_pagina_bytes));
-            writer.writeU64(tm.bloques_anclados_mlock);
-            writer.writeU64(tm.bloques_excluidos_dump);
-            writer.writeU64(tm.degradaciones_mlock);
-            writer.writeU64(static_cast<uint64_t>(gestor.cantidadBovedasActivas()));
-            enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+        if (header.opcode == OpCode::TELEMETRY) {
+            auto tm = VorDB::ramSecurityStatus();
+            writer.writeU64(static_cast<uint64_t>(tm.page_size_bytes));
+            writer.writeU64(tm.mlock_locked_blocks);
+            writer.writeU64(tm.dump_excluded_blocks);
+            writer.writeU64(tm.mlock_degradations);
+            writer.writeU64(static_cast<uint64_t>(manager.activeVaultCount()));
+            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
             continue;
         }
 
-        // Todas las demás operaciones requieren nombre de bóveda como primer campo
-        std::string nombre_boveda;
-        if (!reader.readString(nombre_boveda)) {
-            enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+        // All other operations require the vault name as the first field
+        std::string vault_name;
+        if (!reader.readString(vault_name)) {
+            sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
             continue;
         }
 
-        if (!acl.permite(cliente_sujeto, nombre_boveda, esOperacionEscritura(cab.opcode))) {
-            enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
+        if (!acl.allows(client_subject, vault_name, isWriteOperation(header.opcode))) {
+            sendResponse(client_fd, OpCode::ERR_ACCESS, header.sequence_id);
             continue;
         }
 
-        auto boveda = gestor.obtenerOCrear(cliente_sujeto, nombre_boveda);
-        if (!boveda) {
-            enviarRespuesta(client_fd, OpCode::ERR_ACCESS, cab.secuencia_id);
+        auto vault = manager.getOrCreate(client_subject, vault_name);
+        if (!vault) {
+            sendResponse(client_fd, OpCode::ERR_ACCESS, header.sequence_id);
             continue;
         }
 
-        switch (cab.opcode) {
+        switch (header.opcode) {
             case OpCode::PUT: {
-                std::string tabla, clave;
-                VorCelda valor;
-                if (!reader.readString(tabla) || !reader.readString(clave) || !reader.readCelda(valor) ||
-                    !tablaValida(tabla) || !claveValida(clave)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, key;
+                VorCell value;
+                if (!reader.readString(table) || !reader.readString(key) || !reader.readCell(value) ||
+                    !validTable(table) || !isValidKey(key)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                if (boveda->db.put(tabla, clave, valor, PuertoEntrada::IngestaBinaria)) {
-                    boveda->wal.registrarPut(tabla, clave, valor);
-                    boveda->sucia.store(true, std::memory_order_release);
-                    enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
+                if (vault->db.put(table, key, value, InputPort::IngestBinary)) {
+                    vault->wal.recordPut(table, key, value);
+                    vault->dirty.store(true, std::memory_order_release);
+                    sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 } else {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                 }
                 break;
             }
 
             case OpCode::GET: {
-                std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave) ||
-                    !tablaValida(tabla) || !claveValida(clave)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, key;
+                if (!reader.readString(table) || !reader.readString(key) ||
+                    !validTable(table) || !isValidKey(key)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                VorCelda salida;
-                if (boveda->db.get(tabla, clave, salida, PuertoSalida::ExportacionAuditoria)) {
-                    writer.writeCelda(salida);
-                    enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                VorCell output;
+                if (vault->db.get(table, key, output, OutputPort::AuditExport)) {
+                    writer.writeCell(output);
+                    sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 } else {
-                    enviarRespuesta(client_fd, OpCode::NOT_FOUND, cab.secuencia_id);
+                    sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
                 }
                 break;
             }
 
             case OpCode::ERASE: {
-                std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave) ||
-                    !tablaValida(tabla) || !claveValida(clave)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, key;
+                if (!reader.readString(table) || !reader.readString(key) ||
+                    !validTable(table) || !isValidKey(key)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                if (boveda->db.erase(tabla, clave)) {
-                    boveda->wal.registrarErase(tabla, clave);
-                    boveda->sucia.store(true, std::memory_order_release);
-                    enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
+                if (vault->db.erase(table, key)) {
+                    vault->wal.recordErase(table, key);
+                    vault->dirty.store(true, std::memory_order_release);
+                    sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 } else {
-                    enviarRespuesta(client_fd, OpCode::NOT_FOUND, cab.secuencia_id);
+                    sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
                 }
                 break;
             }
 
             case OpCode::CONTAINS: {
-                std::string tabla, clave;
-                if (!reader.readString(tabla) || !reader.readString(clave) ||
-                    !tablaValida(tabla) || !claveValida(clave)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, key;
+                if (!reader.readString(table) || !reader.readString(key) ||
+                    !validTable(table) || !isValidKey(key)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                writer.writeU8(boveda->db.contains(clave, tabla) ? 1 : 0);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                writer.writeU8(vault->db.contains(key, table) ? 1 : 0);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::KEYS: {
-                std::string tabla;
-                if (!reader.readString(tabla) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table;
+                if (!reader.readString(table) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto lista = boveda->db.keys(tabla);
-                writer.writeU32(static_cast<uint32_t>(lista.size()));
-                for (const auto& k : lista) writer.writeString(k);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                auto list = vault->db.keys(table);
+                writer.writeU32(static_cast<uint32_t>(list.size()));
+                for (const auto& k : list) writer.writeString(k);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::SIZE: {
-                std::string tabla;
-                if (!reader.readString(tabla) || !tablaValida(tabla, true)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table;
+                if (!reader.readString(table) || !validTable(table, true)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                uint64_t n = tabla.empty() ? boveda->db.totalRecords() : boveda->db.size(tabla);
+                uint64_t n = table.empty() ? vault->db.totalRecords() : vault->db.size(table);
                 writer.writeU64(n);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::SCAN_PREFIX: {
-                std::string tabla, prefijo;
-                uint32_t limite = 0;
-                if (!reader.readString(tabla) || !reader.readString(prefijo) || !reader.readU32(limite) ||
-                    !tablaValida(tabla) || !textoClaveValido(prefijo, true)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, prefix;
+                uint32_t limit = 0;
+                if (!reader.readString(table) || !reader.readString(prefix) || !reader.readU32(limit) ||
+                    !validTable(table) || !isValidKeyText(prefix, true)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = boveda->db.scanPrefix(tabla, prefijo, limite, PuertoSalida::ExportacionAuditoria);
+                auto res = vault->db.scanPrefix(table, prefix, limit, OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
-                    writer.writeString(item.clave);
-                    writer.writeCelda(item.valor);
+                    writer.writeString(item.key);
+                    writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::SCAN_RANGE: {
-                std::string tabla, inicio, fin;
-                uint32_t limite = 0;
-                if (!reader.readString(tabla) || !reader.readString(inicio) ||
-                    !reader.readString(fin) || !reader.readU32(limite) ||
-                    !tablaValida(tabla) || !textoClaveValido(inicio, true) || !textoClaveValido(fin, true)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table, start, end;
+                uint32_t limit = 0;
+                if (!reader.readString(table) || !reader.readString(start) ||
+                    !reader.readString(end) || !reader.readU32(limit) ||
+                    !validTable(table) || !isValidKeyText(start, true) || !isValidKeyText(end, true)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = boveda->db.scanRange(tabla, inicio, fin, limite, PuertoSalida::ExportacionAuditoria);
+                auto res = vault->db.scanRange(table, start, end, limit, OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
-                    writer.writeString(item.clave);
-                    writer.writeCelda(item.valor);
+                    writer.writeString(item.key);
+                    writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
-            case OpCode::ULTIMOS_N: {
-                std::string tabla;
+            case OpCode::LAST_N: {
+                std::string table;
                 uint32_t n = 0;
-                if (!reader.readString(tabla) || !reader.readU32(n) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                if (!reader.readString(table) || !reader.readU32(n) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = boveda->db.ultimosN(tabla, n, PuertoSalida::ExportacionAuditoria);
+                auto res = vault->db.lastN(table, n, OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
-                    writer.writeString(item.clave);
-                    writer.writeCelda(item.valor);
+                    writer.writeString(item.key);
+                    writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
-            case OpCode::PURGAR_TTL: {
-                std::string tabla;
-                int64_t limite_ns = 0;
-                if (!reader.readString(tabla) || !reader.readI64(limite_ns) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+            case OpCode::PURGE_TTL: {
+                std::string table;
+                int64_t limit_ns = 0;
+                if (!reader.readString(table) || !reader.readI64(limit_ns) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                std::size_t purgados = boveda->db.purgarAnterioresA(tabla, limite_ns);
-                if (purgados > 0) boveda->sucia.store(true, std::memory_order_release);
-                writer.writeU64(static_cast<uint64_t>(purgados));
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                std::size_t purged = vault->db.purgeBefore(table, limit_ns);
+                if (purged > 0) vault->dirty.store(true, std::memory_order_release);
+                writer.writeU64(static_cast<uint64_t>(purged));
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::CREATE_TABLE: {
-                std::string tabla;
-                if (!reader.readString(tabla) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table;
+                if (!reader.readString(table) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                bool ok = boveda->db.createTable(tabla);
-                if (ok) boveda->sucia.store(true, std::memory_order_release);
+                bool ok = vault->db.createTable(table);
+                if (ok) vault->dirty.store(true, std::memory_order_release);
                 writer.writeU8(ok ? 1 : 0);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::DROP_TABLE: {
-                std::string tabla;
-                if (!reader.readString(tabla) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table;
+                if (!reader.readString(table) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                bool ok = boveda->db.dropTable(tabla);
+                bool ok = vault->db.dropTable(table);
                 if (ok) {
-                    boveda->wal.registrarDropTable(tabla);
-                    boveda->sucia.store(true, std::memory_order_release);
+                    vault->wal.recordDropTable(table);
+                    vault->dirty.store(true, std::memory_order_release);
                 }
                 writer.writeU8(ok ? 1 : 0);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::HAS_TABLE: {
-                std::string tabla;
-                if (!reader.readString(tabla) || !tablaValida(tabla)) {
-                    enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                std::string table;
+                if (!reader.readString(table) || !validTable(table)) {
+                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                writer.writeU8(boveda->db.hasTable(tabla) ? 1 : 0);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                writer.writeU8(vault->db.hasTable(table) ? 1 : 0);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::TABLES: {
-                auto lista = boveda->db.tables();
-                writer.writeU32(static_cast<uint32_t>(lista.size()));
-                for (const auto& t : lista) writer.writeString(t);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id, std::move(writer).extraer());
+                auto list = vault->db.tables();
+                writer.writeU32(static_cast<uint32_t>(list.size()));
+                for (const auto& t : list) writer.writeString(t);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::CLEAR_VAULT: {
-                boveda->db.clear();
-                boveda->wal.registrarClear();
-                boveda->sucia.store(true, std::memory_order_release);
-                enviarRespuesta(client_fd, OpCode::OK, cab.secuencia_id);
+                vault->db.clear();
+                vault->wal.recordClear();
+                vault->dirty.store(true, std::memory_order_release);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 break;
             }
 
             case OpCode::SAVE_NOW: {
-                bool ok = fs::KFileVault::guardarDB(boveda->db, boveda->ruta_archivo.string());
+                bool ok = fs::KFileVault::saveDB(vault->db, vault->file_path.string());
                 if (ok) {
-                    boveda->wal.truncar();
-                    boveda->sucia.store(false, std::memory_order_release);
+                    vault->wal.truncate();
+                    vault->dirty.store(false, std::memory_order_release);
                 }
-                enviarRespuesta(client_fd, ok ? OpCode::OK : OpCode::ERR_INTERNAL, cab.secuencia_id);
+                sendResponse(client_fd, ok ? OpCode::OK : OpCode::ERR_INTERNAL, header.sequence_id);
                 break;
             }
 
             default:
-                enviarRespuesta(client_fd, OpCode::ERR_INVALID, cab.secuencia_id);
+                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                 break;
         }
     }
@@ -654,46 +654,46 @@ void atenderCliente(platform::SocketHandle client_fd, GestorBovedas& gestor, con
     platform::close_socket(client_fd);
 }
 
-// Registro de clientes activos: limita la concurrencia y permite apagar con
-// shutdown()+join() antes de destruir GestorBovedas (evita use-after-free).
-class PoolClientes {
+// Active client registry: limits concurrency and allows shutdown with
+// shutdown()+join() before destroying VaultManager (avoids use-after-free).
+class ClientPool {
 private:
-    struct Entrada {
+    struct Entry {
         platform::SocketHandle fd;
-        std::thread hilo;
+        std::thread thread;
     };
     std::mutex mtx_;
-    std::vector<Entrada> entradas_;
+    std::vector<Entry> entries_;
 
 public:
-    [[nodiscard]] bool registrar(platform::SocketHandle client_fd, GestorBovedas& gestor,
-                                 const AclBovedas& acl) {
+    [[nodiscard]] bool registerClient(platform::SocketHandle client_fd, VaultManager& manager,
+                                      const VaultAcl& acl) {
         std::lock_guard lock(mtx_);
-        if (entradas_.size() >= MAX_CLIENTES_ACTIVOS) return false;
-        entradas_.push_back({client_fd, std::thread([this, client_fd, &gestor, &acl] {
-            atenderCliente(client_fd, gestor, acl);
-            std::lock_guard salida(mtx_);
-            auto it = std::find_if(entradas_.begin(), entradas_.end(),
-                                   [client_fd](const Entrada& e) { return e.fd == client_fd; });
-            if (it != entradas_.end()) {
-                std::thread propio = std::move(it->hilo);
-                entradas_.erase(it);
-                propio.detach(); // el propio hilo se retira: no puede unirse a sí mismo
+        if (entries_.size() >= MAX_ACTIVE_CLIENTS) return false;
+        entries_.push_back({client_fd, std::thread([this, client_fd, &manager, &acl] {
+            handleClient(client_fd, manager, acl);
+            std::lock_guard exit_lock(mtx_);
+            auto it = std::find_if(entries_.begin(), entries_.end(),
+                                   [client_fd](const Entry& e) { return e.fd == client_fd; });
+            if (it != entries_.end()) {
+                std::thread own = std::move(it->thread);
+                entries_.erase(it);
+                own.detach(); // the thread removes itself: it cannot join itself
             }
         })});
         return true;
     }
 
-    void cerrarTodos() {
-        std::vector<std::thread> por_unir;
+    void closeAll() {
+        std::vector<std::thread> to_join;
         {
             std::lock_guard lock(mtx_);
-            for (const auto& e : entradas_) platform::shutdown_socket(e.fd);
-            por_unir.reserve(entradas_.size());
-            for (auto& e : entradas_) por_unir.push_back(std::move(e.hilo));
-            entradas_.clear();
+            for (const auto& e : entries_) platform::shutdown_socket(e.fd);
+            to_join.reserve(entries_.size());
+            for (auto& e : entries_) to_join.push_back(std::move(e.thread));
+            entries_.clear();
         }
-        for (auto& t : por_unir) {
+        for (auto& t : to_join) {
             if (t.joinable()) t.join();
         }
     }
@@ -702,102 +702,102 @@ public:
 } // namespace
 
 int main(int argc, char* argv[]) {
-    const auto rutas = platform::default_paths();
-    std::string ruta_socket = rutas.socket.string();
-    std::string dir_datos = rutas.data_dir.string();
-    std::string ruta_acl;
-    int intervalo_guardado_seg = 15;
+    const auto paths = platform::default_paths();
+    std::string socket_path = paths.socket.string();
+    std::string data_dir = paths.data_dir.string();
+    std::string acl_path;
+    int save_interval_sec = 15;
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         if (arg == "--socket" && i + 1 < argc) {
-            ruta_socket = argv[++i];
+            socket_path = argv[++i];
         } else if (arg == "--data-dir" && i + 1 < argc) {
-            dir_datos = argv[++i];
+            data_dir = argv[++i];
         } else if (arg == "--acl-file" && i + 1 < argc) {
-            ruta_acl = argv[++i];
+            acl_path = argv[++i];
         } else if (arg == "--save-interval" && i + 1 < argc) {
-            int valor = 0;
+            int value = 0;
             const std::string_view sv(argv[++i]);
-            const auto [fin, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), valor);
-            if (ec != std::errc{} || fin != sv.data() + sv.size() || valor < 1) {
-                std::cerr << "[klibd] --save-interval inválido: " << sv << "\n";
+            const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+            if (ec != std::errc{} || end != sv.data() + sv.size() || value < 1) {
+                std::cerr << "[klibd] invalid --save-interval: " << sv << "\n";
                 return 1;
             }
-            intervalo_guardado_seg = valor;
+            save_interval_sec = value;
         }
     }
 
-    AclBovedas acl;
-    if (!ruta_acl.empty()) {
-        auto cargada = AclBovedas::cargar(ruta_acl);
-        if (!cargada) return 1;
-        acl = std::move(*cargada);
-        std::cout << "[klibd] ACL activa (" << ruta_acl << "): "
-                  << acl.cantidadIdentidades() << " identidad(es)\n";
+    VaultAcl acl;
+    if (!acl_path.empty()) {
+        auto loaded = VaultAcl::load(acl_path);
+        if (!loaded) return 1;
+        acl = std::move(*loaded);
+        std::cout << "[klibd] ACL active (" << acl_path << "): "
+                  << acl.identityCount() << " identity(ies)\n";
     }
 
-    platform::install_shutdown_handler(manejadorSenal);
+    platform::install_shutdown_handler(signalHandler);
     platform::suppress_sigpipe();
 
-    fs_std::path path_sock(ruta_socket);
-    std::error_code ec_fs;
-    if (path_sock.has_parent_path()) {
-        fs_std::create_directories(path_sock.parent_path(), ec_fs);
+    fs_std::path sock_path(socket_path);
+    std::error_code fs_ec;
+    if (sock_path.has_parent_path()) {
+        fs_std::create_directories(sock_path.parent_path(), fs_ec);
     }
 
-    // Permisos 0660 para acceso local controlado por propietario/grupo
-    std::error_code ec_sock;
-    auto servidor = platform::listen_unix(ruta_socket, 0660, 64, &ec_sock);
-    if (!servidor) {
-        std::cerr << "[klibd] No se pudo abrir Unix Domain Socket en " << ruta_socket
-                  << ": " << ec_sock.message() << "\n";
+    // Permissions 0660 for local access controlled by owner/group
+    std::error_code sock_ec;
+    auto server = platform::listen_unix(socket_path, 0660, 64, &sock_ec);
+    if (!server) {
+        std::cerr << "[klibd] Could not open Unix Domain Socket at " << socket_path
+                  << ": " << sock_ec.message() << "\n";
         return 1;
     }
-    const platform::SocketHandle server_fd = *servidor;
+    const platform::SocketHandle server_fd = *server;
 
-    GestorBovedas gestor(dir_datos);
-    PoolClientes pool;
-    std::cout << "[klibd] Demonio activo en " << ruta_socket
-              << " | Bóvedas en " << dir_datos
-              << " | Autoguardado cada " << intervalo_guardado_seg << "s\n";
+    VaultManager manager(data_dir);
+    ClientPool pool;
+    std::cout << "[klibd] Daemon active at " << socket_path
+              << " | Vaults in " << data_dir
+              << " | Autosave every " << save_interval_sec << "s\n";
 
-    // Hilo de autoguardado periódico en segundo plano
-    std::thread hilo_autosave([&]() {
+    // Periodic background autosave thread
+    std::thread autosave_thread([&]() {
         int ticks = 0;
-        while (g_ejecutando.load(std::memory_order_acquire)) {
+        while (g_running.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            if (!g_ejecutando.load(std::memory_order_acquire)) break;
-            if (++ticks >= intervalo_guardado_seg) {
+            if (!g_running.load(std::memory_order_acquire)) break;
+            if (++ticks >= save_interval_sec) {
                 ticks = 0;
-                std::size_t n = gestor.guardarSucias(false);
+                std::size_t n = manager.saveDirty(false);
                 if (n > 0) {
-                    std::cout << "[klibd] Autoguardado completado (" << n << " bóveda(s)).\n";
+                    std::cout << "[klibd] Autosave completed (" << n << " vault(s)).\n";
                 }
             }
         }
     });
 
-    // Bucle principal de aceptación de conexiones con espera portable
-    while (g_ejecutando.load(std::memory_order_acquire)) {
+    // Main connection acceptance loop with portable wait
+    while (g_running.load(std::memory_order_acquire)) {
         if (!platform::wait_readable(server_fd, std::chrono::milliseconds(500))) continue;
 
         auto client_fd = platform::accept_socket(server_fd);
         if (!client_fd) continue;
-        if (!pool.registrar(*client_fd, gestor, acl)) {
-            enviarRespuesta(*client_fd, OpCode::ERR_INTERNAL, 0);
+        if (!pool.registerClient(*client_fd, manager, acl)) {
+            sendResponse(*client_fd, OpCode::ERR_INTERNAL, 0);
             platform::close_socket(*client_fd);
         }
     }
 
-    std::cout << "\n[klibd] Señal de apagado recibida. Cerrando clientes y guardando bóvedas...\n";
-    pool.cerrarTodos();
-    if (hilo_autosave.joinable()) hilo_autosave.join();
-    gestor.guardarSucias(false);
+    std::cout << "\n[klibd] Shutdown signal received. Closing clients and saving vaults...\n";
+    pool.closeAll();
+    if (autosave_thread.joinable()) autosave_thread.join();
+    manager.saveDirty(false);
 
     platform::close_socket(server_fd);
-    std::error_code ec_rm;
-    fs_std::remove(ruta_socket, ec_rm);
-    std::cout << "[klibd] Apagado limpio completado.\n";
+    std::error_code rm_ec;
+    fs_std::remove(socket_path, rm_ec);
+    std::cout << "[klibd] Clean shutdown complete.\n";
     return 0;
 }

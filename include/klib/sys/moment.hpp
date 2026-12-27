@@ -60,38 +60,38 @@ public:
     std::string summary() const {
         const std::string cpu = cpu_temp_
             ? std::format("{:.1f}°C", *cpu_temp_)
-            : std::string("N/D");
+            : std::string("N/A");
         const std::string freq = cpu_freq_mhz_
             ? std::format("{} MHz", *cpu_freq_mhz_)
-            : std::string("N/D");
+            : std::string("N/A");
         const std::string ram = memory_
             ? std::format("{}/{} MB ({:.1f}%)", memory_->used_mb, memory_->total_mb,
                           memory_->usage_percent)
-            : std::string("N/D");
+            : std::string("N/A");
         const std::string load = load_1m_
             ? std::format("{:.2f}", *load_1m_)
-            : std::string("N/D");
+            : std::string("N/A");
         const std::string disk_txt = disk_
             ? std::format("{:.1f}/{:.1f} GB ({:.1f}%)", disk_->used_gb, disk_->total_gb,
                           disk_->usage_percent)
-            : std::string("N/D");
+            : std::string("N/A");
         return std::format(
             "[:: {} ::]\n"
             "  CPU: {} ({}) | RAM: {} | Load: {}\n"
             "  Disk (/): {} | Uptime: {}",
             timestamp_.label(),
             cpu, freq, ram, load, disk_txt,
-            uptime_ ? *uptime_ : std::string("N/D")
+            uptime_ ? *uptime_ : std::string("N/A")
         );
     }
 };
 
 // ============================================================================
-// Especialización de VortexTraits para Moment (datos crudos + formato al salir)
+// VorTraits specialization for Moment (raw data + formatting on output)
 // ============================================================================
 template <>
-struct VortexTraits<Moment> {
-    static bool validar(const Moment& m) {
+struct VorTraits<Moment> {
+    static bool validate(const Moment& m) {
         if (m.cpuTemp() && (*m.cpuTemp() <= -50.0 || *m.cpuTemp() >= 150.0)) {
             return false;
         }
@@ -198,17 +198,17 @@ struct VortexTraits<Moment> {
 inline std::ostream& operator<<(std::ostream& os, const Moment& m) {
     os << "Moment[" << m.timestamp().toString();
     if (m.cpuTemp()) os << " | CPU: " << *m.cpuTemp() << "°C";
-    else os << " | CPU: N/D";
+    else os << " | CPU: N/A";
     if (m.cpuFreqMhz()) os << " @ " << *m.cpuFreqMhz() << "MHz";
-    else os << " @ N/D";
+    else os << " @ N/A";
     if (m.load1m()) os << " | Load: " << *m.load1m();
-    else os << " | Load: N/D";
+    else os << " | Load: N/A";
     if (m.memory()) {
         os << " | RAM: " << m.memory()->used_mb << "/" << m.memory()->total_mb << "MB";
     } else {
-        os << " | RAM: N/D";
+        os << " | RAM: N/A";
     }
-    os << " | Uptime: " << (m.uptime() ? *m.uptime() : std::string("N/D")) << "]";
+    os << " | Uptime: " << (m.uptime() ? *m.uptime() : std::string("N/A")) << "]";
     return os;
 }
 

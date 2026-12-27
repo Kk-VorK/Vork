@@ -1,5 +1,5 @@
 [Unit]
-Description=klib-http - Membrana Plasmatica REST/JSON sobre klibd
+Description=klib-http - REST/JSON Plasma Membrane over klibd
 Documentation=https://github.com
 After=network.target docker.service klibd.service
 Requires=klibd.service
@@ -13,7 +13,7 @@ ExecStart=/usr/local/bin/klib-http --host 172.20.0.1 --port 8085 --socket /run/k
 Restart=always
 RestartSec=2
 
-# Endurecimiento systemd
+# systemd hardening
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

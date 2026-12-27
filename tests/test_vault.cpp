@@ -11,78 +11,78 @@
 using namespace klib;
 using klib::tests::TempDir;
 
-KLIB_TEST("vault/guardado_atomico_y_permisos") {
-    TempDir tmp("vault_atomico");
-    const std::string ruta = tmp("estado").string(); //Sin extensión -> estado.k
+KLIB_TEST("vault/atomic_save_and_permissions") {
+    TempDir tmp("vault_atomic");
+    const std::string path = tmp("state").string(); // No extension -> state.k
 
     VorDB db;
-    REQUIRE(db.createTable("principal"));
-    REQUIRE(db.put("principal", "clave", std::string("secreto")));
-    REQUIRE(db.put("principal", "num", int64_t{777}));
+    REQUIRE(db.createTable("main"));
+    REQUIRE(db.put("main", "key", std::string("secret")));
+    REQUIRE(db.put("main", "num", int64_t{777}));
 
-    REQUIRE(fs::KFileVault::guardarDB(db, ruta));
-    const auto ruta_k = std::filesystem::path(ruta + ".k");
-    CHECK(std::filesystem::exists(ruta_k));
-    CHECK(!std::filesystem::exists(ruta + ".k.tmp")); // rename atómico completado
+    REQUIRE(fs::KFileVault::saveDB(db, path));
+    const auto path_k = std::filesystem::path(path + ".k");
+    CHECK(std::filesystem::exists(path_k));
+    CHECK(!std::filesystem::exists(path + ".k.tmp")); // atomic rename completed
 
-    const auto permisos = std::filesystem::status(ruta_k).permissions();
-    CHECK(permisos == (std::filesystem::perms::owner_read |
-                       std::filesystem::perms::owner_write)); //0600
+    const auto permissions = std::filesystem::status(path_k).permissions();
+    CHECK(permissions == (std::filesystem::perms::owner_read |
+                          std::filesystem::perms::owner_write)); // 0600
 
-    VorDB cargada;
-    REQUIRE(fs::KFileVault::cargarDB(cargada, ruta));
-    CHECK(cargada.tables().size() == 1);
-    VorCelda celda;
-    REQUIRE(cargada.get("principal", "clave", celda));
-    CHECK(std::get<std::string>(celda) == "secreto");
-    REQUIRE(cargada.get("principal", "num", celda));
-    CHECK(std::get<int64_t>(celda) == 777);
+    VorDB loaded;
+    REQUIRE(fs::KFileVault::loadDB(loaded, path));
+    CHECK(loaded.tables().size() == 1);
+    VorCell cell;
+    REQUIRE(loaded.get("main", "key", cell));
+    CHECK(std::get<std::string>(cell) == "secret");
+    REQUIRE(loaded.get("main", "num", cell));
+    CHECK(std::get<int64_t>(cell) == 777);
 
-    // Sobrescritura atómica y carga con extensión explícita
-    REQUIRE(db.erase("principal", "clave"));
-    REQUIRE(db.put("principal", "nueva", 1.5));
-    REQUIRE(fs::KFileVault::guardarDB(db, ruta));
-    VorDB recargada;
-    REQUIRE(fs::KFileVault::cargarDB(recargada, ruta_k.string()));
-    CHECK(!recargada.contains("clave", "principal"));
-    REQUIRE(recargada.get("principal", "nueva", celda));
-    CHECK(std::get<double>(celda) == 1.5);
+    // Atomic overwrite and load with explicit extension
+    REQUIRE(db.erase("main", "key"));
+    REQUIRE(db.put("main", "new_entry", 1.5));
+    REQUIRE(fs::KFileVault::saveDB(db, path));
+    VorDB reloaded;
+    REQUIRE(fs::KFileVault::loadDB(reloaded, path_k.string()));
+    CHECK(!reloaded.contains("key", "main"));
+    REQUIRE(reloaded.get("main", "new_entry", cell));
+    CHECK(std::get<double>(cell) == 1.5);
 
-    VorDB vacia;
-    CHECK(!fs::KFileVault::cargarDB(vacia, tmp("inexistente").string()));
+    VorDB empty;
+    CHECK(!fs::KFileVault::loadDB(empty, tmp("missing").string()));
 }
 
-KLIB_TEST("vault/persistencia_tras_recuperacion_wal") {
+KLIB_TEST("vault/persistence_after_wal_recovery") {
     TempDir tmp("vault_wal");
-    const auto ruta_k = tmp("boveda.k").string();
-    const auto ruta_w = tmp("boveda.w");
+    const auto path_k = tmp("vault.k").string();
+    const auto path_w = tmp("vault.w");
 
     VorDB base;
-    REQUIRE(base.put("t", "inicial", std::string("A")));
-    REQUIRE(fs::KFileVault::guardarDB(base, ruta_k));
+    REQUIRE(base.put("t", "initial", std::string("A")));
+    REQUIRE(fs::KFileVault::saveDB(base, path_k));
 
     {
-        db::WriteAheadLog wal(ruta_w, true);
-        REQUIRE(wal.registrarPut("t", "inicial", std::string("B")));
-        REQUIRE(wal.registrarPut("t", "nueva", int64_t{55}));
+        db::WriteAheadLog wal(path_w, true);
+        REQUIRE(wal.recordPut("t", "initial", std::string("B")));
+        REQUIRE(wal.recordPut("t", "new_entry", int64_t{55}));
     }
 
-    VorDB recuperada;
-    REQUIRE(fs::KFileVault::cargarDB(recuperada, ruta_k));
-    CHECK(db::WriteAheadLog::reproducir(ruta_w, recuperada) == 2);
-    VorCelda celda;
-    REQUIRE(recuperada.get("t", "inicial", celda));
-    CHECK(std::get<std::string>(celda) == "B");
-    REQUIRE(recuperada.get("t", "nueva", celda));
-    CHECK(std::get<int64_t>(celda) == 55);
+    VorDB recovered;
+    REQUIRE(fs::KFileVault::loadDB(recovered, path_k));
+    CHECK(db::WriteAheadLog::replay(path_w, recovered) == 2);
+    VorCell cell;
+    REQUIRE(recovered.get("t", "initial", cell));
+    CHECK(std::get<std::string>(cell) == "B");
+    REQUIRE(recovered.get("t", "new_entry", cell));
+    CHECK(std::get<int64_t>(cell) == 55);
 
-    // Compactación: volcar .k, truncar .w y recargar sin reaplicar operaciones
-    REQUIRE(fs::KFileVault::guardarDB(recuperada, ruta_k));
-    db::WriteAheadLog wal(ruta_w, true);
-    REQUIRE(wal.truncar());
+    // Compaction: flush .k, truncate .w and reload without replaying operations
+    REQUIRE(fs::KFileVault::saveDB(recovered, path_k));
+    db::WriteAheadLog wal(path_w, true);
+    REQUIRE(wal.truncate());
 
     VorDB final_db;
-    REQUIRE(fs::KFileVault::cargarDB(final_db, ruta_k));
-    CHECK(db::WriteAheadLog::reproducir(ruta_w, final_db) == 0);
+    REQUIRE(fs::KFileVault::loadDB(final_db, path_k));
+    CHECK(db::WriteAheadLog::replay(path_w, final_db) == 0);
     CHECK(final_db.size("t") == 2);
 }

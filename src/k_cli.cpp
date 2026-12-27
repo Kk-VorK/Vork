@@ -15,28 +15,28 @@ using namespace klib::ipc;
 
 namespace {
 
-void imprimirAyuda() {
-    std::cout << R"(k-cli (estilo BusyBox: invocacion directa k-<comando> o k-cli <comando>)
+void printHelp() {
+    std::cout << R"(k-cli (BusyBox style: direct invocation k-<command> or k-cli <command>)
 
-Uso:
-  k-ping   [--sock RUTA]
-  k-stats  [--sock RUTA]
-  k-tables [--vault BOVEDA] [--sock RUTA]
-  k-keys   [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-put    <CLAVE> <VALOR> [--type str|int|float|bool] [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-get    <CLAVE> [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-del    <CLAVE> [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-scan   <PREFIJO> [--limit N] [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-last   <N> [--vault BOVEDA] [--table TABLA] [--sock RUTA]
-  k-save   [--vault BOVEDA] [--sock RUTA]
+Usage:
+  k-ping   [--sock PATH]
+  k-stats  [--sock PATH]
+  k-tables [--vault VAULT] [--sock PATH]
+  k-keys   [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-put    <KEY> <VALUE> [--type str|int|float|bool] [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-get    <KEY> [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-del    <KEY> [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-scan   <PREFIX> [--limit N] [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-last   <N> [--vault VAULT] [--table TABLE] [--sock PATH]
+  k-save   [--vault VAULT] [--sock PATH]
 
-Variables de entorno opcionales:
-  KLIB_SOCKET   Ruta al socket (por defecto, la del sistema o /run/klibd/vortex.sock)
-  KLIB_VAULT    Boveda por defecto (por defecto: default)
+Optional environment variables:
+  KLIB_SOCKET   Path to the socket (default: system path or /run/klibd/vortex.sock)
+  KLIB_VAULT    Default vault (default: default)
 )";
 }
 
-void imprimirCelda(const VorCelda& celda) {
+void printCell(const VorCell& cell) {
     std::visit([](const auto& v) {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, bool>) {
@@ -52,22 +52,22 @@ void imprimirCelda(const VorCelda& celda) {
         } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
             std::cout << "<bytes:" << v.size() << ">";
         }
-    }, celda);
+    }, cell);
 }
 
-bool parsearValor(const std::string& raw, std::string_view tipo, VorCelda& out) {
+bool parseValue(const std::string& raw, std::string_view type, VorCell& out) {
     try {
-        if (tipo == "str") {
+        if (type == "str") {
             out = raw;
             return true;
-        } else if (tipo == "int") {
+        } else if (type == "int") {
             out = static_cast<int64_t>(std::stoll(raw));
             return true;
-        } else if (tipo == "float") {
+        } else if (type == "float") {
             out = std::stod(raw);
             return true;
-        } else if (tipo == "bool") {
-            if (raw == "1" || raw == "true" || raw == "TRUE" || raw == "si") {
+        } else if (type == "bool") {
+            if (raw == "1" || raw == "true" || raw == "TRUE" || raw == "yes" || raw == "si") {
                 out = true;
                 return true;
             }
@@ -86,180 +86,180 @@ bool parsearValor(const std::string& raw, std::string_view tipo, VorCelda& out) 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    std::string ruta_socket = platform::default_paths().socket.string();
+    std::string socket_path = platform::default_paths().socket.string();
 
-    std::string boveda = "default";
+    std::string vault = "default";
     if (const char* env_vault = std::getenv("KLIB_VAULT"); env_vault && *env_vault) {
-        boveda = env_vault;
+        vault = env_vault;
     }
 
-    std::string tabla(VorDB::TABLA_DEFAULT);
-    std::string tipo = "str";
-    std::size_t limite = 0;
+    std::string table(VorDB::DEFAULT_TABLE);
+    std::string type = "str";
+    std::size_t limit = 0;
 
-    // Detección estilo BusyBox: si argv[0] empieza por "k-" y no es "k-cli"
+    // BusyBox-style detection: if argv[0] starts with "k-" and is not "k-cli"
     std::string prog_name = fs_std::path(argv[0]).filename().string();
-    std::string comando;
+    std::string command;
     int arg_idx = 1;
 
     if (prog_name.starts_with("k-") && prog_name != "k-cli") {
-        comando = prog_name.substr(2);
+        command = prog_name.substr(2);
     } else if (argc >= 2) {
-        comando = argv[1];
+        command = argv[1];
         arg_idx = 2;
     } else {
-        imprimirAyuda();
+        printHelp();
         return 1;
     }
 
-    if (comando == "--help" || comando == "-h" || comando == "help") {
-        imprimirAyuda();
+    if (command == "--help" || command == "-h" || command == "help") {
+        printHelp();
         return 0;
     }
 
-    // Separar flags opcionales de argumentos posicionales
-    std::vector<std::string> posicionales;
+    // Separate optional flags from positional arguments
+    std::vector<std::string> positional;
     for (int i = arg_idx; i < argc; ++i) {
         std::string_view arg(argv[i]);
         if ((arg == "--sock" || arg == "-s") && i + 1 < argc) {
-            ruta_socket = argv[++i];
+            socket_path = argv[++i];
         } else if ((arg == "--vault" || arg == "-v") && i + 1 < argc) {
-            boveda = argv[++i];
+            vault = argv[++i];
         } else if ((arg == "--table" || arg == "-t") && i + 1 < argc) {
-            tabla = argv[++i];
+            table = argv[++i];
         } else if (arg == "--type" && i + 1 < argc) {
-            tipo = argv[++i];
+            type = argv[++i];
         } else if ((arg == "--limit" || arg == "-l") && i + 1 < argc) {
-            limite = static_cast<std::size_t>(std::stoull(argv[++i]));
+            limit = static_cast<std::size_t>(std::stoull(argv[++i]));
         } else if (arg == "--help" || arg == "-h") {
-            imprimirAyuda();
+            printHelp();
             return 0;
         } else {
-            posicionales.emplace_back(arg);
+            positional.emplace_back(arg);
         }
     }
 
-    VorClient cliente(boveda, ruta_socket);
+    VorClient client(vault, socket_path);
 
-    if (comando == "ping") {
-        if (cliente.ping()) {
-            std::cout << "PONG_KLIBD_V2 (" << ruta_socket << ")\n";
+    if (command == "ping") {
+        if (client.ping()) {
+            std::cout << "PONG_KLIBD_V2 (" << socket_path << ")\n";
             return 0;
         }
-        std::cerr << "Error: sin respuesta de klibd en " << ruta_socket << "\n";
+        std::cerr << "Error: no response from klibd at " << socket_path << "\n";
         return 1;
     }
 
-    if (comando == "stats") {
-        TelemetriaRemota tm;
-        if (!cliente.telemetria(tm)) {
-            std::cerr << "Error: no se pudo leer telemetria de " << ruta_socket << "\n";
+    if (command == "stats") {
+        RemoteTelemetry tm;
+        if (!client.telemetry(tm)) {
+            std::cerr << "Error: could not read telemetry from " << socket_path << "\n";
             return 1;
         }
-        std::cout << "=== Telemetria klibd ===\n"
-                  << "Socket:             " << ruta_socket << "\n"
-                  << "Bovedas activas:    " << tm.bovedas_activas << "\n"
-                  << "Pagina kernel:      " << tm.tamano_pagina_bytes << " bytes\n"
-                  << "Bloques mlock:      " << tm.bloques_anclados_mlock << "\n"
-                  << "Bloques no-dump:    " << tm.bloques_excluidos_dump << "\n"
-                  << "Degradaciones RAM:  " << tm.degradaciones_mlock << "\n";
+        std::cout << "=== klibd Telemetry ===\n"
+                  << "Socket:             " << socket_path << "\n"
+                  << "Active vaults:      " << tm.active_vaults << "\n"
+                  << "Kernel page:        " << tm.page_size_bytes << " bytes\n"
+                  << "mlock blocks:       " << tm.mlock_locked_blocks << "\n"
+                  << "No-dump blocks:     " << tm.dump_excluded_blocks << "\n"
+                  << "RAM degradations:   " << tm.mlock_degradations << "\n";
         return 0;
     }
 
-    if (comando == "tables") {
-        auto lista = cliente.tables();
-        for (const auto& t : lista) {
+    if (command == "tables") {
+        auto list = client.tables();
+        for (const auto& t : list) {
             std::cout << t << "\n";
         }
         return 0;
     }
 
-    if (comando == "keys") {
-        auto lista = cliente.keys(tabla);
-        for (const auto& k : lista) {
+    if (command == "keys") {
+        auto list = client.keys(table);
+        for (const auto& k : list) {
             std::cout << k << "\n";
         }
         return 0;
     }
 
-    if (comando == "put") {
-        if (posicionales.size() < 2) {
-            std::cerr << "Uso: k-put <CLAVE> <VALOR> [--type str|int|float|bool]\n";
+    if (command == "put") {
+        if (positional.size() < 2) {
+            std::cerr << "Usage: k-put <KEY> <VALUE> [--type str|int|float|bool]\n";
             return 1;
         }
-        VorCelda celda;
-        if (!parsearValor(posicionales[1], tipo, celda)) {
-            std::cerr << "Error: valor invalido para tipo '" << tipo << "'\n";
+        VorCell cell;
+        if (!parseValue(positional[1], type, cell)) {
+            std::cerr << "Error: invalid value for type '" << type << "'\n";
             return 1;
         }
-        if (cliente.put(tabla, posicionales[0], celda)) {
+        if (client.put(table, positional[0], cell)) {
             std::cout << "OK\n";
             return 0;
         }
-        std::cerr << "Error: fallo al escribir clave en boveda '" << boveda << "'\n";
+        std::cerr << "Error: failed to write key in vault '" << vault << "'\n";
         return 1;
     }
 
-    if (comando == "get") {
-        if (posicionales.empty()) {
-            std::cerr << "Uso: k-get <CLAVE>\n";
+    if (command == "get") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-get <KEY>\n";
             return 1;
         }
-        VorCelda salida;
-        if (cliente.get(tabla, posicionales[0], salida)) {
-            imprimirCelda(salida);
+        VorCell output;
+        if (client.get(table, positional[0], output)) {
+            printCell(output);
             std::cout << "\n";
             return 0;
         }
-        std::cerr << "(no encontrado)\n";
+        std::cerr << "(not found)\n";
         return 1;
     }
 
-    if (comando == "del" || comando == "erase") {
-        if (posicionales.empty()) {
-            std::cerr << "Uso: k-del <CLAVE>\n";
+    if (command == "del" || command == "erase") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-del <KEY>\n";
             return 1;
         }
-        if (cliente.erase(tabla, posicionales[0])) {
+        if (client.erase(table, positional[0])) {
             std::cout << "OK\n";
             return 0;
         }
-        std::cerr << "(no encontrado)\n";
+        std::cerr << "(not found)\n";
         return 1;
     }
 
-    if (comando == "scan") {
-        std::string prefijo = posicionales.empty() ? "" : posicionales[0];
-        auto filas = cliente.scanPrefix(tabla, prefijo, limite);
-        for (const auto& f : filas) {
-            std::cout << f.clave << "\t";
-            imprimirCelda(f.valor);
+    if (command == "scan") {
+        std::string prefix = positional.empty() ? "" : positional[0];
+        auto rows = client.scanPrefix(table, prefix, limit);
+        for (const auto& f : rows) {
+            std::cout << f.key << "\t";
+            printCell(f.value);
             std::cout << "\n";
         }
         return 0;
     }
 
-    if (comando == "last") {
-        std::size_t n = posicionales.empty() ? 10 : static_cast<std::size_t>(std::stoull(posicionales[0]));
-        auto filas = cliente.ultimosN(tabla, n);
-        for (const auto& f : filas) {
-            std::cout << f.clave << "\t";
-            imprimirCelda(f.valor);
+    if (command == "last") {
+        std::size_t n = positional.empty() ? 10 : static_cast<std::size_t>(std::stoull(positional[0]));
+        auto rows = client.lastN(table, n);
+        for (const auto& f : rows) {
+            std::cout << f.key << "\t";
+            printCell(f.value);
             std::cout << "\n";
         }
         return 0;
     }
 
-    if (comando == "save") {
-        if (cliente.saveNow()) {
-            std::cout << "OK (boveda '" << boveda << "' guardada y .w compactado)\n";
+    if (command == "save") {
+        if (client.saveNow()) {
+            std::cout << "OK (vault '" << vault << "' saved and .w compacted)\n";
             return 0;
         }
-        std::cerr << "Error: no se pudo guardar la boveda '" << boveda << "'\n";
+        std::cerr << "Error: could not save vault '" << vault << "'\n";
         return 1;
     }
 
-    std::cerr << "Comando desconocido: " << comando << "\n";
-    imprimirAyuda();
+    std::cerr << "Unknown command: " << command << "\n";
+    printHelp();
     return 1;
 }

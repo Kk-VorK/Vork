@@ -10,40 +10,40 @@
 namespace klib {
 
 // ============================================================================
-// 1. RASGOS POR DEFECTO (VortexTraits<T>)
+// 1. DEFAULT TRAITS (VorTraits<T>)
 // ============================================================================
 template <typename T>
-struct VortexTraits {
-    // Regla de Aduana (Valor): válida por defecto (en flotantes rechaza NaN/Inf)
-    static bool validar(const T& dato) {
+struct VorTraits {
+    // Customs rule (Value): valid by default (rejects NaN/Inf on floats)
+    static bool validate(const T& datum) {
         if constexpr (std::is_floating_point_v<T>) {
-            return !std::isnan(dato) && !std::isinf(dato);
+            return !std::isnan(datum) && !std::isinf(datum);
         }
         return true;
     }
 
-    // Serialización binaria automática para tipos trivialmente copiables (POD, R<N>, Tau...)
-    static std::vector<uint8_t> toBytes(const T& dato) requires std::is_trivially_copyable_v<T> {
+    // Automatic binary serialization for trivially copyable types (POD, R<N>, Tau...)
+    static std::vector<uint8_t> toBytes(const T& datum) requires std::is_trivially_copyable_v<T> {
         std::vector<uint8_t> buf(sizeof(T));
-        std::memcpy(buf.data(), &dato, sizeof(T));
+        std::memcpy(buf.data(), &datum, sizeof(T));
         return buf;
     }
 
     static T fromBytes(const std::vector<uint8_t>& buf) requires std::is_trivially_copyable_v<T> {
-        T dato{};
+        T datum{};
         if (buf.size() >= sizeof(T)) {
-            std::memcpy(&dato, buf.data(), sizeof(T));
+            std::memcpy(&datum, buf.data(), sizeof(T));
         }
-        return dato;
+        return datum;
     }
 };
 
 // ============================================================================
-// 2. ESPECIALIZACIÓN PARA std::string
+// 2. SPECIALIZATION FOR std::string
 // ============================================================================
 template <>
-struct VortexTraits<std::string> {
-    static bool validar(const std::string& s) {
+struct VorTraits<std::string> {
+    static bool validate(const std::string& s) {
         return !s.empty();
     }
 
@@ -57,16 +57,16 @@ struct VortexTraits<std::string> {
 };
 
 // ============================================================================
-// 2B. ESPECIALIZACIÓN DIRECTA PARA BLOBS BINARIOS (std::vector<uint8_t>)
+// 2B. DIRECT SPECIALIZATION FOR BINARY BLOBS (std::vector<uint8_t>)
 // ============================================================================
 template <>
-struct VortexTraits<std::vector<uint8_t>> {
-    static bool validar(const std::vector<uint8_t>& blob) {
-        return !blob.empty() && blob.size() <= 64 * 1024 * 1024; // Máx 64 MB
+struct VorTraits<std::vector<uint8_t>> {
+    static bool validate(const std::vector<uint8_t>& blob) {
+        return !blob.empty() && blob.size() <= 64 * 1024 * 1024; // Max 64 MB
     }
 
     static std::vector<uint8_t> toBytes(const std::vector<uint8_t>& blob) {
-        return blob; // Copia directa 1:1 sin sobrecarga por byte
+        return blob; // Direct 1:1 copy without per-byte overhead
     }
 
     static std::vector<uint8_t> fromBytes(const std::vector<uint8_t>& buf) {
@@ -75,24 +75,24 @@ struct VortexTraits<std::vector<uint8_t>> {
 };
 
 // ============================================================================
-// 3. CONCEPTO C++20: Contrato que exige VorCore a cualquier tipo T
+// 3. C++20 CONCEPT: Contract required by VorCore from any type T
 // ============================================================================
 template <typename T>
-concept VortexCompatible = std::default_initializable<T> && requires(const T& a, const std::vector<uint8_t>& bytes) {
-    { VortexTraits<T>::validar(a) } -> std::convertible_to<bool>;
-    { VortexTraits<T>::toBytes(a) } -> std::same_as<std::vector<uint8_t>>;
-    { VortexTraits<T>::fromBytes(bytes) } -> std::same_as<T>;
+concept VorCompatible = std::default_initializable<T> && requires(const T& a, const std::vector<uint8_t>& bytes) {
+    { VorTraits<T>::validate(a) } -> std::convertible_to<bool>;
+    { VorTraits<T>::toBytes(a) } -> std::same_as<std::vector<uint8_t>>;
+    { VorTraits<T>::fromBytes(bytes) } -> std::same_as<T>;
 };
 
 // ============================================================================
-// 4. ESPECIALIZACIÓN RECURSIVA PARA ARRAYS DINÁMICOS (std::vector<T>)
+// 4. RECURSIVE SPECIALIZATION FOR DYNAMIC ARRAYS (std::vector<T>)
 // ============================================================================
-template <VortexCompatible T>
-struct VortexTraits<std::vector<T>> {
-    static bool validar(const std::vector<T>& vec) {
+template <VorCompatible T>
+struct VorTraits<std::vector<T>> {
+    static bool validate(const std::vector<T>& vec) {
         if (vec.empty()) return false;
         for (const auto& elem : vec) {
-            if (!VortexTraits<T>::validar(elem)) return false;
+            if (!VorTraits<T>::validate(elem)) return false;
         }
         return true;
     }
@@ -104,7 +104,7 @@ struct VortexTraits<std::vector<T>> {
         std::memcpy(out.data(), &count, sizeof(uint32_t));
 
         for (const auto& elem : vec) {
-            auto item_bytes = VortexTraits<T>::toBytes(elem);
+            auto item_bytes = VorTraits<T>::toBytes(elem);
             uint32_t item_len = static_cast<uint32_t>(item_bytes.size());
             std::size_t pos = out.size();
             out.resize(pos + sizeof(uint32_t) + item_len);
@@ -129,7 +129,7 @@ struct VortexTraits<std::vector<T>> {
             if (pos + item_len > buf.size()) break;
 
             std::vector<uint8_t> item_buf(buf.begin() + pos, buf.begin() + pos + item_len);
-            vec.push_back(VortexTraits<T>::fromBytes(item_buf));
+            vec.push_back(VorTraits<T>::fromBytes(item_buf));
             pos += item_len;
         }
         return vec;

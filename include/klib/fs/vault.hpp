@@ -13,32 +13,32 @@ namespace klib::fs {
 
 class KFileVault {
 private:
-    static std::string asegurarExtensionK(const std::string& ruta) {
-        if (ruta.size() >= 2 && ruta.substr(ruta.size() - 2) == ".k") return ruta;
-        return ruta + ".k";
+    static std::string ensureKExtension(const std::string& path) {
+        if (path.size() >= 2 && path.substr(path.size() - 2) == ".k") return path;
+        return path + ".k";
     }
 
 public:
     // ------------------------------------------------------------------------
-    // Guardado atomico en disco mediante la capa de plataforma (temporal en el
-    // mismo directorio + sincronizacion fisica + reemplazo atomico + fsync del
-    // directorio padre en POSIX). Permisos 0600: solo el propietario.
+    // Atomic disk save through the platform layer (temporary file in the
+    // same directory + physical sync + atomic replace + fsync of the parent
+    // directory on POSIX). Permissions 0600: owner only.
     // ------------------------------------------------------------------------
-    static bool guardarDB(const VorDB& db, const std::string& ruta_entrada) {
-        const std::filesystem::path ruta_final(asegurarExtensionK(ruta_entrada));
-        std::vector<uint8_t> payload = db.empaquetarDB();
-        const std::span<const std::uint8_t> datos(payload.data(), payload.size());
-        return platform::atomic_write_file(ruta_final, datos, 0600);
+    static bool saveDB(const VorDB& db, const std::string& input_path) {
+        const std::filesystem::path final_path(ensureKExtension(input_path));
+        std::vector<uint8_t> payload = db.packDB();
+        const std::span<const std::uint8_t> data(payload.data(), payload.size());
+        return platform::atomic_write_file(final_path, data, 0600);
     }
 
     // ------------------------------------------------------------------------
-    // Carga desde archivo .k mediante la capa de plataforma.
+    // Loads from a .k file through the platform layer.
     // ------------------------------------------------------------------------
-    static bool cargarDB(VorDB& db, const std::string& ruta_entrada) {
-        const std::filesystem::path ruta_final(asegurarExtensionK(ruta_entrada));
+    static bool loadDB(VorDB& db, const std::string& input_path) {
+        const std::filesystem::path final_path(ensureKExtension(input_path));
         std::vector<uint8_t> buffer;
-        if (!platform::read_file(ruta_final, buffer) || buffer.empty()) return false;
-        return db.desempaquetarDB(buffer);
+        if (!platform::read_file(final_path, buffer) || buffer.empty()) return false;
+        return db.unpackDB(buffer);
     }
 };
 

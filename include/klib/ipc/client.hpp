@@ -13,110 +13,110 @@
 
 namespace klib::ipc {
 
-struct TelemetriaRemota {
-    std::size_t tamano_pagina_bytes{0};
-    uint64_t bloques_anclados_mlock{0};
-    uint64_t bloques_excluidos_dump{0};
-    uint64_t degradaciones_mlock{0};
-    uint64_t bovedas_activas{0};
+struct RemoteTelemetry {
+    std::size_t page_size_bytes{0};
+    uint64_t mlock_locked_blocks{0};
+    uint64_t dump_excluded_blocks{0};
+    uint64_t mlock_degradations{0};
+    uint64_t active_vaults{0};
 };
 
-// Cliente proxy thread-safe para comunicarse con klibd vía Unix Domain Socket.
-// Imita exactamente la interfaz de VorDB para que las aplicaciones sean agnósticas al transporte.
+// Thread-safe proxy client to communicate with klibd over a Unix Domain Socket.
+// Mirrors the VorDB interface exactly so applications stay transport-agnostic.
 class VorClient {
 private:
-    std::string ruta_socket_;
-    std::string boveda_;
-    mutable std::mutex mtx_sock_;
+    std::string socket_path_;
+    std::string vault_;
+    mutable std::mutex mtx_socket_;
     platform::SocketHandle sock_fd_{platform::kInvalidSocket};
     uint32_t seq_counter_{1};
 
-    void cerrarConexionLocked() noexcept {
+    void closeConnectionLocked() noexcept {
         if (sock_fd_ != platform::kInvalidSocket) {
             platform::close_socket(sock_fd_);
             sock_fd_ = platform::kInvalidSocket;
         }
     }
 
-    bool asegurarConexionLocked() noexcept {
+    bool ensureConnectionLocked() noexcept {
         if (sock_fd_ != platform::kInvalidSocket) return true;
-        auto fd = platform::connect_unix(ruta_socket_);
+        auto fd = platform::connect_unix(socket_path_);
         if (!fd) return false;
         sock_fd_ = *fd;
         return true;
     }
 
-    static bool leerExacto(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
+    static bool readExact(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
         if (len == 0) return true;
         return platform::recv_all(
             fd, std::span<std::uint8_t>(static_cast<std::uint8_t*>(dst), len));
     }
 
-    static bool escribirExacto(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
+    static bool writeExact(platform::SocketHandle fd, const void* src, std::size_t len) noexcept {
         if (len == 0) return true;
         return platform::send_all(
             fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
     }
 
-    bool transaccion(OpCode op,
-                     const std::vector<uint8_t>& req_payload,
-                     OpCode& resp_op,
-                     std::vector<uint8_t>& resp_payload) {
-        std::lock_guard lock(mtx_sock_);
+    bool transact(OpCode op,
+                  const std::vector<uint8_t>& req_payload,
+                  OpCode& resp_op,
+                  std::vector<uint8_t>& resp_payload) {
+        std::lock_guard lock(mtx_socket_);
 
-        // Reintento automático único si el socket se cerró por inactividad o reinicio del demonio
-        for (int intento = 0; intento < 2; ++intento) {
-            if (!asegurarConexionLocked()) return false;
+        // Single automatic retry if the socket was closed due to inactivity or daemon restart
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureConnectionLocked()) return false;
 
             const uint32_t seq = seq_counter_++;
-            CabeceraKIPC cab_req;
-            cab_req.opcode = op;
-            cab_req.payload_len = static_cast<uint32_t>(req_payload.size());
-            cab_req.secuencia_id = seq;
-            auto hdr_out = cab_req.serializar();
+            KIPCHeader req_header;
+            req_header.opcode = op;
+            req_header.payload_len = static_cast<uint32_t>(req_payload.size());
+            req_header.sequence_id = seq;
+            auto out_header = req_header.serialize();
 
-            if (!escribirExacto(sock_fd_, hdr_out.data(), hdr_out.size()) ||
-                (!req_payload.empty() && !escribirExacto(sock_fd_, req_payload.data(), req_payload.size()))) {
-                cerrarConexionLocked();
+            if (!writeExact(sock_fd_, out_header.data(), out_header.size()) ||
+                (!req_payload.empty() && !writeExact(sock_fd_, req_payload.data(), req_payload.size()))) {
+                closeConnectionLocked();
                 continue;
             }
 
-            std::array<uint8_t, HEADER_SIZE> hdr_in{};
-            if (!leerExacto(sock_fd_, hdr_in.data(), HEADER_SIZE)) {
-                cerrarConexionLocked();
+            std::array<uint8_t, HEADER_SIZE> in_header{};
+            if (!readExact(sock_fd_, in_header.data(), HEADER_SIZE)) {
+                closeConnectionLocked();
                 continue;
             }
 
-            CabeceraKIPC cab_resp;
-            if (!CabeceraKIPC::deserializar(hdr_in, cab_resp) || cab_resp.secuencia_id != seq) {
-                cerrarConexionLocked();
+            KIPCHeader resp_header;
+            if (!KIPCHeader::deserialize(in_header, resp_header) || resp_header.sequence_id != seq) {
+                closeConnectionLocked();
                 return false;
             }
 
-            resp_payload.resize(cab_resp.payload_len);
-            if (cab_resp.payload_len > 0 &&
-                !leerExacto(sock_fd_, resp_payload.data(), cab_resp.payload_len)) {
-                cerrarConexionLocked();
+            resp_payload.resize(resp_header.payload_len);
+            if (resp_header.payload_len > 0 &&
+                !readExact(sock_fd_, resp_payload.data(), resp_header.payload_len)) {
+                closeConnectionLocked();
                 return false;
             }
 
-            resp_op = cab_resp.opcode;
+            resp_op = resp_header.opcode;
             return true;
         }
         return false;
     }
 
-    static bool parsearResultadosConsulta(BufferReader& reader,
-                                          std::vector<VorDB::ResultadoConsulta>& out) {
+    static bool parseQueryResults(BufferReader& reader,
+                                  std::vector<VorDB::QueryResult>& out) {
         uint32_t count = 0;
         if (!reader.readU32(count)) return false;
         out.clear();
         out.reserve(count);
 
         for (uint32_t i = 0; i < count; ++i) {
-            VorDB::ResultadoConsulta item;
-            if (!reader.readString(item.clave) ||
-                !reader.readCelda(item.valor) ||
+            VorDB::QueryResult item;
+            if (!reader.readString(item.key) ||
+                !reader.readCell(item.value) ||
                 !reader.readI64(item.timestamp_ns)) {
                 return false;
             }
@@ -126,66 +126,66 @@ private:
     }
 
 public:
-    explicit VorClient(std::string boveda = "default",
-                       std::string ruta_socket = platform::default_paths().socket.string())
-        : ruta_socket_(std::move(ruta_socket)), boveda_(std::move(boveda)) {}
+    explicit VorClient(std::string vault = "default",
+                       std::string socket_path = platform::default_paths().socket.string())
+        : socket_path_(std::move(socket_path)), vault_(std::move(vault)) {}
 
     ~VorClient() {
-        std::lock_guard lock(mtx_sock_);
-        cerrarConexionLocked();
+        std::lock_guard lock(mtx_socket_);
+        closeConnectionLocked();
     }
 
     VorClient(const VorClient&) = delete;
     VorClient& operator=(const VorClient&) = delete;
 
-    [[nodiscard]] const std::string& boveda() const noexcept { return boveda_; }
-    [[nodiscard]] const std::string& rutaSocket() const noexcept { return ruta_socket_; }
+    [[nodiscard]] const std::string& vault() const noexcept { return vault_; }
+    [[nodiscard]] const std::string& socketPath() const noexcept { return socket_path_; }
 
     [[nodiscard]] bool ping() {
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::PING, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
+        if (!transact(OpCode::PING, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
         BufferReader reader(resp);
-        std::string saludo;
-        return reader.readString(saludo) && saludo == "PONG_KLIBD_V2";
+        std::string greeting;
+        return reader.readString(greeting) && greeting == "PONG_KLIBD_V2";
     }
 
-    [[nodiscard]] bool telemetria(TelemetriaRemota& out) {
+    [[nodiscard]] bool telemetry(RemoteTelemetry& out) {
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::TELEMETRIA, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
+        if (!transact(OpCode::TELEMETRY, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
 
         BufferReader reader(resp);
-        uint64_t pag = 0;
-        if (!reader.readU64(pag) ||
-            !reader.readU64(out.bloques_anclados_mlock) ||
-            !reader.readU64(out.bloques_excluidos_dump) ||
-            !reader.readU64(out.degradaciones_mlock) ||
-            !reader.readU64(out.bovedas_activas)) {
+        uint64_t page_size = 0;
+        if (!reader.readU64(page_size) ||
+            !reader.readU64(out.mlock_locked_blocks) ||
+            !reader.readU64(out.dump_excluded_blocks) ||
+            !reader.readU64(out.mlock_degradations) ||
+            !reader.readU64(out.active_vaults)) {
             return false;
         }
-        out.tamano_pagina_bytes = static_cast<std::size_t>(pag);
+        out.page_size_bytes = static_cast<std::size_t>(page_size);
         return true;
     }
 
     bool saveNow() {
         BufferWriter w;
-        w.writeString(boveda_);
+        w.writeString(vault_);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transaccion(OpCode::SAVE_NOW, std::move(w).extraer(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(OpCode::SAVE_NOW, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     // ------------------------------------------------------------------------
-    // Gestión de Tablas
+    // Table Management
     // ------------------------------------------------------------------------
-    bool createTable(std::string_view tabla) {
+    bool createTable(std::string_view table) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::CREATE_TABLE, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::CREATE_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -193,13 +193,13 @@ public:
         return r.readU8(ok) && ok == 1;
     }
 
-    bool dropTable(std::string_view tabla) {
+    bool dropTable(std::string_view table) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::DROP_TABLE, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::DROP_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -207,13 +207,13 @@ public:
         return r.readU8(ok) && ok == 1;
     }
 
-    [[nodiscard]] bool hasTable(std::string_view tabla) {
+    [[nodiscard]] bool hasTable(std::string_view table) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::HAS_TABLE, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::HAS_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -223,71 +223,71 @@ public:
 
     [[nodiscard]] std::vector<std::string> tables() {
         BufferWriter w;
-        w.writeString(boveda_);
+        w.writeString(vault_);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        std::vector<std::string> lista;
-        if (!transaccion(OpCode::TABLES, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
-            return lista;
+        std::vector<std::string> list;
+        if (!transact(OpCode::TABLES, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+            return list;
         }
         BufferReader r(resp);
         uint32_t count = 0;
-        if (!r.readU32(count)) return lista;
-        lista.reserve(count);
+        if (!r.readU32(count)) return list;
+        list.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             std::string t;
             if (!r.readString(t)) break;
-            lista.push_back(std::move(t));
+            list.push_back(std::move(t));
         }
-        return lista;
+        return list;
     }
 
     // ------------------------------------------------------------------------
-    // Operaciones CRUD Multi-Tabla (Idéntica firma a VorDB)
+    // Multi-Table CRUD Operations (Identical signature to VorDB)
     // ------------------------------------------------------------------------
-    bool put(std::string_view tabla, std::string_view clave, const VorCelda& valor) {
+    bool put(std::string_view table, std::string_view key, const VorCell& value) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(clave);
-        w.writeCelda(valor);
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(key);
+        w.writeCell(value);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transaccion(OpCode::PUT, std::move(w).extraer(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(OpCode::PUT, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
-    bool get(std::string_view tabla, std::string_view clave, VorCelda& salida) {
+    bool get(std::string_view table, std::string_view key, VorCell& output) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(clave);
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::GET, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::GET, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
-        return r.readCelda(salida);
+        return r.readCell(output);
     }
 
-    bool erase(std::string_view tabla, std::string_view clave) {
+    bool erase(std::string_view table, std::string_view key) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(clave);
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transaccion(OpCode::ERASE, std::move(w).extraer(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(OpCode::ERASE, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
-    [[nodiscard]] bool contains(std::string_view clave, std::string_view tabla = VorDB::TABLA_DEFAULT) {
+    [[nodiscard]] bool contains(std::string_view key, std::string_view table = VorDB::DEFAULT_TABLE) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(clave);
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::CONTAINS, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::CONTAINS, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -295,35 +295,35 @@ public:
         return r.readU8(ok) && ok == 1;
     }
 
-    [[nodiscard]] std::vector<std::string> keys(std::string_view tabla = VorDB::TABLA_DEFAULT) {
+    [[nodiscard]] std::vector<std::string> keys(std::string_view table = VorDB::DEFAULT_TABLE) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        std::vector<std::string> lista;
-        if (!transaccion(OpCode::KEYS, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
-            return lista;
+        std::vector<std::string> list;
+        if (!transact(OpCode::KEYS, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+            return list;
         }
         BufferReader r(resp);
         uint32_t count = 0;
-        if (!r.readU32(count)) return lista;
-        lista.reserve(count);
+        if (!r.readU32(count)) return list;
+        list.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             std::string k;
             if (!r.readString(k)) break;
-            lista.push_back(std::move(k));
+            list.push_back(std::move(k));
         }
-        return lista;
+        return list;
     }
 
-    [[nodiscard]] std::size_t size(std::string_view tabla = VorDB::TABLA_DEFAULT) {
+    [[nodiscard]] std::size_t size(std::string_view table = VorDB::DEFAULT_TABLE) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::SIZE, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::SIZE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return 0;
         }
         BufferReader r(resp);
@@ -337,87 +337,87 @@ public:
 
     bool clear() {
         BufferWriter w;
-        w.writeString(boveda_);
+        w.writeString(vault_);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transaccion(OpCode::CLEAR_VAULT, std::move(w).extraer(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(OpCode::CLEAR_VAULT, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     // ------------------------------------------------------------------------
-    // Consultas por Prefijo, Rango y Línea Temporal
+    // Prefix, Range and Timeline Queries
     // ------------------------------------------------------------------------
-    [[nodiscard]] std::vector<VorDB::ResultadoConsulta> scanPrefix(
-        std::string_view tabla,
-        std::string_view prefijo,
-        std::size_t limite = 0) {
+    [[nodiscard]] std::vector<VorDB::QueryResult> scanPrefix(
+        std::string_view table,
+        std::string_view prefix,
+        std::size_t limit = 0) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(prefijo);
-        w.writeU32(static_cast<uint32_t>(limite));
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(prefix);
+        w.writeU32(static_cast<uint32_t>(limit));
 
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        std::vector<VorDB::ResultadoConsulta> out;
-        if (!transaccion(OpCode::SCAN_PREFIX, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        std::vector<VorDB::QueryResult> out;
+        if (!transact(OpCode::SCAN_PREFIX, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
-        parsearResultadosConsulta(r, out);
+        parseQueryResults(r, out);
         return out;
     }
 
-    [[nodiscard]] std::vector<VorDB::ResultadoConsulta> scanRange(
-        std::string_view tabla,
-        std::string_view inicio_inclusivo,
-        std::string_view fin_exclusivo,
-        std::size_t limite = 0) {
+    [[nodiscard]] std::vector<VorDB::QueryResult> scanRange(
+        std::string_view table,
+        std::string_view inclusive_start,
+        std::string_view exclusive_end,
+        std::size_t limit = 0) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeString(inicio_inclusivo);
-        w.writeString(fin_exclusivo);
-        w.writeU32(static_cast<uint32_t>(limite));
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeString(inclusive_start);
+        w.writeString(exclusive_end);
+        w.writeU32(static_cast<uint32_t>(limit));
 
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        std::vector<VorDB::ResultadoConsulta> out;
-        if (!transaccion(OpCode::SCAN_RANGE, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        std::vector<VorDB::QueryResult> out;
+        if (!transact(OpCode::SCAN_RANGE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
-        parsearResultadosConsulta(r, out);
+        parseQueryResults(r, out);
         return out;
     }
 
-    [[nodiscard]] std::vector<VorDB::ResultadoConsulta> ultimosN(
-        std::string_view tabla,
+    [[nodiscard]] std::vector<VorDB::QueryResult> lastN(
+        std::string_view table,
         std::size_t n) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
+        w.writeString(vault_);
+        w.writeString(table);
         w.writeU32(static_cast<uint32_t>(n));
 
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        std::vector<VorDB::ResultadoConsulta> out;
-        if (!transaccion(OpCode::ULTIMOS_N, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        std::vector<VorDB::QueryResult> out;
+        if (!transact(OpCode::LAST_N, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
-        parsearResultadosConsulta(r, out);
+        parseQueryResults(r, out);
         return out;
     }
 
-    std::size_t purgarAnterioresA(std::string_view tabla, int64_t limite_timestamp_ns) {
+    std::size_t purgeBefore(std::string_view table, int64_t timestamp_limit_ns) {
         BufferWriter w;
-        w.writeString(boveda_);
-        w.writeString(tabla);
-        w.writeI64(limite_timestamp_ns);
+        w.writeString(vault_);
+        w.writeString(table);
+        w.writeI64(timestamp_limit_ns);
 
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transaccion(OpCode::PURGAR_TTL, std::move(w).extraer(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(OpCode::PURGE_TTL, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return 0;
         }
         BufferReader r(resp);
@@ -425,17 +425,17 @@ public:
         return r.readU64(n) ? static_cast<std::size_t>(n) : 0;
     }
 
-    // Sobrecargas de conveniencia sobre TABLA_DEFAULT
-    bool put(const std::string& clave, const VorCelda& valor) {
-        return put(VorDB::TABLA_DEFAULT, clave, valor);
+    // Convenience overloads on DEFAULT_TABLE
+    bool put(const std::string& key, const VorCell& value) {
+        return put(VorDB::DEFAULT_TABLE, key, value);
     }
 
-    bool get(const std::string& clave, VorCelda& salida) {
-        return get(VorDB::TABLA_DEFAULT, clave, salida);
+    bool get(const std::string& key, VorCell& output) {
+        return get(VorDB::DEFAULT_TABLE, key, output);
     }
 
-    bool erase(const std::string& clave) {
-        return erase(VorDB::TABLA_DEFAULT, clave);
+    bool erase(const std::string& key) {
+        return erase(VorDB::DEFAULT_TABLE, key);
     }
 };
 

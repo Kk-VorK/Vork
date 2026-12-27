@@ -1,6 +1,6 @@
 #pragma once
 
-// Directorio temporal único por proceso/prueba, eliminado al salir del ámbito.
+// Unique temporary directory per process/test, removed when leaving scope.
 
 #include <chrono>
 #include <cstdint>
@@ -11,28 +11,28 @@
 namespace klib::tests {
 
 struct TempDir {
-    std::filesystem::path ruta;
+    std::filesystem::path path;
 
-    explicit TempDir(const char* sufijo)
-        : ruta(std::filesystem::temp_directory_path() /
+    explicit TempDir(const char* suffix)
+        : path(std::filesystem::temp_directory_path() /
                ("klib_test_" +
                 std::to_string(static_cast<std::uint64_t>(
                     std::chrono::steady_clock::now().time_since_epoch().count())) +
-                "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "_" + sufijo)) {
+                "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "_" + suffix)) {
         std::error_code ec;
-        std::filesystem::remove_all(ruta, ec);
-        std::filesystem::create_directories(ruta, ec);
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
     }
 
     ~TempDir() {
         std::error_code ec;
-        std::filesystem::remove_all(ruta, ec);
+        std::filesystem::remove_all(path, ec);
     }
 
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
 
-    std::filesystem::path operator()(const char* nombre) const { return ruta / nombre; }
+    std::filesystem::path operator()(const char* name) const { return path / name; }
 };
 
 } // namespace klib::tests

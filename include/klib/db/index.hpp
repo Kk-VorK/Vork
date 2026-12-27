@@ -16,21 +16,21 @@
 
 namespace klib::db {
 
-// Índice secundario invertido en memoria para consultas por valor exacto en O(1)
-// sin necesidad de conocer la clave primaria ni escanear toda la tabla.
+// In-memory inverted secondary index for O(1) exact-value queries
+// without needing to know the primary key or scanning the entire table.
 class VorIndex {
 private:
-    // tabla -> (campo -> (valor_canonico -> conjunto de claves primarias))
-    using MapaValores = std::unordered_map<std::string, std::unordered_set<std::string>>;
-    using MapaCampos  = std::unordered_map<std::string, MapaValores>;
+    // table -> (field -> (canonical_value -> set of primary keys))
+    using ValueMap = std::unordered_map<std::string, std::unordered_set<std::string>>;
+    using FieldMap = std::unordered_map<std::string, ValueMap>;
 
     mutable std::shared_mutex mtx_;
-    std::unordered_map<std::string, MapaCampos> indices_;
+    std::unordered_map<std::string, FieldMap> indices_;
 
-    // Convierte cualquier VorCelda a una representación canónica binaria/textual única
-    [[nodiscard]] static std::string canonizarCelda(const VorCelda& celda) {
+    // Converts any VorCell to a unique canonical binary/textual representation
+    [[nodiscard]] static std::string canonicalizeCell(const VorCell& cell) {
         std::string out;
-        out.push_back(static_cast<char>('0' + celda.index()));
+        out.push_back(static_cast<char>('0' + cell.index()));
         out.push_back(':');
 
         std::visit([&out](const auto& v) {
@@ -54,7 +54,7 @@ private:
             } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
                 out.append(reinterpret_cast<const char*>(v.data()), v.size());
             }
-        }, celda);
+        }, cell);
 
         return out;
     }
@@ -62,52 +62,52 @@ private:
 public:
     VorIndex() = default;
 
-    // Indexa o actualiza la relación (tabla, campo, valor) -> clave_primaria
-    void indexar(std::string_view tabla,
-                 std::string_view campo,
-                 const VorCelda& valor,
-                 std::string_view clave_primaria) {
-        std::string val_canon = canonizarCelda(valor);
+    // Indexes or updates the (table, field, value) -> primary_key relation
+    void indexEntry(std::string_view table,
+                    std::string_view field,
+                    const VorCell& value,
+                    std::string_view primary_key) {
+        std::string canonical_val = canonicalizeCell(value);
         std::unique_lock lock(mtx_);
-        indices_[std::string(tabla)][std::string(campo)][std::move(val_canon)]
-            .emplace(clave_primaria);
+        indices_[std::string(table)][std::string(field)][std::move(canonical_val)]
+            .emplace(primary_key);
     }
 
-    // Elimina una clave primaria de un valor concreto (útil al actualizar o borrar)
-    void desindexar(std::string_view tabla,
-                    std::string_view campo,
-                    const VorCelda& valor,
-                    std::string_view clave_primaria) {
-        std::string val_canon = canonizarCelda(valor);
+    // Removes a primary key from a specific value (useful on update or delete)
+    void unindexEntry(std::string_view table,
+                      std::string_view field,
+                      const VorCell& value,
+                      std::string_view primary_key) {
+        std::string canonical_val = canonicalizeCell(value);
         std::unique_lock lock(mtx_);
 
-        auto it_t = indices_.find(std::string(tabla));
+        auto it_t = indices_.find(std::string(table));
         if (it_t == indices_.end()) return;
 
-        auto it_c = it_t->second.find(std::string(campo));
-        if (it_c == it_t->second.end()) return;
+        auto it_f = it_t->second.find(std::string(field));
+        if (it_f == it_t->second.end()) return;
 
-        auto it_v = it_c->second.find(val_canon);
-        if (it_v == it_c->second.end()) return;
+        auto it_v = it_f->second.find(canonical_val);
+        if (it_v == it_f->second.end()) return;
 
-        it_v->second.erase(std::string(clave_primaria));
+        it_v->second.erase(std::string(primary_key));
         if (it_v->second.empty()) {
-            it_c->second.erase(it_v);
+            it_f->second.erase(it_v);
         }
     }
 
-    // Elimina por completo todas las referencias a una clave primaria dentro de una tabla
-    void eliminarClave(std::string_view tabla, std::string_view clave_primaria) {
+    // Removes all references to a primary key within a table
+    void removeKey(std::string_view table, std::string_view primary_key) {
         std::unique_lock lock(mtx_);
-        auto it_t = indices_.find(std::string(tabla));
+        auto it_t = indices_.find(std::string(table));
         if (it_t == indices_.end()) return;
 
-        std::string clave_str(clave_primaria);
-        for (auto& [_, mapa_valores] : it_t->second) {
-            for (auto it_v = mapa_valores.begin(); it_v != mapa_valores.end(); ) {
-                it_v->second.erase(clave_str);
+        std::string key_str(primary_key);
+        for (auto& [_, value_map] : it_t->second) {
+            for (auto it_v = value_map.begin(); it_v != value_map.end(); ) {
+                it_v->second.erase(key_str);
                 if (it_v->second.empty()) {
-                    it_v = mapa_valores.erase(it_v);
+                    it_v = value_map.erase(it_v);
                 } else {
                     ++it_v;
                 }
@@ -115,49 +115,49 @@ public:
         }
     }
 
-    // Busca todas las claves primarias que coincidan con (tabla, campo, valor) en O(1)
-    [[nodiscard]] std::vector<std::string> buscar(std::string_view tabla,
-                                                  std::string_view campo,
-                                                  const VorCelda& valor) const {
-        std::string val_canon = canonizarCelda(valor);
+    // Finds all primary keys matching (table, field, value) in O(1)
+    [[nodiscard]] std::vector<std::string> lookup(std::string_view table,
+                                                  std::string_view field,
+                                                  const VorCell& value) const {
+        std::string canonical_val = canonicalizeCell(value);
         std::shared_lock lock(mtx_);
 
-        std::vector<std::string> resultado;
-        auto it_t = indices_.find(std::string(tabla));
-        if (it_t == indices_.end()) return resultado;
+        std::vector<std::string> result;
+        auto it_t = indices_.find(std::string(table));
+        if (it_t == indices_.end()) return result;
 
-        auto it_c = it_t->second.find(std::string(campo));
-        if (it_c == it_t->second.end()) return resultado;
+        auto it_f = it_t->second.find(std::string(field));
+        if (it_f == it_t->second.end()) return result;
 
-        auto it_v = it_c->second.find(val_canon);
-        if (it_v == it_c->second.end()) return resultado;
+        auto it_v = it_f->second.find(canonical_val);
+        if (it_v == it_f->second.end()) return result;
 
-        resultado.reserve(it_v->second.size());
+        result.reserve(it_v->second.size());
         for (const auto& k : it_v->second) {
-            resultado.push_back(k);
+            result.push_back(k);
         }
-        return resultado;
+        return result;
     }
 
-    // Reconstruye un índice completo escaneando un prefijo de claves en una VorDB
-    std::size_t reconstruirDesdePrefijo(const VorDB& db,
-                                        std::string_view tabla,
-                                        std::string_view campo,
-                                        std::string_view prefijo_clave) {
-        auto filas = db.scanPrefix(tabla, prefijo_clave, 0, PuertoSalida::ExportacionAuditoria);
+    // Rebuilds a complete index by scanning a key prefix in a VorDB
+    std::size_t rebuildFromPrefix(const VorDB& db,
+                                  std::string_view table,
+                                  std::string_view field,
+                                  std::string_view key_prefix) {
+        auto rows = db.scanPrefix(table, key_prefix, 0, OutputPort::AuditExport);
         std::unique_lock lock(mtx_);
-        auto& mapa_valores = indices_[std::string(tabla)][std::string(campo)];
-        mapa_valores.clear();
+        auto& value_map = indices_[std::string(table)][std::string(field)];
+        value_map.clear();
 
-        for (const auto& fila : filas) {
-            mapa_valores[canonizarCelda(fila.valor)].insert(fila.clave);
+        for (const auto& row : rows) {
+            value_map[canonicalizeCell(row.value)].insert(row.key);
         }
-        return filas.size();
+        return rows.size();
     }
 
-    void limpiarTabla(std::string_view tabla) {
+    void clearTable(std::string_view table) {
         std::unique_lock lock(mtx_);
-        indices_.erase(std::string(tabla));
+        indices_.erase(std::string(table));
     }
 
     void clear() {

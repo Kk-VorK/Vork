@@ -103,7 +103,7 @@ public:
         updateCompact();
     }
 
-    // Puente directo desde el eje cronológico de VorCore (nanosegundos)
+    // Direct bridge from the VorCore chronological axis (nanoseconds)
     [[nodiscard]] static Instant fromEpochNs(int64_t epoch_ns, std::string label = "") {
         const std::time_t t = static_cast<std::time_t>(epoch_ns / 1'000'000'000LL);
         std::tm tm_buf{};
@@ -121,7 +121,7 @@ public:
         );
     }
 
-    [[nodiscard]] static Instant now(std::string label = "ahora") {
+    [[nodiscard]] static Instant now(std::string label = "now") {
         const auto now_tp = std::chrono::system_clock::now();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now_tp.time_since_epoch()).count();
@@ -139,7 +139,7 @@ public:
 
 } // namespace klib::sys
 
-// Alias de retrocompatibilidad: permite seguir usando klib::Instant, klib::Time y klib::Date
+// Backward-compatibility aliases: allows continuing to use klib::Instant, klib::Time and klib::Date
 namespace klib {
 using sys::Date;
 using sys::Instant;

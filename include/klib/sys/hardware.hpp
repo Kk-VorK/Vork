@@ -24,7 +24,7 @@ struct DiskInfo {
 
 class HardwareMonitor {
 public:
-    // Devuelve std::nullopt si el sensor no esta disponible en la plataforma actual.
+    // Returns std::nullopt if the sensor is not available on the current platform.
     static std::optional<double> cpuTemperature() {
         return platform::hardware_cpu_temperature_c();
     }
@@ -49,7 +49,7 @@ public:
         return info;
     }
 
-    // Devuelve std::nullopt si la plataforma no expone load average nativo.
+    // Returns std::nullopt if the platform does not expose a native load average.
     static std::optional<double> loadAverage1m() {
         return platform::hardware_load_average_1m();
     }

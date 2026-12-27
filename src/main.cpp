@@ -3,13 +3,13 @@
 #include "klib/math/analysis.hpp"
 
 int main() {
-    // 1. Telemetría de tu Raspi 5
+    // 1. Telemetry from your Raspberry Pi 5
     std::cout << klib::Moment::capture("analysis_test").summary() << "\n\n";
 
-    // 2. Campo vectorial no lineal en R^2:
+    // 2. Nonlinear vector field in R^2:
     //    dx/dt = y
-    //    dy/dt = x - x^3 - 0.5*y  (Potencial de doble pozo con fricción)
-    // Tiene puntos críticos en (0,0) [Silla] y en (±1, 0) [Focos Espirales Estables]
+    //    dy/dt = x - x^3 - 0.5*y  (Double-well potential with friction)
+    // It has critical points at (0,0) [Saddle] and at (±1, 0) [Stable Spiral Foci]
     klib::VectorField<2> double_well([](const klib::R2& p) -> klib::R2 {
         double x = p.x().value();
         double y = p.y().value();
@@ -22,7 +22,7 @@ int main() {
         klib::R2(-1.3, 0.2)
     };
 
-    std::cout << "=== Analisis de Puntos Criticos (Doble Pozo) ===\n";
+    std::cout << "=== Critical Point Analysis (Double Well) ===\n";
     for (const auto& seed : seeds) {
         if (auto cp = klib::FieldAnalyzer<2>::findCriticalPoint(double_well, seed)) {
             std::cout << "  * " << cp->summary() << '\n';

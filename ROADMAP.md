@@ -1,77 +1,83 @@
-# Hoja de Ruta — klib (Núcleo C++23, VorDB y Demonio klibd)
+# Roadmap — klib (C++23 Core, VorDB and `klibd` Daemon)
 
-> **Arquitectura Celular de Tres Capas:**
-> * **Capa 1 — Núcleo / ADN (`core/`, `math/`, `sys/`, `db/`, `fs/`):** Procesamiento validado en Aduana, ofuscación XOR en RAM, blindaje POSIX (`mlock` / `MADV_DONTDUMP`), tablas ordenadas y durabilidad WAL (`.w`).
-> * **Capa 2 — Membrana Nuclear (`ipc/`, `klibd`, `k-cli`):** Poro IPC binario (`KIPC0001`) sobre *Unix Domain Socket* con permisos `0660` (namespace compartido para el grupo del socket) y control granular opcional por `UID` vía `--acl-file` y `SO_PEERCRED`; gestión de consola estilo BusyBox (`k-*`).
-> * **Capa 3 — Membrana Plasmática (`klib-redis`, `klib-http`, `sdk/python/`, bindings `pybind11`):** Adaptadores hacia protocolos estándar del exterior (`RESP/Redis`, `HTTP/REST`), panel web endurecido, SDK Python `klib_sdk` y módulo nativo `klib.so`.
-
----
-
-## Hitos Cerrados
-
-### `v1.0.0` — Núcleo Fundacional y Bóveda v1
-- **Núcleo `VorCore`:** Geometría de bipirámide triangular, telemetría 3×3 y limpieza física de RAM (`Nuller`).
-- **Matemáticas y Sistema:** Espacio tridimensional `R3`, espacio-tiempo y telemetría de hardware (`Moment`).
-- **Persistencia Inicial:** Motor `VorDB` v1 y almacenamiento binario `KFileVault` (`VORDB001`).
-
-### `v1.1.0` — Migración a C++23, Multi-Tabla y Eje Temporal
-- **Estándar C++23:** Modernización completa de la librería y bindings de Python (`pybind11`).
-- **`VorDB` Multi-Tabla (`VORDB002`):** Espacios de nombres por tabla, claves compuestas ordenables Big-Endian (`ClaveVortice`), consultas por prefijo (`scanPrefix`), rango (`scanRange`) y últimos registros (`ultimosN`).
-- **Eje Cronológico Nodal (`core/time.hpp`):** Lista doblemente enlazada de nanosegundos (`LineaTemporal`) separada de los relojes del sistema (`sys/instant.hpp`).
-
-### `v1.2.0` — Blindaje Físico de RAM, Concurrencia y TTL
-- **Escudo de Memoria POSIX (`core/memguard.hpp`):** Alineación dinámica al tamaño real de página del kernel (16 KB en Raspberry Pi 5 ARM64), exclusión de volcados *core dump* (`MADV_DONTDUMP`) y bloqueo en memoria física (`mlock`) con degradación elegante.
-- **Concurrencia Multihilo:** Sincronización lector/escritor (`std::shared_mutex`) en `VorDB` y liberación del GIL (`py::gil_scoped_release`) en Python.
-- **Purga Cronológica (TTL):** Limpieza en $O(K)$ de registros expirados (`purgarAnterioresA`).
-
-### `v2.0.0` — Demonio Residente `klibd` y Protocolo IPC `KIPC0001`
-- **Protocolo Binario (`ipc/protocol.hpp`):** Cabecera fija de 16 bytes, validación estricta de nombres de bóveda/clave y serialización tipada de `VorCelda`, con payload máximo de 32 MiB.
-- **Demonio Multi-Bóveda (`src/klibd.cpp`):** Escucha sobre *Unix Domain Socket* (`/run/klibd/vortex.sock`, permisos `0660`), credenciales del cliente vía `SO_PEERCRED`, autoguardado selectivo y cierre atómico ante `SIGTERM`/`SIGINT`.
-- **Cliente Proxy (`ipc/client.hpp` / `klib.VorClient`):** Interfaz idéntica a `VorDB` sobre *socket* con reconexión automática.
-
-### `v2.1.0` — Durabilidad WAL (`.w`), Índices Secundarios, CLI `k-*` y Despliegue `systemd`
-- **Write-Ahead Log (`db/wal.hpp`):** Diario binario *append-only* (`VORWAL01`, extensión `.w`) con firma FNV-1a de 64 bits y `fdatasync()`, garantizando recuperación automática ante cortes de luz (`SIGKILL`).
-- **Índices Secundarios (`db/index.hpp`):** Búsqueda inversa en $O(1)$ por contenido de celda (`VorIndex`).
-- **CLI Estilo BusyBox (`src/k_cli.cpp`):** Binario único `k-cli` con enlaces simbólicos directos (`k-ping`, `k-stats`, `k-put`, `k-get`, `k-del`, `k-scan`, `k-last`, `k-tables`, `k-keys`, `k-save`).
-- **Despliegue en Producción (`systemd/klibd.service`):** Servicio activo en Raspberry Pi 5 (`Kk`) con `LimitMEMLOCK=infinity` y acceso por grupo `klib`.
-
-### `v2.2.0` — Puente RESP / Redis (`klib-redis`)
-- **Traductor RESP2 (`src/redis.cpp`):** Escucha en `127.0.0.1:6379` (configurable con `--host`/`--port`/`--socket`/`--vault`) y mapea comandos Redis (`PING`, `ECHO`, `GET`, `SET`, `DEL`, `EXISTS`, `EXPIRE`, `KEYS`, `DBSIZE`, `SELECT`, `SAVE`/`BGSAVE`, `INFO`) hacia tablas `dbN` (`db0`–`db63`) mediante `VorClient`.
-- **TTL en Redis:** Claves auxiliares `__ttl__:<clave>` con soporte de expiración.
-
-### `v2.3.0` — Puente HTTP / REST Local (`klib-http`)
-- **Interfaz REST/JSON:** Binario `klib-http` (`src/http.cpp`) en `127.0.0.1:8085`, autenticación `Bearer` verificada en tiempo constante y hardening `systemd`.
-- **Endpoints base:** `/v1/health`, `/v1/stats`, `/v1/save`, `/v1/tables`, `/v1/kv/...` y `/v1/hardware`.
-
-### `v2.4.0` — Tipos Geométricos/Hardware y UI Embebida
-- **Tipos nativos en JSON:** Vectores espaciales `klib::R3` (`[x,y,z]`), instantáneas `klib::Moment` (`GET /v1/hardware`) y blobs `bytes` (`0x...`).
-- **Panel web autocontenido:** Servido por `klib-http` para observabilidad y exploración multi-tabla.
-
-### `v2.5.0` — Cierre de Capa 3, SDK Python, Bindings, CTest y Hardening *(Actual)*
-- **SDK Python (`sdk/python/klib_client.py`, `klib_store.py`):** Cliente HTTP y capa de alto nivel sin dependencias externas, con serialización binaria exacta de los campos crudos de fecha/hora en `Moment`; se instala como paquete `klib_sdk`.
-- **Bindings nativos `pybind11`:** Módulo `klib.so` (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) con liberación del GIL en operaciones de `VorDB`.
-- **Suite CTest:** Pruebas unitarias (`vor`, `vordb`, `wal`, `vault`), de integración (`ipc`, `http`) y de seguridad (`security`), ejecutables con `ctest --test-dir build --output-on-failure`.
-- **Hardening IPC/HTTP/Redis:**
-  * `klibd`: ACL granular opcional por UID (`--acl-file`, formato `UID = boveda:rw|ro`, usando `SO_PEERCRED`), sin prefijos de UID en archivos `.k`/`.w`, timeouts de 15 s, límite de 128 clientes y apagado ordenado.
-  * `klib-http`: shell mínimo de login en `/` y `/ui` sin filtrar rutas ni versión, panel y `/v1/*` protegidos por `Bearer`/cookie de sesión, cabeceras CSP y hardening, límites de consulta (`limit=100` por defecto, máximo `1000`), deadline de 15 s, 1 MiB de cuerpo y 64 KiB de cabeceras.
-  * `klib-redis`: autenticación opcional (`AUTH`, `--token-file`, `KLIB_REDIS_TOKEN` con mínimo 32 caracteres), límites RESP (1024 args, 1 MiB bulk, 8 KiB línea), timeouts de 15 s, máximo 128 clientes y listados acotados a 1000 elementos.
-- **Unificación de versiones:** `2.5.0` alineada en `CMakeLists.txt`, `src/http.cpp`, `README.md` y `ROADMAP.md`.
+> **Three-Layer Cellular Architecture:**
+> * **Layer 1 — Nucleus / DNA (`core/`, `math/`, `sys/`, `db/`, `fs/`):** Processing validated at Customs, XOR obfuscation in RAM, POSIX memory locking (`mlock` / `MADV_DONTDUMP`), ordered tables and WAL durability (`.w`).
+> * **Layer 2 — Nuclear Membrane (`ipc/`, `klibd`, `k-cli`):** Binary IPC pore (`KIPC0001`) over a *Unix Domain Socket* with `0660` permissions (namespace shared by the socket group) and optional granular per-`UID` control via `--acl-file` and `SO_PEERCRED`; BusyBox-style console management (`k-*`).
+> * **Layer 3 — Plasma Membrane (`klib-redis`, `klib-http`, `sdk/python/`, `pybind11` bindings):** Adapters to standard external protocols (`RESP/Redis`, `HTTP/REST`), hardened web panel, `klib_sdk` Python SDK and native `klib.so` module.
 
 ---
 
-## Próximas Etapas
+## Completed Milestones
 
-### `v2.6.0` — Inspección en Frío y Configuración Binaria Sellada (`.x`)
-- **`k-inspect` (subcomando de `k-cli` / visor TUI ligero):** Inspección en modo solo lectura de archivos `.k` (`VORDB002`) y `.w` (`VORWAL01`) en frío, sin arrancar `klibd` ni interferir con él; verificación de checksums FNV-1a, métricas por tabla y exportación segura de contenidos.
-- **Formato binario `.x` (`VORCFG01`):** Reutiliza `VorticeDato` y FNV-1a para sustituir configuraciones y ACLs en texto plano por artefactos sellados e íntegros.
-- **Gestión con `k-cli config` (`compile` / `show`):** Administración de artefactos `.x` (compilación desde fuente y visualización/validación del contenido sellado).
+### `v1.0.0` — Foundational Core and v1 Vault
+- **`VorCore` Core:** Triangular bipyramid geometry, 3×3 telemetry and physical RAM wiping (`Nuller`).
+- **Mathematics and System:** Three-dimensional `R3` space, spacetime and hardware telemetry (`Moment`).
+- **Initial Persistence:** `VorDB` v1 engine and `KFileVault` binary storage (`VORDB001`).
 
-### `v2.7.0` — Superposición de Bóvedas (*Overlay Vaults*)
-- **Vistas por capas:** Evolución de `--acl-file` / configuración `.x` para montar bóvedas en capas (`base:ro` + `upper:rw`, estilo *union mount*).
-- **Aislamiento para procesos no confiables/agentes IA:** Lectura de bóvedas base sin modificarlas y escritura en una capa superior independiente con soporte de borrados lógicos (*tombstones*).
-- **Promoción controlada (`MERGE_OVERLAY`):** Comando administrativo para validar y promover los cambios de la capa superior hacia la bóveda base.
+### `v1.1.0` — C++23 Migration, Multi-Table and Timeline Axis
+- **C++23 Standard:** Complete modernization of the library and Python bindings (`pybind11`).
+- **Multi-Table `VorDB` (`VORDB002`):** Per-table namespaces, sortable Big-Endian composite keys (`VorKey`), prefix queries (`scanPrefix`), range queries (`scanRange`) and last records (`lastN`).
+- **Nodal Chronological Axis (`core/time.hpp`):** Doubly linked list of nanoseconds (`Timeline`) separate from system clocks (`sys/instant.hpp`).
 
-### `v3.0.0+` — Exterior Distribuido
-- **Transporte cifrado inter-nodo (`klib/net`) y clustering:** Replicación y envío de bloques binarios `VORDB002` cifrados entre nodos, con TLS nativo o túneles cifrados para exposición remota segura.
-- **Traductores (SDKs multi-lenguaje):** Expansión de Capa 3 hacia `TypeScript/JS`, `Rust` y `Go` sobre `klib-http`.
-- **Operación avanzada y backups:** Rotación/exportación verificada de bóvedas `.k` y métricas de latencia por endpoint.
+### `v1.2.0` — Physical RAM Hardening, Concurrency and TTL
+- **POSIX Memory Shield (`core/memguard.hpp`):** Dynamic alignment to the kernel's real page size (16 KB on Raspberry Pi 5 ARM64), core dump exclusion (`MADV_DONTDUMP`) and physical memory locking (`mlock`) with graceful degradation.
+- **Multithreaded Concurrency:** Reader/writer synchronization (`std::shared_mutex`) in `VorDB` and GIL release (`py::gil_scoped_release`) in Python.
+- **Chronological Purge (TTL):** $O(K)$ cleanup of expired records (`purgeBefore`).
+
+### `v2.0.0` — `klibd` Resident Daemon and `KIPC0001` IPC Protocol
+- **Binary Protocol (`ipc/protocol.hpp`):** Fixed 16-byte header, strict vault/key name validation and typed `VorCell` serialization, with a maximum 32 MiB payload.
+- **Multi-Vault Daemon (`src/klibd.cpp`):** Listens on a *Unix Domain Socket* (`/run/klibd/vortex.sock`, `0660` permissions), client credentials via `SO_PEERCRED`, selective autosave and atomic shutdown on `SIGTERM`/`SIGINT`.
+- **Proxy Client (`ipc/client.hpp` / `klib.VorClient`):** Interface identical to `VorDB` over a *socket* with automatic reconnection.
+
+### `v2.1.0` — WAL Durability (`.w`), Secondary Indexes, `k-*` CLI and `systemd` Deployment
+- **Write-Ahead Log (`db/wal.hpp`):** Append-only binary journal (`VORWAL01`, `.w` extension) with 64-bit FNV-1a signature and `fdatasync()`, guaranteeing automatic recovery after power loss (`SIGKILL`).
+- **Secondary Indexes (`db/index.hpp`):** $O(1)$ reverse lookup by cell content (`VorIndex`).
+- **BusyBox-Style CLI (`src/k_cli.cpp`):** Single `k-cli` binary with direct symbolic links (`k-ping`, `k-stats`, `k-put`, `k-get`, `k-del`, `k-scan`, `k-last`, `k-tables`, `k-keys`, `k-save`).
+- **Production Deployment (`systemd/klibd.service`):** Active service on Raspberry Pi 5 (`Kk`) with `LimitMEMLOCK=infinity` and `klib` group access.
+
+### `v2.2.0` — RESP / Redis Bridge (`klib-redis`)
+- **RESP2 Translator (`src/redis.cpp`):** Listens on `127.0.0.1:6379` (configurable with `--host`/`--port`/`--socket`/`--vault`) and maps Redis commands (`PING`, `ECHO`, `GET`, `SET`, `DEL`, `EXISTS`, `EXPIRE`, `KEYS`, `DBSIZE`, `SELECT`, `SAVE`/`BGSAVE`, `INFO`) to `dbN` tables (`db0`–`db63`) through `VorClient`.
+- **Redis TTL:** Auxiliary keys `__ttl__:<key>` with expiration support.
+
+### `v2.3.0` — Local HTTP / REST Bridge (`klib-http`)
+- **REST/JSON Interface:** `klib-http` binary (`src/http.cpp`) on `127.0.0.1:8085`, constant-time `Bearer` authentication and `systemd` hardening.
+- **Base Endpoints:** `/v1/health`, `/v1/stats`, `/v1/save`, `/v1/tables`, `/v1/kv/...` and `/v1/hardware`.
+
+### `v2.4.0` — Geometric/Hardware Types and Embedded UI
+- **Native JSON Types:** Spatial vectors `klib::R3` (`[x,y,z]`), `klib::Moment` snapshots (`GET /v1/hardware`) and `bytes` blobs (`0x...`).
+- **Self-Contained Web Panel:** Served by `klib-http` for observability and multi-table exploration.
+
+### `v2.5.0` — Layer 3 Completed, Python SDK, Bindings, CTest and Hardening
+- **Python SDK (`sdk/python/klib_client.py`, `klib_store.py`):** HTTP client and high-level layer with no external dependencies, with exact binary serialization of raw date/time fields in `Moment`; installed as package `klib_sdk`.
+- **Native `pybind11` Bindings:** `klib.so` module (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) with GIL release in `VorDB` operations.
+- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites total).
+- **IPC/HTTP/Redis Hardening:**
+  * `klibd`: optional granular per-UID ACL (`--acl-file`, format `UID = vault:rw|ro`, using `SO_PEERCRED`), no UID prefixes in `.k`/`.w` files, 15 s timeouts, 128-client limit and orderly shutdown.
+  * `klib-http`: minimal login shell on `/` and `/ui` without leaking routes or version, panel and `/v1/*` protected by `Bearer`/session cookie, CSP and hardening headers, query limits (`limit=100` default, maximum `1000`), 15 s deadline, 1 MiB body and 64 KiB headers.
+  * `klib-redis`: optional authentication (`AUTH`, `--token-file`, `KLIB_REDIS_TOKEN` with minimum 32 characters), RESP limits (1024 args, 1 MiB bulk, 8 KiB line), 15 s timeouts, maximum 128 clients and listings capped at 1000 elements.
+- **Version Unification:** `2.5.0` aligned across `CMakeLists.txt`, `src/http.cpp`, `README.md` and `ROADMAP.md`.
+
+### `v2.5.1` — English API Migration and Documentation Update *(Current)*
+- **Complete Source Translation:** Identifiers, comments, logs, tests, Python bindings, SDK and documentation migrated from Spanish to English, preserving on-disk and network compatibility (`VORDB001`, `VORDB002`, `VORWAL01`, `KIPC0001`, `HEADER_SIZE = 16`, protocol byte values).
+- **English Public Names:** `VorData`, `VorCompatible`, `VorTraits`, `VorCell`, `Timeline`/`TimeNode`, `MemoryTelemetry`, `MemoryLockStatus`, `VaultManager`, `packDB`/`unpackDB`, WAL `replay`/`truncate`, `isValidVaultName`/`isValidTableName`/`isValidKey`, `BufferWriter::writeCell`/`extract`, and `OpCode` identifiers `LAST_N`/`PURGE_TTL`/`TELEMETRY` (same byte values).
+- **English Telemetry and SDK:** `/v1/stats` JSON keys and Python SDK dataclasses now use `page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations` and `active_vaults`.
+- **Documentation and Versioning:** `CMakeLists.txt`, `src/http.cpp` (`/v1/health`), `README.md` and `ROADMAP.md` aligned to `2.5.1`; documentation reflects the 8 CTest suites including `platform`.
+
+---
+
+## Upcoming Stages
+
+### `v2.6.0` — Cold Inspection and Sealed Binary Configuration (`.x`)
+- **`k-inspect` (`k-cli` subcommand / lightweight TUI viewer):** Read-only cold inspection of `.k` (`VORDB002`) and `.w` (`VORWAL01`) files without starting or interfering with `klibd`; FNV-1a checksum verification, per-table metrics and safe content export.
+- **Binary `.x` Format (`VORCFG01`):** Reuses `VorData` and FNV-1a to replace plain-text configuration and ACLs with sealed, integrity-protected artifacts.
+- **`k-cli config` Management (`compile` / `show`):** Administration of `.x` artifacts (compilation from source and display/validation of sealed content).
+
+### `v2.7.0` — Overlay Vaults
+- **Layered Views:** Evolution of `--acl-file` / `.x` configuration to mount layered vaults (`base:ro` + `upper:rw`, *union mount* style).
+- **Isolation for Untrusted Processes/AI Agents:** Read base vaults without modifying them and write to an independent upper layer with tombstone support for logical deletions.
+- **Controlled Promotion (`MERGE_OVERLAY`):** Administrative command to validate and promote changes from the upper layer into the base vault.
+
+### `v3.0.0+` — Distributed Exterior
+- **Encrypted Inter-Node Transport (`klib/net`) and Clustering:** Replication and transmission of encrypted `VORDB002` binary blocks between nodes, with native TLS or encrypted tunnels for secure remote exposure.
+- **Translators (Multi-Language SDKs):** Layer 3 expansion to `TypeScript/JS`, `Rust` and `Go` over `klib-http`.
+- **Advanced Operations and Backups:** Verified rotation/export of `.k` vaults and per-endpoint latency metrics.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/platform.hpp"
 #include "../core/vor.hpp"
 #include "../ipc/protocol.hpp"
 #include "vordb.hpp"
@@ -14,9 +15,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 namespace klib::db {
 
@@ -39,12 +37,16 @@ class WriteAheadLog {
 private:
     fs_std::path ruta_;
     mutable std::mutex mtx_;
-    int fd_{-1};
+    platform::FileHandle fd_{platform::kInvalidFileHandle};
     bool sincronizar_inmediato_{true};
     uint64_t entradas_pendientes_{0};
 
+    [[nodiscard]] bool fdAbierto() const noexcept {
+        return fd_ != platform::kInvalidFileHandle;
+    }
+
     bool abrirSiNecesarioLocked() {
-        if (fd_ >= 0) return true;
+        if (fdAbierto()) return true;
         if (ruta_.empty()) return false;
 
         std::error_code ec;
@@ -52,19 +54,25 @@ private:
             fs_std::create_directories(ruta_.parent_path(), ec);
         }
 
-        int fd = ::open(ruta_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
-        if (fd < 0) return false;
+        auto abierto = platform::open_file(ruta_, platform::FileOpenMode::Append, 0640);
+        if (!abierto) return false;
+        platform::FileHandle fd = *abierto;
 
         // Si el archivo esta vacio, escribimos la cabecera magica VORWAL01
-        off_t tam = ::lseek(fd, 0, SEEK_END);
+        std::uint64_t tam = 0;
+        if (!platform::file_size(fd, tam)) {
+            platform::close_file(fd);
+            return false;
+        }
         if (tam == 0) {
-            ssize_t w = ::write(fd, MAGIC_WAL.data(), MAGIC_WAL.size());
-            if (w != static_cast<ssize_t>(MAGIC_WAL.size())) {
-                ::close(fd);
+            const std::span<const std::uint8_t> cabecera(
+                reinterpret_cast<const std::uint8_t*>(MAGIC_WAL.data()), MAGIC_WAL.size());
+            if (!platform::write_all(fd, cabecera)) {
+                platform::close_file(fd);
                 return false;
             }
             if (sincronizar_inmediato_) {
-                ::fdatasync(fd);
+                (void)platform::sync_fd(fd);
             }
         }
 
@@ -72,14 +80,8 @@ private:
         return true;
     }
 
-    static bool escribirTodo(int fd, const uint8_t* data, std::size_t len) noexcept {
-        std::size_t escrito = 0;
-        while (escrito < len) {
-            ssize_t n = ::write(fd, data + escrito, len - escrito);
-            if (n <= 0) return false;
-            escrito += static_cast<std::size_t>(n);
-        }
-        return true;
+    static bool escribirTodo(platform::FileHandle fd, const uint8_t* data, std::size_t len) noexcept {
+        return platform::write_all(fd, std::span<const std::uint8_t>(data, len));
     }
 
     bool anexarRegistro(std::vector<uint8_t>&& payload) {
@@ -103,7 +105,7 @@ private:
         }
 
         if (sincronizar_inmediato_) {
-            ::fdatasync(fd_);
+            (void)platform::sync_fd(fd_);
         }
         entradas_pendientes_++;
         return true;
@@ -122,9 +124,9 @@ public:
 
     void configurar(fs_std::path ruta, bool fsync_inmediato = true) {
         std::lock_guard lock(mtx_);
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
+        if (fdAbierto()) {
+            platform::close_file(fd_);
+            fd_ = platform::kInvalidFileHandle;
         }
         ruta_ = std::move(ruta);
         sincronizar_inmediato_ = fsync_inmediato;
@@ -133,10 +135,10 @@ public:
 
     void cerrar() noexcept {
         std::lock_guard lock(mtx_);
-        if (fd_ >= 0) {
-            ::fdatasync(fd_);
-            ::close(fd_);
-            fd_ = -1;
+        if (fdAbierto()) {
+            (void)platform::sync_fd(fd_);
+            platform::close_file(fd_);
+            fd_ = platform::kInvalidFileHandle;
         }
     }
 
@@ -187,20 +189,21 @@ public:
         std::lock_guard lock(mtx_);
         if (ruta_.empty()) return false;
 
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
+        if (fdAbierto()) {
+            platform::close_file(fd_);
+            fd_ = platform::kInvalidFileHandle;
         }
 
-        int fd = ::open(ruta_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
-        if (fd < 0) return false;
-
-        ssize_t w = ::write(fd, MAGIC_WAL.data(), MAGIC_WAL.size());
-        if (w != static_cast<ssize_t>(MAGIC_WAL.size())) {
-            ::close(fd);
+        auto abierto = platform::open_file(ruta_, platform::FileOpenMode::WriteTruncate, 0640);
+        if (!abierto) return false;
+        platform::FileHandle fd = *abierto;
+        const std::span<const std::uint8_t> cabecera(
+            reinterpret_cast<const std::uint8_t*>(MAGIC_WAL.data()), MAGIC_WAL.size());
+        if (!platform::write_all(fd, cabecera)) {
+            platform::close_file(fd);
             return false;
         }
-        ::fdatasync(fd);
+        (void)platform::sync_fd(fd);
         fd_ = fd;
         entradas_pendientes_ = 0;
         return true;

@@ -68,7 +68,9 @@ public:
 template <>
 struct VortexTraits<Moment> {
     static bool validar(const Moment& m) {
-        return m.cpuTemp() > -50.0 && m.cpuTemp() < 150.0 && m.memory().total_mb > 0;
+        const double temp = m.cpuTemp();
+        const bool temp_valida = (temp == 0.0) || (temp > -50.0 && temp < 150.0);
+        return temp_valida && m.memory().total_mb >= 0;
     }
 
     static std::vector<uint8_t> toBytes(const Moment& m) {

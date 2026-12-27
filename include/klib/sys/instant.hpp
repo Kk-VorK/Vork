@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../core/platform.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -103,9 +105,11 @@ public:
 
     // Puente directo desde el eje cronológico de VorCore (nanosegundos)
     [[nodiscard]] static Instant fromEpochNs(int64_t epoch_ns, std::string label = "") {
-        std::time_t t = static_cast<std::time_t>(epoch_ns / 1'000'000'000LL);
+        const std::time_t t = static_cast<std::time_t>(epoch_ns / 1'000'000'000LL);
         std::tm tm_buf{};
-        localtime_r(&t, &tm_buf); // Thread-safe POSIX
+        if (!platform::localtime_safe(t, tm_buf)) {
+            return Instant(0, 0, 0, 1, 1, 1970, std::move(label));
+        }
         return Instant(
             tm_buf.tm_sec,
             tm_buf.tm_min,

@@ -1,5 +1,5 @@
 // src/klib_http.cpp
-// Versión: v2.4.0 — Membrana Plasmática REST/JSON + Panel Web de Observabilidad
+// Versión: v2.5.0 — Membrana Plasmática REST/JSON + Panel Web de Observabilidad
 // C++23 puro (cero dependencias externas) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <arpa/inet.h>
@@ -1176,7 +1176,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"klib-http\",\"version\":\"2.4.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"klib-http\",\"version\":\"2.5.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats

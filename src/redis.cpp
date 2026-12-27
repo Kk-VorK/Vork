@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "klib/core/platform.hpp"
+#include "klib/fs/config.hpp"
 #include "klib/ipc/client.hpp"
 
 namespace {
@@ -67,18 +68,23 @@ std::string loadToken(const std::string& token_file) {
         return std::string(trim(env_tok));
     }
     if (token_file.empty()) return {};
-    std::ifstream ifs(token_file);
-    if (!ifs.is_open()) return {};
+    std::string loaded;
+    if (!klib::fs::ConfigFile::loadTextAuto(token_file, loaded, nullptr, nullptr)) return {};
+    std::istringstream ifs(loaded);
     std::string line;
+    std::string token;
     while (std::getline(ifs, line)) {
         line = std::string(trim(line));
         if (line.empty() || line[0] == '#') continue;
         if (line.rfind("KLIB_REDIS_TOKEN=", 0) == 0) {
-            return std::string(trim(std::string_view(line).substr(17)));
+            token = std::string(trim(std::string_view(line).substr(17)));
+        } else {
+            token = line;
         }
-        return line;
+        break;
     }
-    return {};
+    klib::security::secureZeroRAM(loaded.data(), loaded.size());
+    return token;
 }
 
 std::string toUpper(std::string_view sv) {

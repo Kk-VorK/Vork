@@ -1,6 +1,7 @@
 #include "klib/core/platform.hpp"
 #include "klib/db/vordb.hpp"
 #include "klib/db/wal.hpp"
+#include "klib/fs/config.hpp"
 #include "klib/fs/vault.hpp"
 #include "klib/ipc/protocol.hpp"
 
@@ -19,6 +20,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -220,14 +222,18 @@ public:
     }
 
     static std::optional<VaultAcl> load(const std::string& path) {
-        std::ifstream ifs(path);
-        if (!ifs.is_open()) {
-            std::cerr << "[klibd] Could not open --acl-file: " << path << "\n";
+        std::string source;
+        std::string load_error;
+        if (!klib::fs::ConfigFile::loadTextAuto(path, source, nullptr, &load_error)) {
+            std::cerr << "[klibd] Could not open --acl-file: " << path;
+            if (!load_error.empty()) std::cerr << " (" << load_error << ")";
+            std::cerr << "\n";
             return std::nullopt;
         }
 
         VaultAcl acl;
         acl.active_ = true;
+        std::istringstream ifs(source);
         std::string line;
         std::size_t line_number = 0;
         while (std::getline(ifs, line)) {
@@ -290,6 +296,7 @@ public:
                           << " -> no valid entries for identity " << subject << "\n";
             }
         }
+        security::secureZeroRAM(source.data(), source.size());
         return acl;
     }
 

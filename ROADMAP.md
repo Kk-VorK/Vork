@@ -50,32 +50,43 @@
 ### `v2.5.0` — Layer 3 Completed, Python SDK, Bindings, CTest and Hardening
 - **Python SDK (`sdk/python/klib_client.py`, `klib_store.py`):** HTTP client and high-level layer with no external dependencies, with exact binary serialization of raw date/time fields in `Moment`; installed as package `klib_sdk`.
 - **Native `pybind11` Bindings:** `klib.so` module (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) with GIL release in `VorDB` operations.
-- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites total).
+- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0).
 - **IPC/HTTP/Redis Hardening:**
   * `klibd`: optional granular per-UID ACL (`--acl-file`, format `UID = vault:rw|ro`, using `SO_PEERCRED`), no UID prefixes in `.k`/`.w` files, 15 s timeouts, 128-client limit and orderly shutdown.
   * `klib-http`: minimal login shell on `/` and `/ui` without leaking routes or version, panel and `/v1/*` protected by `Bearer`/session cookie, CSP and hardening headers, query limits (`limit=100` default, maximum `1000`), 15 s deadline, 1 MiB body and 64 KiB headers.
   * `klib-redis`: optional authentication (`AUTH`, `--token-file`, `KLIB_REDIS_TOKEN` with minimum 32 characters), RESP limits (1024 args, 1 MiB bulk, 8 KiB line), 15 s timeouts, maximum 128 clients and listings capped at 1000 elements.
 - **Version Unification:** `2.5.0` aligned across `CMakeLists.txt`, `src/http.cpp`, `README.md` and `ROADMAP.md`.
 
-### `v2.5.1` — English API Migration and Documentation Update *(Current)*
+### `v2.5.1` — English API Migration and Documentation Update
 - **Complete Source Translation:** Identifiers, comments, logs, tests, Python bindings, SDK and documentation migrated from Spanish to English, preserving on-disk and network compatibility (`VORDB001`, `VORDB002`, `VORWAL01`, `KIPC0001`, `HEADER_SIZE = 16`, protocol byte values).
 - **English Public Names:** `VorData`, `VorCompatible`, `VorTraits`, `VorCell`, `Timeline`/`TimeNode`, `MemoryTelemetry`, `MemoryLockStatus`, `VaultManager`, `packDB`/`unpackDB`, WAL `replay`/`truncate`, `isValidVaultName`/`isValidTableName`/`isValidKey`, `BufferWriter::writeCell`/`extract`, and `OpCode` identifiers `LAST_N`/`PURGE_TTL`/`TELEMETRY` (same byte values).
 - **English Telemetry and SDK:** `/v1/stats` JSON keys and Python SDK dataclasses now use `page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations` and `active_vaults`.
 - **Documentation and Versioning:** `CMakeLists.txt`, `src/http.cpp` (`/v1/health`), `README.md` and `ROADMAP.md` aligned to `2.5.1`; documentation reflects the 8 CTest suites including `platform`.
 
+### `v2.6.0` — Cold Inspection and Sealed Binary Configuration (`.x`) *(Current)*
+- **Read-Only Cold Inspector (`include/klib/fs/inspector.hpp`):** Parses `.k` (`VORDB001`/`VORDB002`) and `.w` (`VORWAL01`) files without opening `klibd` or modifying the file; verifies header, FNV-1a payload/frame checksums, structural schema, record counts, trailing bytes/truncation, per-table metrics, WAL operation counts and tables.
+- **`k-cli inspect`:** BusyBox-compatible `k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]` with human-readable or JSON output and exit code `0` only for healthy files (`1` for corruption, truncation or unknown format).
+- **Sealed `.x` Format (`VORCFG01`, `include/klib/fs/config.hpp`):** 32-byte header (`VORCFG01` magic, version, flags, payload length, 64-bit seed, FNV-1a plaintext checksum) with XOR-stream sealing routed through `VorData` validation; written atomically with `0600` permissions and fails closed on corruption, invalid flags/version or malformed payload.
+- **`k-cli config` Management:** `k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]` and `k-config show <file.x>` for validated display of sealed content.
+- **Sealed ACL and Token Files in Bridges/Daemon:** `klibd --acl-file`, `klib-http --token-file` and `klib-redis --token-file` accept either plain-text files or sealed `.x` artifacts via magic auto-detection; a corrupted sealed file aborts startup instead of falling back.
+- **CTest Suite Expanded to 10 Suites:** Added `config` and `inspector` suites (unit, CLI and BusyBox invocations), extended `ipc` integration tests with cold inspection, and `security` tests for sealed ACL/token files and fail-closed startup.
+
 ---
 
 ## Upcoming Stages
-
-### `v2.6.0` — Cold Inspection and Sealed Binary Configuration (`.x`)
-- **`k-inspect` (`k-cli` subcommand / lightweight TUI viewer):** Read-only cold inspection of `.k` (`VORDB002`) and `.w` (`VORWAL01`) files without starting or interfering with `klibd`; FNV-1a checksum verification, per-table metrics and safe content export.
-- **Binary `.x` Format (`VORCFG01`):** Reuses `VorData` and FNV-1a to replace plain-text configuration and ACLs with sealed, integrity-protected artifacts.
-- **`k-cli config` Management (`compile` / `show`):** Administration of `.x` artifacts (compilation from source and display/validation of sealed content).
 
 ### `v2.7.0` — Overlay Vaults
 - **Layered Views:** Evolution of `--acl-file` / `.x` configuration to mount layered vaults (`base:ro` + `upper:rw`, *union mount* style).
 - **Isolation for Untrusted Processes/AI Agents:** Read base vaults without modifying them and write to an independent upper layer with tombstone support for logical deletions.
 - **Controlled Promotion (`MERGE_OVERLAY`):** Administrative command to validate and promote changes from the upper layer into the base vault.
+
+### `v2.8.0` — Docker Integration and Migration Tools
+- **Containerized Deployment:** Official `klibd`, `klib-http` and `klib-redis` container images with persistent `/var/lib/klibd` volumes, Docker Compose integration and socket/network configuration.
+- **Migration and Import Tools:** Utilities to migrate legacy/plain-text configuration and ACLs to sealed `.x` artifacts, import existing vault data into `VORDB002`, and verify backups before cutover.
+
+### `v2.9.0` — `KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` Binary Routing
+- **Compact Opcode Layout:** `KIPC0002` header/opcode based on a `3×3-bit` `[Domain|Verb|Mode]` matrix, mapping every IPC operation to a domain, verb and mode (`9` values each).
+- **$O(1)$ Dispatch:** Constant-time routing table lookup in `klibd` and `VorClient` by extracting the three bit fields, with compatibility/migration strategy for `KIPC0001`.
 
 ### `v3.0.0+` — Distributed Exterior
 - **Encrypted Inter-Node Transport (`klib/net`) and Clustering:** Replication and transmission of encrypted `VORDB002` binary blocks between nodes, with native TLS or encrypted tunnels for secure remote exposure.

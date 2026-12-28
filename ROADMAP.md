@@ -2,7 +2,7 @@
 
 > **Three-Layer Cellular Architecture:**
 > * **Layer 1 — Nucleus / DNA (`core/`, `math/`, `sys/`, `db/`, `fs/`):** Processing validated at Customs, XOR obfuscation in RAM, POSIX memory locking (`mlock` / `MADV_DONTDUMP`), ordered tables and WAL durability (`.w`).
-> * **Layer 2 — Nuclear Membrane (`ipc/`, `klibd`, `k-cli`):** Binary IPC pore (`KIPC0001`) over a *Unix Domain Socket* with `0660` permissions (namespace shared by the socket group) and optional granular per-`UID` control via `--acl-file` and `SO_PEERCRED`; BusyBox-style console management (`k-*`).
+> * **Layer 2 — Nuclear Membrane (`ipc/`, `klibd`, `k-cli`):** Binary IPC pore (`KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` routing with `KIPC0001` ingress compatibility) over a *Unix Domain Socket* with `0660` permissions (namespace shared by the socket group) and optional granular per-`UID` control via `--acl-file` and `SO_PEERCRED`; BusyBox-style console management (`k-*`).
 > * **Layer 3 — Plasma Membrane (`klib-redis`, `klib-http`, `sdk/python/`, `pybind11` bindings):** Adapters to standard external protocols (`RESP/Redis`, `HTTP/REST`), hardened web panel, `klib_sdk` Python SDK and native `klib.so` module.
 
 ---
@@ -50,7 +50,7 @@
 ### `v2.5.0` — Layer 3 Completed, Python SDK, Bindings, CTest and Hardening
 - **Python SDK (`sdk/python/klib_client.py`, `klib_store.py`):** HTTP client and high-level layer with no external dependencies, with exact binary serialization of raw date/time fields in `Moment`; installed as package `klib_sdk`.
 - **Native `pybind11` Bindings:** `klib.so` module (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) with GIL release in `VorDB` operations.
-- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0, 11 at v2.7.0 and 12 at v2.8.0).
+- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0, 11 at v2.7.0, 12 at v2.8.0 and 13 at v2.9.0).
 - **IPC/HTTP/Redis Hardening:**
   * `klibd`: optional granular per-UID ACL (`--acl-file`, format `UID = vault:rw|ro`, using `SO_PEERCRED`), no UID prefixes in `.k`/`.w` files, 15 s timeouts, 128-client limit and orderly shutdown.
   * `klib-http`: minimal login shell on `/` and `/ui` without leaking routes or version, panel and `/v1/*` protected by `Bearer`/session cookie, CSP and hardening headers, query limits (`limit=100` default, maximum `1000`), 15 s deadline, 1 MiB body and 64 KiB headers.
@@ -85,13 +85,19 @@
 - **Data Migration Tool (`sdk/python/klib_migrate.py`):** Standalone zero-dependency tool using `klib_sdk`/HTTP for JSON and NDJSON vault snapshot export/import with typed value encoding and pagination, plus a minimal stdlib RESP2 client (`SCAN`/`TYPE`/`GET`/`PTTL`) to import live Redis string keys into a klib vault/table with `__ttl__:<key>` TTL preservation. Integrated into installed package `klib_sdk`.
 - **CTest Suite Expanded to 12 Suites:** Added `klib_migrate` integration tests covering JSON/NDJSON round-trips through `klibd` + `klib-http` and mock RESP2 server import with TTL and binary values.
 
+### `v2.9.0` — `KIPC0002` 3×3-Bit Binary Routing Protocol
+- **9-bit Orthogonal `RouteCode` (`include/klib/ipc/protocol.hpp`):** `uint16_t` packs `[Domain|Verb|Mode]` into bits `[8:0]` (each 3 bits: `System/KV/Table/TTL/Batch/Overlay/Config/Admin`, `Read/Write/Delete/List/Scan/Merge/Stats/Control`, `Auto/Int64/Double/Bool/String/R3/Moment/Bytes`); upper 7 bits reserved for protocol flags. Constexpr helpers (`encodeRoute`, `decodeRoute`, `isMutatingVerb`, `RouteCode::fromOpCode`, `RouteCode::toOpCode`, `RouteCode::isWrite`) and a 256-entry / 512-byte constexpr `LEGACY_OPCODE_ROUTES` lookup table translate every `KIPC0001` opcode to the same route.
+- **`KIPC0002` 16-byte Header and `KIPC0001` Compatibility:** version `0x02` packs the 16-bit route at header bytes `5..6` while preserving `payload_len` at offset `8` and `sequence_id` at offset `12`; `KIPC0001` (`version = 0x01`) is accepted at ingress via the lookup table and receives v1-shaped responses, while v2 clients receive response status routes in the reserved `Admin/Control` subspace.
+- **$O(1)$ Dispatch Matrix and Bitmask ACL (`src/klibd.cpp`):** replaced the monolithic opcode switch with an `8×8` `dispatch_table[domain][verb]` handler matrix (mode-parameterized handlers for KV read/scan variants); `VaultAcl::Permission` is now a read/write bitmask checked through `RouteCode::isWrite()` (`Write`/`Delete`/`Merge`). `VorClient` and `k-cli` resolve CLI commands directly to `RouteCode` before touching the Unix socket.
+- **CTest Suite Expanded to 13 Suites:** Added `routing` (`tests/test_routing.cpp`) covering all 3×3 bit round-trips, `KIPC0002` wire frames, legacy `KIPC0001` translation and responses, dispatch coverage for every mapped operation and bitmask ACL enforcement for read-only vaults.
+
 ---
 
 ## Upcoming Stages
 
-### `v2.9.0` — `KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` Binary Routing
-- **Compact Opcode Layout:** `KIPC0002` header/opcode based on a `3×3-bit` `[Domain|Verb|Mode]` matrix, mapping every IPC operation to a domain, verb and mode (`9` values each).
-- **$O(1)$ Dispatch:** Constant-time routing table lookup in `klibd` and `VorClient` by extracting the three bit fields, with compatibility/migration strategy for `KIPC0001`.
+### `v2.10.0` — Vorak Rebrand + MIT License
+- **Vorak Rebrand:** Rename the project identity and user-facing artifacts from `klib` to **Vorak** while preserving binary wire/on-disk compatibility.
+- **MIT License:** Adopt and document the MIT License for the repository and distributions.
 
 ### `v3.0.0+` — Distributed Exterior
 - **Encrypted Inter-Node Transport (`klib/net`) and Clustering:** Replication and transmission of encrypted `VORDB002` binary blocks between nodes, with native TLS or encrypted tunnels for secure remote exposure.

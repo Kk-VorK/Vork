@@ -116,6 +116,8 @@ add_executable(klib_tests
     tests/test_vordb.cpp
     tests/test_wal.cpp
     tests/test_vault.cpp
+    tests/test_config.cpp
+    tests/test_inspector.cpp
     tests/test_integration.cpp
     tests/test_security.cpp
     tests/test_platform.cpp
@@ -131,6 +133,8 @@ add_test(NAME klib_vor      COMMAND klib_tests vor)
 add_test(NAME klib_vordb    COMMAND klib_tests vordb)
 add_test(NAME klib_wal      COMMAND klib_tests wal)
 add_test(NAME klib_vault    COMMAND klib_tests vault)
+add_test(NAME klib_config   COMMAND klib_tests config)
+add_test(NAME klib_inspector COMMAND klib_tests inspector)
 add_test(NAME klib_ipc      COMMAND klib_tests ipc)
 add_test(NAME klib_http     COMMAND klib_tests http)
 add_test(NAME klib_security COMMAND klib_tests security)

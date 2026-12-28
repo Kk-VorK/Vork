@@ -4,6 +4,7 @@
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
+#include "klib/fs/config.hpp"
 #include "klib/ipc/client.hpp"
 #include "klib/ipc/protocol.hpp"
 
@@ -311,6 +312,134 @@ KLIB_TEST("security/acl_uid_rw_ro_and_clean_names") {
         CHECK(!client.get("t", "k", cell));
     }
     env.daemon.stop();
+}
+
+KLIB_TEST("security/sealed_acl_and_token_files") {
+    SecurityEnv env("sec_sealed");
+    env.daemon = env.startDaemon();
+    REQUIRE(env.daemon.pid > 0);
+
+    {
+        VorClient client("permitted", env.socket.string());
+        REQUIRE(client.put("t", "k", std::string("v")));
+        REQUIRE(client.saveNow());
+    }
+    {
+        VorClient client("readonly", env.socket.string());
+        REQUIRE(client.put("t", "k", std::string("seed")));
+        REQUIRE(client.saveNow());
+    }
+    env.daemon.stop();
+
+    const std::string uid = std::to_string(::getuid());
+    fs::ConfigDocument acl_doc;
+    acl_doc.kind = fs::ConfigKind::Acl;
+    acl_doc.text = "# sealed ACL\n" + uid + " = permitted:rw, readonly:ro\n";
+    const auto acl_file = env.tmp("acl.x");
+    REQUIRE(fs::ConfigFile::writeFile(acl_file, acl_doc));
+
+    env.daemon = env.startDaemon({"--acl-file", acl_file.string()});
+    REQUIRE(env.daemon.pid > 0);
+    {
+        VorClient client("permitted", env.socket.string());
+        VorCell cell;
+        REQUIRE(client.get("t", "k", cell));
+        CHECK(std::get<std::string>(cell) == "v");
+        CHECK(client.put("t", "k2", std::string("new")));
+    }
+    {
+        VorClient client("readonly", env.socket.string());
+        VorCell cell;
+        REQUIRE(client.get("t", "k", cell));
+        CHECK(std::get<std::string>(cell) == "seed");
+        CHECK(!client.put("t", "k", std::string("modified")));
+    }
+    {
+        VorClient client("denied", env.socket.string());
+        VorCell cell;
+        CHECK(!client.get("t", "k", cell));
+    }
+    env.daemon.stop();
+
+    // Restart for the HTTP/Redis bridge checks (HTTP health needs the daemon).
+    env.daemon = env.startDaemon({"--acl-file", acl_file.string()});
+    REQUIRE(env.daemon.pid > 0);
+
+    // Sealed HTTP token file (env cleared so --token-file is the only source)
+    const std::string http_token(40, 'x');
+    fs::ConfigDocument http_doc;
+    http_doc.kind = fs::ConfigKind::Token;
+    http_doc.text = "KLIB_HTTP_TOKEN=" + http_token + "\n";
+    const auto http_token_file = env.tmp("http.x");
+    REQUIRE(fs::ConfigFile::writeFile(http_token_file, http_doc));
+
+    const uint16_t http_port = klib::tests::freePort();
+    REQUIRE(http_port != 0);
+    auto http = Process::launch({KLIB_BIN_KHTTP,
+                                 "--host", "127.0.0.1",
+                                 "--port", std::to_string(http_port),
+                                 "--socket", env.socket.string(),
+                                 "--token-file", http_token_file.string()},
+                                {"KLIB_HTTP_TOKEN="}, env.tmp("klib-http.log").string());
+    REQUIRE(klib::tests::waitForPort(http_port, 4000));
+    CHECK(httpRequest(http_port, "GET", "/v1/health").status == 401);
+    auto res = httpRequest(http_port, "GET", "/v1/health", {bearer(http_token)});
+    CHECK(res.status == 200);
+    CHECK(res.body.find("\"ok\":true") != std::string::npos);
+    http.stop();
+
+    // Sealed Redis token file (env cleared so --token-file is the only source)
+    const std::string redis_token(40, 'y');
+    fs::ConfigDocument redis_doc;
+    redis_doc.kind = fs::ConfigKind::Token;
+    redis_doc.text = "KLIB_REDIS_TOKEN=" + redis_token + "\n";
+    const auto redis_token_file = env.tmp("redis.x");
+    REQUIRE(fs::ConfigFile::writeFile(redis_token_file, redis_doc));
+
+    const uint16_t redis_port = klib::tests::freePort();
+    REQUIRE(redis_port != 0);
+    auto redis = Process::launch({KLIB_BIN_KREDIS,
+                                  "--host", "127.0.0.1",
+                                  "--port", std::to_string(redis_port),
+                                  "--socket", env.socket.string(),
+                                  "--vault", "sealed_sec",
+                                  "--token-file", redis_token_file.string()},
+                                 {"KLIB_REDIS_TOKEN="}, env.tmp("klib-redis.log").string());
+    REQUIRE(klib::tests::waitForPort(redis_port, 4000));
+    {
+        RawSocket s;
+        REQUIRE(s.connectTcp(redis_port));
+        auto frame = [](std::initializer_list<std::string_view> args) {
+            std::string out = "*" + std::to_string(args.size()) + "\r\n";
+            for (auto a : args) {
+                out += "$" + std::to_string(a.size()) + "\r\n" + std::string(a) + "\r\n";
+            }
+            return out;
+        };
+        REQUIRE(s.send(frame({"AUTH", redis_token})));
+        CHECK(s.receive().starts_with("+OK"));
+    }
+    redis.stop();
+
+    // Corrupted sealed token fails closed: klib-http refuses to start.
+    std::vector<uint8_t> bad_bytes;
+    REQUIRE(fs::ConfigFile::seal(http_doc, bad_bytes));
+    bad_bytes.back() ^= 0xFF;
+    const auto bad_token_file = env.tmp("bad.x");
+    {
+        std::ofstream out(bad_token_file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bad_bytes.data()),
+                  static_cast<std::streamsize>(bad_bytes.size()));
+    }
+    const uint16_t bad_port = klib::tests::freePort();
+    REQUIRE(bad_port != 0);
+    auto bad_http = Process::launch({KLIB_BIN_KHTTP,
+                                     "--host", "127.0.0.1",
+                                     "--port", std::to_string(bad_port),
+                                     "--socket", env.socket.string(),
+                                     "--token-file", bad_token_file.string()},
+                                    {"KLIB_HTTP_TOKEN="}, env.tmp("klib-http-bad.log").string());
+    CHECK(bad_http.wait(3000) == 1);
 }
 
 KLIB_TEST("security/http_panel_login_and_headers") {

@@ -50,7 +50,7 @@
 ### `v2.5.0` — Layer 3 Completed, Python SDK, Bindings, CTest and Hardening
 - **Python SDK (`sdk/python/klib_client.py`, `klib_store.py`):** HTTP client and high-level layer with no external dependencies, with exact binary serialization of raw date/time fields in `Moment`; installed as package `klib_sdk`.
 - **Native `pybind11` Bindings:** `klib.so` module (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) with GIL release in `VorDB` operations.
-- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0 and 11 at v2.7.0).
+- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0, 11 at v2.7.0 and 12 at v2.8.0).
 - **IPC/HTTP/Redis Hardening:**
   * `klibd`: optional granular per-UID ACL (`--acl-file`, format `UID = vault:rw|ro`, using `SO_PEERCRED`), no UID prefixes in `.k`/`.w` files, 15 s timeouts, 128-client limit and orderly shutdown.
   * `klib-http`: minimal login shell on `/` and `/ui` without leaking routes or version, panel and `/v1/*` protected by `Bearer`/session cookie, CSP and hardening headers, query limits (`limit=100` default, maximum `1000`), 15 s deadline, 1 MiB body and 64 KiB headers.
@@ -71,7 +71,7 @@
 - **Sealed ACL and Token Files in Bridges/Daemon:** `klibd --acl-file`, `klib-http --token-file` and `klib-redis --token-file` accept either plain-text files or sealed `.x` artifacts via magic auto-detection; a corrupted sealed file aborts startup instead of falling back.
 - **CTest Suite Expanded to 10 Suites:** Added `config` and `inspector` suites (unit, CLI and BusyBox invocations), extended `ipc` integration tests with cold inspection, and `security` tests for sealed ACL/token files and fail-closed startup.
 
-### `v2.7.0` — Overlay Vaults *(Current)*
+### `v2.7.0` — Overlay Vaults
 - **Layered Views (`OverlayDB`, `include/klib/db/overlay.hpp`):** Composes a read-only `base` `VorDB` with a writable `upper` `VorDB`; reads resolve `upper` active record → `upper` key tombstone (not found, no fallback) → `base` active record. Tables/keys support `Merged`, `Detached` and `Deleted` states, and scans/keys/size/lastN merge visible entries deterministically.
 - **Upper-Only Mutations and Isolation:** `Put`, `Erase`, `DropTable`, `CreateTable`, `Clear` and purge operations write strictly to `upper`; base keys/tables remain untouched and deletions record key/table tombstones. Base `.k` is loaded read-only (optional base `.w` is replayed in memory only) and never saved; base/upper names are reserved while mounted.
 - **On-Disk Compatibility (`VORDB003`, `VORWAL01`):** Plain vaults keep emitting `VORDB002`. Overlay snapshots with tombstones or non-`Merged` table modes use `VORDB003` (24-byte header, same checksum/XOR envelope, per-table mode/record/tombstone sections). `VORWAL01` keeps `PUT`/`ERASE`/`DROP_TABLE`/`CLEAR` byte values and appends `TOMBSTONE_KEY` (`0x05`), `TOMBSTONE_TABLE` (`0x06`), `CREATE_TABLE` (`0x07`) and `CLEAR_OVERLAY` (`0x08`). Cold inspector understands `VORDB003` and the new WAL operations.
@@ -79,13 +79,15 @@
 - **Controlled Promotion (`MERGE_OVERLAY`):** Materializes a clean standalone `VorDB` (no tombstones/table modes, timestamps preserved, output `VORDB002`) under the per-vault lock. Default/empty or `upper` target atomically writes `<upper>.k`, truncates `<upper>.w` and detaches the view; `base` target promotes atomically into `<base>.k`, clears upper and keeps the overlay mounted; any other unused name writes a standalone snapshot without disturbing the mount.
 - **CTest Suite Expanded to 11 Suites:** Added `overlay` covering layered reads/shadowing, key/table tombstones, clear/detach semantics, `VORDB003`/WAL roundtrips, daemon persistence across restart, base read-only verification, all merge targets, IPC/`VorClient`, CLI and HTTP routes.
 
+### `v2.8.0` — Container Deployment, Zero-Copy Ingestion and Migration Tools
+- **Zero-Copy Binary Ingestion (`VorData::ingestBinary`):** Added `std::span<const uint8_t>` ingestion and a span-based FNV-1a checksum overload; binary payloads are written directly into the reusable encrypted buffer without an intermediate `std::vector` copy. `VorDB` schema loading and Python bindings ingest borrowed byte ranges directly, eliminating GCC 14 `-Wfree-nonheap-object` warnings and reducing allocations.
+- **Container & Cloud-Native Deployment (`deploy/`):** Multi-stage `deploy/docker/Dockerfile` producing a lean non-root OCI image compatible with `linux/amd64` and `linux/arm64` (native tuning disabled), with `/var/lib/klibd` and `/run/klibd` volumes and an authenticated native `HEALTHCHECK` against `/v1/health`. `deploy/docker/docker-compose.yml` orchestrates `klibd`, `klib-http` and `klib-redis` on an internal network with persistent volumes and optional sealed `.x` config mounts (`acl.x`, `http.token.x`, `redis.token.x`). `deploy/k8s/statefulset.yaml` provides a single-replica StatefulSet with PVC, Service, non-root/read-only security contexts and liveness/readiness probes.
+- **Data Migration Tool (`sdk/python/klib_migrate.py`):** Standalone zero-dependency tool using `klib_sdk`/HTTP for JSON and NDJSON vault snapshot export/import with typed value encoding and pagination, plus a minimal stdlib RESP2 client (`SCAN`/`TYPE`/`GET`/`PTTL`) to import live Redis string keys into a klib vault/table with `__ttl__:<key>` TTL preservation. Integrated into installed package `klib_sdk`.
+- **CTest Suite Expanded to 12 Suites:** Added `klib_migrate` integration tests covering JSON/NDJSON round-trips through `klibd` + `klib-http` and mock RESP2 server import with TTL and binary values.
+
 ---
 
 ## Upcoming Stages
-
-### `v2.8.0` — Docker Integration and Migration Tools
-- **Containerized Deployment:** Official `klibd`, `klib-http` and `klib-redis` container images with persistent `/var/lib/klibd` volumes, Docker Compose integration and socket/network configuration.
-- **Migration and Import Tools:** Utilities to migrate legacy/plain-text configuration and ACLs to sealed `.x` artifacts, import existing vault data into `VORDB002`, and verify backups before cutover.
 
 ### `v2.9.0` — `KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` Binary Routing
 - **Compact Opcode Layout:** `KIPC0002` header/opcode based on a `3×3-bit` `[Domain|Verb|Mode]` matrix, mapping every IPC operation to a domain, verb and mode (`9` values each).

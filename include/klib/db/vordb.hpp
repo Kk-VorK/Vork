@@ -18,6 +18,7 @@
 #include <random>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -205,7 +206,7 @@ private:
             std::memcpy(&blen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
             if (ptr + blen > end) return false;
 
-            std::vector<uint8_t> sealed_blob(ptr, ptr + blen);
+            const std::span<const uint8_t> sealed_blob(ptr, blen);
             ptr += blen;
 
             uint32_t node_ts = default_table.timeline.record();
@@ -257,7 +258,7 @@ private:
                 std::memcpy(&blen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
                 if (ptr + blen > end) return false;
 
-                std::vector<uint8_t> sealed_blob(ptr, ptr + blen);
+                const std::span<const uint8_t> sealed_blob(ptr, blen);
                 ptr += blen;
 
                 uint32_t node_ts = table.timeline.record(ts_ns);
@@ -311,7 +312,7 @@ private:
                 std::memcpy(&blen, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
                 if (ptr + blen > end) return false;
 
-                std::vector<uint8_t> sealed_blob(ptr, ptr + blen);
+                const std::span<const uint8_t> sealed_blob(ptr, blen);
                 ptr += blen;
 
                 uint32_t node_ts = table.timeline.record(ts_ns);

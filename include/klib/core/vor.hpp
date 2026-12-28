@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -77,13 +78,17 @@ namespace security {
     }
 
     // 64-bit FNV-1a hash for integrity at Customs
-    inline uint64_t computeIntegrity(const std::vector<uint8_t>& buffer) noexcept {
+    inline uint64_t computeIntegrity(std::span<const uint8_t> buffer) noexcept {
         uint64_t hash = 14695981039346656037ULL;
         for (uint8_t b : buffer) {
             hash ^= static_cast<uint64_t>(b);
             hash *= 1099511628211ULL;
         }
         return hash;
+    }
+
+    inline uint64_t computeIntegrity(const std::vector<uint8_t>& buffer) noexcept {
+        return computeIntegrity(std::span<const uint8_t>(buffer));
     }
 
 } // namespace security
@@ -104,6 +109,23 @@ private:
     // Activity log for the 3x3 macro-board (9 cells: 0-3 Input, 4 Core, 5-8 Output)
     std::array<uint64_t, 9> board_telemetry_{};
 
+    // Unlock and wipe the previous encrypted payload before overwriting
+    void releasePayloadStorage() noexcept {
+        if (!encrypted_payload_.empty()) {
+            security::secureZeroRAM(encrypted_payload_.data(), encrypted_payload_.size());
+            security::unlockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size(), payload_lock_);
+            payload_lock_ = {};
+        }
+    }
+
+    bool commitEncryptedPayload() noexcept {
+        // Page locking in Linux kernel (MADV_DONTDUMP + mlock with graceful degradation)
+        payload_lock_ = security::lockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size());
+        valid_ = true;
+        board_telemetry_[4]++; // Center cell (1,1): Active core
+        return true;
+    }
+
     // Internal transition to Customs (Formatter + Value) - Optimized C++23 (Zero-Copy)
     bool processBytesAtCustoms(std::vector<uint8_t>&& raw) {
         current_node_ = BipyramidNode::Customs;
@@ -114,25 +136,35 @@ private:
         }
 
         // 1. Compute integrity signature before encryption
-        integrity_checksum_ = security::computeIntegrity(raw);
+        integrity_checksum_ = security::computeIntegrity(std::span<const uint8_t>(raw));
 
         // 2. Unlock and wipe RAM before overwriting
-        if (!encrypted_payload_.empty()) {
-            security::secureZeroRAM(encrypted_payload_.data(), encrypted_payload_.size());
-            security::unlockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size(), payload_lock_);
-            payload_lock_ = {};
-        }
+        releasePayloadStorage();
 
         session_key_ = security::generateSessionKey();
         security::applyXORStream(raw, session_key_);
 
         encrypted_payload_ = std::move(raw);
-        // 3. Page locking in Linux kernel (MADV_DONTDUMP + mlock with graceful degradation)
-        payload_lock_ = security::lockMemoryRegion(encrypted_payload_.data(), encrypted_payload_.size());
+        return commitEncryptedPayload();
+    }
 
-        valid_ = true;
-        board_telemetry_[4]++; // Center cell (1,1): Active core
-        return true;
+    // Zero-copy ingestion from a borrowed byte range (single storage write, no temporary vector)
+    bool processBytesAtCustoms(std::span<const uint8_t> raw) {
+        current_node_ = BipyramidNode::Customs;
+
+        if (raw.empty()) {
+            clearCore();
+            return false;
+        }
+
+        integrity_checksum_ = security::computeIntegrity(raw);
+        releasePayloadStorage();
+
+        // Reuses existing capacity when possible; allocates at most one encrypted buffer
+        encrypted_payload_.assign(raw.begin(), raw.end());
+        session_key_ = security::generateSessionKey();
+        security::applyXORStream(encrypted_payload_, session_key_);
+        return commitEncryptedPayload();
     }
 
     bool processAtCustoms(const T& candidate) {
@@ -144,10 +176,9 @@ private:
             return false;
         }
 
-        // 2. Serialization to bytes through the contract (avoiding a copy if already vector<uint8_t>)
+        // 2. Serialization to bytes through the contract (avoiding an extra copy for vector<uint8_t>)
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-            std::vector<uint8_t> copy = candidate;
-            return processBytesAtCustoms(std::move(copy));
+            return processBytesAtCustoms(std::span<const uint8_t>(candidate));
         } else {
             return processBytesAtCustoms(VorTraits<T>::toBytes(candidate));
         }
@@ -236,20 +267,33 @@ public:
         return processAtCustoms(datum);
     }
 
-    // Direct ingestion from a binary stream (IngestBinary / PythonIn port)
-    bool ingestBinary(const std::vector<uint8_t>& bytes,
+    // Direct ingestion from a borrowed binary range (IngestBinary / PythonIn port)
+    bool ingestBinary(std::span<const uint8_t> bytes,
                       InputPort port = InputPort::IngestBinary) {
         current_node_ = BipyramidNode::Setter;
         board_telemetry_[static_cast<std::size_t>(port)]++;
 
         if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
-            if (!VorTraits<T>::validate(bytes)) {
+            if (!VorTraits<T>::validateBytes(bytes)) {
                 clearCore();
                 return false;
             }
-            std::vector<uint8_t> copy = bytes;
-            return processBytesAtCustoms(std::move(copy));
+            return processBytesAtCustoms(bytes);
         } else {
+            std::vector<uint8_t> owned(bytes.begin(), bytes.end());
+            T candidate = VorTraits<T>::fromBytes(owned);
+            return processAtCustoms(candidate);
+        }
+    }
+
+    // Source-compatible vector overload; binary payloads use the zero-copy span path
+    bool ingestBinary(const std::vector<uint8_t>& bytes,
+                      InputPort port = InputPort::IngestBinary) {
+        if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+            return ingestBinary(std::span<const uint8_t>(bytes), port);
+        } else {
+            current_node_ = BipyramidNode::Setter;
+            board_telemetry_[static_cast<std::size_t>(port)]++;
             T candidate = VorTraits<T>::fromBytes(bytes);
             return processAtCustoms(candidate);
         }

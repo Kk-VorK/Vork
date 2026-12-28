@@ -3,6 +3,7 @@
 #include <concepts>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -62,6 +63,10 @@ struct VorTraits<std::string> {
 template <>
 struct VorTraits<std::vector<uint8_t>> {
     static bool validate(const std::vector<uint8_t>& blob) {
+        return !blob.empty() && blob.size() <= 64 * 1024 * 1024; // Max 64 MB
+    }
+
+    static bool validateBytes(std::span<const uint8_t> blob) {
         return !blob.empty() && blob.size() <= 64 * 1024 * 1024; // Max 64 MB
     }
 

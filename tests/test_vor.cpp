@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -111,4 +112,32 @@ KLIB_TEST("vor/typed_traits_and_ports") {
     const auto tel = security::getMemoryTelemetry();
     CHECK(tel.page_size_bytes > 0);
     CHECK(tel.posix_support_active);
+}
+
+KLIB_TEST("vor/ingest_binary_span_and_compatibility") {
+    const std::array<uint8_t, 4> raw{'k', 'l', 'i', 'b'};
+
+    VorData<std::vector<uint8_t>> from_span;
+    REQUIRE(from_span.ingestBinary(std::span<const uint8_t>(raw), InputPort::IngestBinary));
+    CHECK(from_span.isValid());
+    CHECK(from_span.boardTelemetry()[static_cast<std::size_t>(InputPort::IngestBinary)] == 1);
+    std::vector<uint8_t> output;
+    REQUIRE(from_span.getter(output));
+    CHECK(output == std::vector<uint8_t>(raw.begin(), raw.end()));
+
+    // Vector overload remains source-compatible and must replace the prior payload
+    VorData<std::vector<uint8_t>> from_vector;
+    REQUIRE(from_vector.ingestBinary(std::vector<uint8_t>{1, 2, 3}));
+    REQUIRE(from_vector.ingestBinary(std::vector<uint8_t>{4, 5, 6, 7}));
+    REQUIRE(from_vector.getter(output));
+    CHECK(output == (std::vector<uint8_t>{4, 5, 6, 7}));
+
+    // Empty span is rejected by Customs and nulls the core
+    CHECK(!from_vector.ingestBinary(std::span<const uint8_t>{}));
+    CHECK(!from_vector.isValid());
+    CHECK(from_vector.currentNode() == BipyramidNode::Nuller);
+
+    // Span checksum matches the vector overload
+    CHECK(security::computeIntegrity(std::span<const uint8_t>(raw)) ==
+          security::computeIntegrity(std::vector<uint8_t>(raw.begin(), raw.end())));
 }

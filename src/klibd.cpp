@@ -1,4 +1,5 @@
 #include "klib/core/platform.hpp"
+#include "klib/db/overlay.hpp"
 #include "klib/db/vordb.hpp"
 #include "klib/db/wal.hpp"
 #include "klib/fs/config.hpp"
@@ -43,13 +44,43 @@ void signalHandler() noexcept {
     g_running.store(false, std::memory_order_release);
 }
 
+struct OverlayStatus {
+    bool mounted{false};
+    std::string view;
+    std::string upper;
+    std::string base;
+};
+
 struct ManagedVault {
-    VorDB db;
+    VorDB db; // standalone vault or overlay upper layer
+    std::shared_ptr<VorDB> base;
+    std::unique_ptr<OverlayDB> overlay;
     db::WriteAheadLog wal;
     fs_std::path file_path;
     fs_std::path wal_path;
+    std::string view_name;
+    std::string upper_name;
+    std::string base_name;
+    std::mutex op_mtx; // serializes mutations, WAL appends, saves and merges
     std::atomic<bool> dirty{false};
+
+    [[nodiscard]] bool isOverlay() const noexcept { return overlay != nullptr; }
 };
+
+void replaceDbContents(const VorDB& src, VorDB& dst) {
+    dst.clear();
+    for (const auto& table : src.tables()) {
+        auto rows = src.scanRange(table, "", "", 0, OutputPort::AuditExport);
+        if (rows.empty()) {
+            (void)dst.createTable(table);
+            continue;
+        }
+        for (const auto& row : rows) {
+            (void)dst.putWithTimestamp(table, row.key, row.value,
+                                       row.timestamp_ns, InputPort::IngestBinary);
+        }
+    }
+}
 
 class VaultManager {
 private:
@@ -60,6 +91,58 @@ private:
     [[nodiscard]] static std::string buildInternalKey([[maybe_unused]] std::string_view subject,
                                                       std::string_view name) {
         return std::string(name);
+    }
+
+    [[nodiscard]] bool nameReservedLocked(std::string_view name,
+                                          std::string_view except_view) const {
+        for (const auto& [key, vault] : vaults_) {
+            if (key == except_view) continue;
+            if (key == name) return true;
+            if (!vault->base_name.empty() && vault->base_name == name) return true;
+            if (!vault->upper_name.empty() && vault->upper_name == name) return true;
+        }
+        return false;
+    }
+
+    static std::shared_ptr<ManagedVault> loadUpperVault(const fs_std::path& data_dir,
+                                                        std::string_view upper) {
+        auto vault = std::make_shared<ManagedVault>();
+        vault->file_path = data_dir / (std::string(upper) + ".k");
+        vault->wal_path  = data_dir / (std::string(upper) + ".w");
+        vault->upper_name = std::string(upper);
+
+        if (fs_std::exists(vault->file_path)) {
+            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string())) {
+                std::cerr << "[klibd] Warning: failed to load " << vault->file_path
+                          << ", starting with an empty upper layer.\n";
+                vault->db.clear();
+            } else {
+                std::cout << "[klibd] Upper layer loaded: " << vault->file_path.filename()
+                          << " (" << vault->db.totalRecords() << " records)\n";
+            }
+        }
+        if (fs_std::exists(vault->wal_path)) {
+            std::size_t recovered = db::WriteAheadLog::replay(vault->wal_path, vault->db);
+            if (recovered > 0) {
+                std::cout << "[klibd] WAL replayed (" << vault->wal_path.filename()
+                          << "): " << recovered << " operation(s) applied.\n";
+                vault->dirty.store(true, std::memory_order_release);
+            }
+        }
+        vault->wal.configure(vault->wal_path, true);
+        return vault;
+    }
+
+    static bool saveManaged(ManagedVault& vault, bool force) {
+        if (!force && !vault.dirty.load(std::memory_order_acquire)) return true;
+        if (fs::KFileVault::saveDB(vault.db, vault.file_path.string())) {
+            vault.wal.truncate();
+            vault.dirty.store(false, std::memory_order_release);
+            return true;
+        }
+        vault.dirty.store(true, std::memory_order_release);
+        std::cerr << "[klibd] Error saving " << vault.file_path << "\n";
+        return false;
     }
 
 public:
@@ -88,10 +171,13 @@ public:
         if (auto it = vaults_.find(internal_key); it != vaults_.end()) {
             return it->second;
         }
+        if (nameReservedLocked(internal_key, internal_key)) return nullptr;
 
         auto vault = std::make_shared<ManagedVault>();
         vault->file_path = data_dir_ / (internal_key + ".k");
         vault->wal_path  = data_dir_ / (internal_key + ".w");
+        vault->view_name = internal_key;
+        vault->upper_name = internal_key;
 
         if (fs_std::exists(vault->file_path)) {
             if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string())) {
@@ -118,6 +204,135 @@ public:
         return vault;
     }
 
+    bool mountOverlay(std::string_view view,
+                      std::string_view upper,
+                      std::string_view base) {
+        if (!isValidVaultName(view) || !isValidVaultName(upper) || !isValidVaultName(base)) {
+            return false;
+        }
+        if (upper == base || view == base) return false;
+
+        std::unique_lock lock(mtx_map_);
+        if (vaults_.contains(std::string(view))) return false;
+        if (vaults_.contains(std::string(base))) return false;
+        if (upper != view && vaults_.contains(std::string(upper))) return false;
+        if (nameReservedLocked(view, view) || nameReservedLocked(upper, view) ||
+            nameReservedLocked(base, view)) {
+            return false;
+        }
+
+        const fs_std::path base_path = data_dir_ / (std::string(base) + ".k");
+        if (!fs_std::exists(base_path)) {
+            std::cerr << "[klibd] Overlay mount failed: base vault missing: " << base_path << "\n";
+            return false;
+        }
+        auto base_db = std::make_shared<VorDB>();
+        if (!fs::KFileVault::loadDB(*base_db, base_path.string())) {
+            std::cerr << "[klibd] Overlay mount failed: cannot load base vault: " << base_path << "\n";
+            return false;
+        }
+        const fs_std::path base_wal = data_dir_ / (std::string(base) + ".w");
+        if (fs_std::exists(base_wal)) {
+            // Replay the base WAL in memory only; never truncate or mutate base files.
+            (void)db::WriteAheadLog::replay(base_wal, *base_db);
+        }
+
+        auto vault = loadUpperVault(data_dir_, upper);
+        vault->view_name = std::string(view);
+        vault->upper_name = std::string(upper);
+        vault->base_name = std::string(base);
+        vault->base = std::move(base_db);
+        vault->overlay = std::make_unique<OverlayDB>(vault->db, *vault->base);
+        vaults_[std::string(view)] = vault;
+        std::cout << "[klibd] Overlay mounted: " << view << " (upper=" << upper
+                  << ", base=" << base << ")\n";
+        return true;
+    }
+
+    bool unmountOverlay(std::string_view view) {
+        std::unique_lock lock(mtx_map_);
+        auto it = vaults_.find(std::string(view));
+        if (it == vaults_.end() || !it->second->isOverlay()) return false;
+        std::lock_guard op_guard(it->second->op_mtx);
+        if (!it->second->dirty.load(std::memory_order_acquire) &&
+            !fs_std::exists(it->second->file_path)) {
+            // Nothing to persist yet.
+        } else if (!saveManaged(*it->second, true)) {
+            return false;
+        }
+        it->second->wal.close();
+        vaults_.erase(it);
+        return true;
+    }
+
+    [[nodiscard]] bool overlayInfo(std::string_view view, OverlayStatus& out) const {
+        std::shared_lock lock(mtx_map_);
+        auto it = vaults_.find(std::string(view));
+        out = OverlayStatus{};
+        out.view = std::string(view);
+        if (it == vaults_.end() || !it->second->isOverlay()) return true;
+        out.mounted = true;
+        out.upper = it->second->upper_name;
+        out.base = it->second->base_name;
+        return true;
+    }
+
+    bool mergeOverlay(std::string_view view,
+                      std::string_view target_in,
+                      uint64_t& merged_records) {
+        if (target_in.size() > 0 && !isValidVaultName(target_in)) return false;
+
+        std::unique_lock lock(mtx_map_);
+        auto it = vaults_.find(std::string(view));
+        if (it == vaults_.end() || !it->second->isOverlay()) return false;
+        auto& vault = *it->second;
+        std::lock_guard op_guard(vault.op_mtx);
+
+        VorDB merged;
+        vault.overlay->materialize(merged);
+        merged_records = static_cast<uint64_t>(merged.totalRecords());
+
+        const std::string upper = vault.upper_name;
+        const std::string base = vault.base_name;
+        std::string target = target_in.empty() ? upper : std::string(target_in);
+
+        if (target == view && view != upper) {
+            // Target alias for the mounted view: materialize into its upper layer.
+            target = upper;
+        }
+
+        if (target == base) {
+            // Controlled promotion: replace base atomically, then clear upper.
+            if (!fs::KFileVault::saveDB(merged, (data_dir_ / base).string())) return false;
+            std::error_code wal_ec;
+            fs_std::remove(data_dir_ / (base + ".w"), wal_ec);
+            replaceDbContents(merged, *vault.base);
+            vault.db.clear();
+            if (!fs::KFileVault::saveDB(vault.db, vault.file_path.string())) return false;
+            if (!vault.wal.truncate()) return false;
+            vault.dirty.store(false, std::memory_order_release);
+            return true;
+        }
+
+        if (target == upper) {
+            if (!fs::KFileVault::saveDB(merged, vault.file_path.string())) return false;
+            replaceDbContents(merged, vault.db);
+            if (!vault.wal.truncate()) return false;
+            // Detach: the view now resolves directly to the standalone upper layer.
+            vault.overlay.reset();
+            vault.base.reset();
+            vault.base_name.clear();
+            vault.dirty.store(false, std::memory_order_release);
+            return true;
+        }
+
+        // Standalone snapshot into a different, non-mounted vault name.
+        if (!isValidVaultName(target)) return false;
+        if (vaults_.contains(target)) return false;
+        if (nameReservedLocked(target, view)) return false;
+        return fs::KFileVault::saveDB(merged, (data_dir_ / target).string());
+    }
+
     // Persists only modified vaults (dirty == true) to disk and compacts their .w
     std::size_t saveDirty(bool force_all = false) {
         std::vector<std::shared_ptr<ManagedVault>> list;
@@ -131,18 +346,18 @@ public:
 
         std::size_t saved = 0;
         for (const auto& v : list) {
-            bool was_dirty = v->dirty.exchange(false, std::memory_order_acq_rel);
+            std::lock_guard op_guard(v->op_mtx);
+            bool was_dirty = v->dirty.load(std::memory_order_acquire);
             if (was_dirty || force_all) {
-                if (fs::KFileVault::saveDB(v->db, v->file_path.string())) {
-                    v->wal.truncate();
-                    saved++;
-                } else {
-                    v->dirty.store(true, std::memory_order_release);
-                    std::cerr << "[klibd] Error saving " << v->file_path << "\n";
-                }
+                if (saveManaged(*v, true)) saved++;
             }
         }
         return saved;
+    }
+
+    bool saveNow(ManagedVault& vault) {
+        std::lock_guard op_guard(vault.op_mtx);
+        return saveManaged(vault, true);
     }
 
     [[nodiscard]] std::size_t activeVaultCount() const {
@@ -325,6 +540,9 @@ public:
         case OpCode::DROP_TABLE:
         case OpCode::CLEAR_VAULT:
         case OpCode::SAVE_NOW:
+        case OpCode::MOUNT_OVERLAY:
+        case OpCode::UNMOUNT_OVERLAY:
+        case OpCode::MERGE_OVERLAY:
             return true;
         default:
             return false;
@@ -419,6 +637,52 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
             continue;
         }
 
+        if (header.opcode == OpCode::MOUNT_OVERLAY) {
+            std::string upper, base;
+            if (!reader.readString(upper) || !reader.readString(base) ||
+                !isValidVaultName(upper) || !isValidVaultName(base) || upper == base) {
+                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+            } else if (manager.mountOverlay(vault_name, upper, base)) {
+                sendResponse(client_fd, OpCode::OK, header.sequence_id);
+            } else {
+                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+            }
+            continue;
+        }
+        if (header.opcode == OpCode::UNMOUNT_OVERLAY) {
+            if (manager.unmountOverlay(vault_name)) {
+                sendResponse(client_fd, OpCode::OK, header.sequence_id);
+            } else {
+                sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
+            }
+            continue;
+        }
+        if (header.opcode == OpCode::MERGE_OVERLAY) {
+            std::string target;
+            if (!reader.readString(target)) {
+                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                continue;
+            }
+            uint64_t merged_records = 0;
+            if (manager.mergeOverlay(vault_name, target, merged_records)) {
+                writer.writeU64(merged_records);
+                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+            } else {
+                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+            }
+            continue;
+        }
+        if (header.opcode == OpCode::OVERLAY_STATUS) {
+            OverlayStatus info;
+            (void)manager.overlayInfo(vault_name, info);
+            writer.writeU8(info.mounted ? 1 : 0);
+            writer.writeString(info.view);
+            writer.writeString(info.upper);
+            writer.writeString(info.base);
+            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+            continue;
+        }
+
         auto vault = manager.getOrCreate(client_subject, vault_name);
         if (!vault) {
             sendResponse(client_fd, OpCode::ERR_ACCESS, header.sequence_id);
@@ -434,9 +698,18 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                if (vault->db.put(table, key, value, InputPort::IngestBinary)) {
-                    vault->wal.recordPut(table, key, value);
-                    vault->dirty.store(true, std::memory_order_release);
+                bool ok = false;
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    ok = vault->isOverlay()
+                             ? vault->overlay->put(table, key, value, InputPort::IngestBinary)
+                             : vault->db.put(table, key, value, InputPort::IngestBinary);
+                    if (ok) {
+                        vault->wal.recordPut(table, key, value);
+                        vault->dirty.store(true, std::memory_order_release);
+                    }
+                }
+                if (ok) {
                     sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 } else {
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
@@ -452,7 +725,10 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     break;
                 }
                 VorCell output;
-                if (vault->db.get(table, key, output, OutputPort::AuditExport)) {
+                bool found = vault->isOverlay()
+                                 ? vault->overlay->get(table, key, output, OutputPort::AuditExport)
+                                 : vault->db.get(table, key, output, OutputPort::AuditExport);
+                if (found) {
                     writer.writeCell(output);
                     sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 } else {
@@ -468,9 +744,29 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                if (vault->db.erase(table, key)) {
-                    vault->wal.recordErase(table, key);
-                    vault->dirty.store(true, std::memory_order_release);
+                bool ok = false;
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    ok = vault->isOverlay()
+                             ? vault->overlay->erase(table, key)
+                             : vault->db.erase(table, key);
+                    if (ok) {
+                        bool tombstone = false;
+                        if (vault->isOverlay()) {
+                            VorCell ignored;
+                            tombstone = vault->db.lookup(table, key, ignored,
+                                                          OutputPort::AuditExport) ==
+                                        VorDB::LookupState::Tombstone;
+                        }
+                        if (tombstone) {
+                            vault->wal.recordTombstoneKey(table, key);
+                        } else {
+                            vault->wal.recordErase(table, key);
+                        }
+                        vault->dirty.store(true, std::memory_order_release);
+                    }
+                }
+                if (ok) {
                     sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 } else {
                     sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
@@ -485,7 +781,10 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                writer.writeU8(vault->db.contains(key, table) ? 1 : 0);
+                bool has_key = vault->isOverlay()
+                                   ? vault->overlay->contains(key, table)
+                                   : vault->db.contains(key, table);
+                writer.writeU8(has_key ? 1 : 0);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
@@ -496,7 +795,8 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto list = vault->db.keys(table);
+                auto list = vault->isOverlay() ? vault->overlay->keys(table)
+                                               : vault->db.keys(table);
                 writer.writeU32(static_cast<uint32_t>(list.size()));
                 for (const auto& k : list) writer.writeString(k);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
@@ -509,7 +809,13 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                uint64_t n = table.empty() ? vault->db.totalRecords() : vault->db.size(table);
+                uint64_t n = 0;
+                if (vault->isOverlay()) {
+                    n = table.empty() ? vault->overlay->totalRecords()
+                                      : vault->overlay->size(table);
+                } else {
+                    n = table.empty() ? vault->db.totalRecords() : vault->db.size(table);
+                }
                 writer.writeU64(n);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
@@ -523,7 +829,11 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = vault->db.scanPrefix(table, prefix, limit, OutputPort::AuditExport);
+                auto res = vault->isOverlay()
+                               ? vault->overlay->scanPrefix(table, prefix, limit,
+                                                            OutputPort::AuditExport)
+                               : vault->db.scanPrefix(table, prefix, limit,
+                                                      OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
                     writer.writeString(item.key);
@@ -543,7 +853,11 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = vault->db.scanRange(table, start, end, limit, OutputPort::AuditExport);
+                auto res = vault->isOverlay()
+                               ? vault->overlay->scanRange(table, start, end, limit,
+                                                           OutputPort::AuditExport)
+                               : vault->db.scanRange(table, start, end, limit,
+                                                     OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
                     writer.writeString(item.key);
@@ -561,7 +875,9 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                auto res = vault->db.lastN(table, n, OutputPort::AuditExport);
+                auto res = vault->isOverlay()
+                               ? vault->overlay->lastN(table, n, OutputPort::AuditExport)
+                               : vault->db.lastN(table, n, OutputPort::AuditExport);
                 writer.writeU32(static_cast<uint32_t>(res.size()));
                 for (const auto& item : res) {
                     writer.writeString(item.key);
@@ -579,8 +895,30 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                std::size_t purged = vault->db.purgeBefore(table, limit_ns);
-                if (purged > 0) vault->dirty.store(true, std::memory_order_release);
+                std::size_t purged = 0;
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    if (vault->isOverlay()) {
+                        auto rows = vault->overlay->scanRange(table, "", "", 0,
+                                                              OutputPort::AuditExport);
+                        for (const auto& row : rows) {
+                            if (row.timestamp_ns >= limit_ns) continue;
+                            if (!vault->overlay->erase(table, row.key)) continue;
+                            VorCell ignored;
+                            if (vault->db.lookup(table, row.key, ignored,
+                                                 OutputPort::AuditExport) ==
+                                VorDB::LookupState::Tombstone) {
+                                vault->wal.recordTombstoneKey(table, row.key);
+                            } else {
+                                vault->wal.recordErase(table, row.key);
+                            }
+                            purged++;
+                        }
+                    } else {
+                        purged = vault->db.purgeBefore(table, limit_ns);
+                    }
+                    if (purged > 0) vault->dirty.store(true, std::memory_order_release);
+                }
                 writer.writeU64(static_cast<uint64_t>(purged));
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
@@ -592,8 +930,17 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                bool ok = vault->db.createTable(table);
-                if (ok) vault->dirty.store(true, std::memory_order_release);
+                bool ok = false;
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    ok = vault->isOverlay()
+                             ? vault->overlay->createTable(table)
+                             : vault->db.createTable(table);
+                    if (ok) {
+                        if (vault->isOverlay()) vault->wal.recordCreateTable(table);
+                        vault->dirty.store(true, std::memory_order_release);
+                    }
+                }
                 writer.writeU8(ok ? 1 : 0);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
@@ -605,10 +952,20 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                bool ok = vault->db.dropTable(table);
-                if (ok) {
-                    vault->wal.recordDropTable(table);
-                    vault->dirty.store(true, std::memory_order_release);
+                bool ok = false;
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    ok = vault->isOverlay()
+                             ? vault->overlay->dropTable(table)
+                             : vault->db.dropTable(table);
+                    if (ok) {
+                        if (vault->isOverlay() && vault->db.isTableDeleted(table)) {
+                            vault->wal.recordTombstoneTable(table);
+                        } else {
+                            vault->wal.recordDropTable(table);
+                        }
+                        vault->dirty.store(true, std::memory_order_release);
+                    }
                 }
                 writer.writeU8(ok ? 1 : 0);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
@@ -621,13 +978,17 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
-                writer.writeU8(vault->db.hasTable(table) ? 1 : 0);
+                bool exists = vault->isOverlay()
+                                  ? vault->overlay->hasTable(table)
+                                  : vault->db.hasTable(table);
+                writer.writeU8(exists ? 1 : 0);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::TABLES: {
-                auto list = vault->db.tables();
+                auto list = vault->isOverlay() ? vault->overlay->tables()
+                                               : vault->db.tables();
                 writer.writeU32(static_cast<uint32_t>(list.size()));
                 for (const auto& t : list) writer.writeString(t);
                 sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
@@ -635,19 +996,24 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
             }
 
             case OpCode::CLEAR_VAULT: {
-                vault->db.clear();
-                vault->wal.recordClear();
-                vault->dirty.store(true, std::memory_order_release);
+                {
+                    std::lock_guard op_guard(vault->op_mtx);
+                    if (vault->isOverlay()) {
+                        auto base_tables = vault->overlay->base().tables();
+                        vault->overlay->clear();
+                        vault->wal.recordClearOverlay(base_tables);
+                    } else {
+                        vault->db.clear();
+                        vault->wal.recordClear();
+                    }
+                    vault->dirty.store(true, std::memory_order_release);
+                }
                 sendResponse(client_fd, OpCode::OK, header.sequence_id);
                 break;
             }
 
             case OpCode::SAVE_NOW: {
-                bool ok = fs::KFileVault::saveDB(vault->db, vault->file_path.string());
-                if (ok) {
-                    vault->wal.truncate();
-                    vault->dirty.store(false, std::memory_order_release);
-                }
+                bool ok = manager.saveNow(*vault);
                 sendResponse(client_fd, ok ? OpCode::OK : OpCode::ERR_INTERNAL, header.sequence_id);
                 break;
             }
@@ -713,6 +1079,7 @@ int main(int argc, char* argv[]) {
     std::string socket_path = paths.socket.string();
     std::string data_dir = paths.data_dir.string();
     std::string acl_path;
+    std::vector<std::string> overlay_specs;
     int save_interval_sec = 15;
 
     for (int i = 1; i < argc; ++i) {
@@ -723,6 +1090,8 @@ int main(int argc, char* argv[]) {
             data_dir = argv[++i];
         } else if (arg == "--acl-file" && i + 1 < argc) {
             acl_path = argv[++i];
+        } else if (arg == "--overlay" && i + 1 < argc) {
+            overlay_specs.emplace_back(argv[++i]);
         } else if (arg == "--save-interval" && i + 1 < argc) {
             int value = 0;
             const std::string_view sv(argv[++i]);
@@ -764,6 +1133,39 @@ int main(int argc, char* argv[]) {
     const platform::SocketHandle server_fd = *server;
 
     VaultManager manager(data_dir);
+    for (const auto& spec : overlay_specs) {
+        std::vector<std::string> parts;
+        std::size_t start = 0;
+        while (start <= spec.size()) {
+            std::size_t colon = spec.find(':', start);
+            if (colon == std::string::npos) colon = spec.size();
+            parts.push_back(spec.substr(start, colon - start));
+            if (colon == spec.size()) break;
+            start = colon + 1;
+        }
+        std::string view, upper, base;
+        if (parts.size() == 2) {
+            view = upper = parts[0];
+            base = parts[1];
+        } else if (parts.size() == 3) {
+            view = parts[0];
+            upper = parts[1];
+            base = parts[2];
+        } else {
+            std::cerr << "[klibd] invalid --overlay specification: " << spec << "\n";
+            platform::close_socket(server_fd);
+            std::error_code rm_ec;
+            fs_std::remove(socket_path, rm_ec);
+            return 1;
+        }
+        if (!manager.mountOverlay(view, upper, base)) {
+            std::cerr << "[klibd] failed to mount overlay: " << spec << "\n";
+            platform::close_socket(server_fd);
+            std::error_code rm_ec;
+            fs_std::remove(socket_path, rm_ec);
+            return 1;
+        }
+    }
     ClientPool pool;
     std::cout << "[klibd] Daemon active at " << socket_path
               << " | Vaults in " << data_dir

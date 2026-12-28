@@ -126,3 +126,44 @@ KLIB_TEST("wal/drop_table_and_clear") {
     CHECK(db.totalRecords() == 0);
     CHECK(db.tables().empty());
 }
+
+KLIB_TEST("wal/overlay_tombstone_ops_and_clear_overlay") {
+    TempDir tmp("wal_overlay");
+    const auto path = tmp("overlay.w");
+    {
+        db::WriteAheadLog wal(path, true);
+        REQUIRE(wal.recordPut("t", "a", int64_t{1}));
+        REQUIRE(wal.recordPut("t", "b", int64_t{2}));
+        REQUIRE(wal.recordTombstoneKey("t", "a"));
+        REQUIRE(wal.recordTombstoneTable("gone"));
+        REQUIRE(wal.recordCreateTable("fresh"));
+        REQUIRE(wal.recordPut("fresh", "c", int64_t{3}));
+        wal.close();
+    }
+
+    VorDB db;
+    CHECK(db::WriteAheadLog::replay(path, db) == 6);
+    CHECK(db.hasTable("t"));
+    CHECK(db.contains("b", "t"));
+    CHECK(!db.contains("a", "t"));
+    CHECK(db.contains("c", "fresh"));
+    CHECK(!db.hasTable("gone"));
+    VorDB::TableMode mode{};
+    CHECK(db.hasTableEntry("fresh", mode));
+    CHECK(mode == VorDB::TableMode::Merged);
+
+    const auto clear_path = tmp("overlay_clear.w");
+    {
+        db::WriteAheadLog wal(clear_path, true);
+        const std::vector<std::string> base_tables{"t", "gone"};
+        REQUIRE(wal.recordClearOverlay(base_tables));
+        wal.close();
+    }
+    VorDB cleared;
+    CHECK(db::WriteAheadLog::replay(clear_path, cleared) == 1);
+    CHECK(!cleared.hasTable("t"));
+    CHECK(!cleared.hasTable("gone"));
+    CHECK(cleared.isTableDeleted("t"));
+    CHECK(cleared.isTableDeleted("gone"));
+    CHECK(cleared.totalRecords() == 0);
+}

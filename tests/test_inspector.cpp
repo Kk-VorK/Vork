@@ -315,3 +315,66 @@ KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
     CHECK(res.text.find("\"kind\": \"vault\"") != std::string::npos);
 }
 #endif
+
+KLIB_TEST("inspector/vordb003_tombstones_and_overlay_wal_ops") {
+    VorDB db;
+    REQUIRE(db.put("t", "visible", std::string("ok")));
+    REQUIRE(db.put("t", "deleted", int64_t{7}));
+    REQUIRE(db.markKeyTombstone("t", "deleted"));
+    REQUIRE(db.markTableDeleted("dropped"));
+    CHECK(db.hasOverlayMetadata());
+
+    const auto raw = db.packDB();
+    REQUIRE(raw.size() > 8);
+    CHECK(std::memcmp(raw.data(), vault_format::MAGIC_V3.data(), 8) == 0);
+
+    InspectedVault vault;
+    REQUIRE(Inspector::inspectVault(raw, vault));
+    CHECK(vault.ok);
+    CHECK(vault.format == "VORDB003");
+    bool found_t = false, found_dropped = false;
+    for (const auto& table : vault.tables) {
+        if (table.name == "t") {
+            found_t = true;
+            CHECK(table.mode == 0);
+            CHECK(table.parsed_records == 1);
+            CHECK(table.tombstone_count == 1);
+            REQUIRE(table.tombstones.size() == 1);
+            CHECK(table.tombstones[0] == "deleted");
+        } else if (table.name == "dropped") {
+            found_dropped = true;
+            CHECK(table.mode == static_cast<uint8_t>(VorDB::TableMode::Deleted));
+        }
+    }
+    CHECK(found_t);
+    CHECK(found_dropped);
+    CHECK(Inspector::renderText({InspectionKind::Vault, {}, 0, vault, {}, {}})
+              .find("tombstone") != std::string::npos);
+
+    VorDB restored;
+    REQUIRE(restored.unpackDB(raw));
+    CHECK(restored.contains("visible", "t"));
+    CHECK(!restored.contains("deleted", "t"));
+    CHECK(!restored.hasTable("dropped"));
+    CHECK(restored.isTableDeleted("dropped"));
+
+    TempDir tmp("inspect_overlay_wal");
+    const auto wal_path = tmp("overlay.w");
+    {
+        db::WriteAheadLog wal(wal_path, true);
+        REQUIRE(wal.recordTombstoneKey("t", "deleted"));
+        REQUIRE(wal.recordTombstoneTable("dropped"));
+        REQUIRE(wal.recordCreateTable("dropped"));
+        const std::vector<std::string> tables{"t"};
+        REQUIRE(wal.recordClearOverlay(tables));
+        wal.close();
+    }
+    InspectionResult result;
+    REQUIRE(Inspector::inspectFile(wal_path, result));
+    CHECK(result.ok());
+    CHECK(result.wal.op_counts["TOMBSTONE_KEY"] == 1);
+    CHECK(result.wal.op_counts["TOMBSTONE_TABLE"] == 1);
+    CHECK(result.wal.op_counts["CREATE_TABLE"] == 1);
+    CHECK(result.wal.op_counts["CLEAR_OVERLAY"] == 1);
+    CHECK(result.wal.valid_frames == 4);
+}

@@ -23,10 +23,14 @@ namespace fs_std = std::filesystem;
 inline constexpr std::array<char, 8> MAGIC_WAL = {'V', 'O', 'R', 'W', 'A', 'L', '0', '1'};
 
 enum class WalOp : uint8_t {
-    PUT        = 0x01,
-    ERASE      = 0x02,
-    DROP_TABLE = 0x03,
-    CLEAR      = 0x04
+    PUT             = 0x01,
+    ERASE           = 0x02,
+    DROP_TABLE      = 0x03,
+    CLEAR           = 0x04,
+    TOMBSTONE_KEY   = 0x05,
+    TOMBSTONE_TABLE = 0x06,
+    CREATE_TABLE    = 0x07,
+    CLEAR_OVERLAY   = 0x08
 };
 
 // Binary append-only Write-Ahead Log (WAL) for durability across power losses.
@@ -184,6 +188,36 @@ public:
         return appendRecord(std::move(w).extract());
     }
 
+    bool recordTombstoneKey(std::string_view table, std::string_view key) {
+        ipc::BufferWriter w;
+        w.writeU8(static_cast<uint8_t>(WalOp::TOMBSTONE_KEY));
+        w.writeString(table);
+        w.writeString(key);
+        return appendRecord(std::move(w).extract());
+    }
+
+    bool recordTombstoneTable(std::string_view table) {
+        ipc::BufferWriter w;
+        w.writeU8(static_cast<uint8_t>(WalOp::TOMBSTONE_TABLE));
+        w.writeString(table);
+        return appendRecord(std::move(w).extract());
+    }
+
+    bool recordCreateTable(std::string_view table) {
+        ipc::BufferWriter w;
+        w.writeU8(static_cast<uint8_t>(WalOp::CREATE_TABLE));
+        w.writeString(table);
+        return appendRecord(std::move(w).extract());
+    }
+
+    bool recordClearOverlay(std::span<const std::string> tables) {
+        ipc::BufferWriter w;
+        w.writeU8(static_cast<uint8_t>(WalOp::CLEAR_OVERLAY));
+        w.writeU32(static_cast<uint32_t>(tables.size()));
+        for (const auto& table : tables) w.writeString(table);
+        return appendRecord(std::move(w).extract());
+    }
+
     // Truncates the WAL after a successful full dump by KFileVault::saveDB
     bool truncate() {
         std::lock_guard lock(mtx_);
@@ -287,6 +321,46 @@ public:
                 case WalOp::CLEAR: {
                     db.clear();
                     applied++;
+                    break;
+                }
+                case WalOp::TOMBSTONE_KEY: {
+                    std::string table, key;
+                    if (r.readString(table) && r.readString(key)) {
+                        if (db.markKeyTombstone(table, key)) applied++;
+                    }
+                    break;
+                }
+                case WalOp::TOMBSTONE_TABLE: {
+                    std::string table;
+                    if (r.readString(table)) {
+                        if (db.markTableDeleted(table)) applied++;
+                    }
+                    break;
+                }
+                case WalOp::CREATE_TABLE: {
+                    std::string table;
+                    if (r.readString(table)) {
+                        if (db.createTable(table)) applied++;
+                    }
+                    break;
+                }
+                case WalOp::CLEAR_OVERLAY: {
+                    uint32_t count = 0;
+                    if (r.readU32(count) && count <= 1'000'000U) {
+                        std::vector<std::string> tables;
+                        tables.reserve(count);
+                        bool ok = true;
+                        for (uint32_t i = 0; i < count; ++i) {
+                            std::string table;
+                            if (!r.readString(table)) { ok = false; break; }
+                            tables.push_back(std::move(table));
+                        }
+                        if (ok) {
+                            db.clear();
+                            for (const auto& table : tables) db.markTableDeleted(table);
+                            applied++;
+                        }
+                    }
                     break;
                 }
             }

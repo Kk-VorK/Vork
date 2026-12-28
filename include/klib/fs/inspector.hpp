@@ -35,10 +35,13 @@ struct InspectedRecord {
 
 struct InspectedTable {
     std::string name;
+    uint8_t mode{0};
     uint64_t declared_records{0};
     uint64_t parsed_records{0};
+    uint64_t tombstone_count{0};
     bool counts_match{true};
     std::vector<InspectedRecord> records;
+    std::vector<std::string> tombstones;
 };
 
 struct InspectedVault {
@@ -287,13 +290,14 @@ public:
         }
         const bool is_v1 = std::memcmp(bytes.data(), vault_format::MAGIC_V1.data(), 8) == 0;
         const bool is_v2 = std::memcmp(bytes.data(), vault_format::MAGIC_V2.data(), 8) == 0;
-        if (!is_v1 && !is_v2) {
-            out.error = "unrecognized vault magic (expected VORDB001 or VORDB002)";
+        const bool is_v3 = std::memcmp(bytes.data(), vault_format::MAGIC_V3.data(), 8) == 0;
+        if (!is_v1 && !is_v2 && !is_v3) {
+            out.error = "unrecognized vault magic (expected VORDB001, VORDB002 or VORDB003)";
             return false;
         }
 
         out.header_valid = true;
-        out.format = is_v1 ? "VORDB001" : "VORDB002";
+        out.format = is_v1 ? "VORDB001" : (is_v2 ? "VORDB002" : "VORDB003");
         std::memcpy(&out.seed, bytes.data() + 8, sizeof(out.seed));
         std::memcpy(&out.expected_checksum, bytes.data() + 16, sizeof(out.expected_checksum));
 
@@ -325,9 +329,10 @@ public:
                 if (read_ok && include_timestamp) read_ok = reader.readI64(rec.timestamp_ns);
                 if (read_ok) read_ok = reader.readBytes(blob);
                 if (!read_ok) {
-                    setError(table.name == VorDB::DEFAULT_TABLE && !is_v2
+                    setError(table.name == VorDB::DEFAULT_TABLE && is_v1
                                  ? "truncated VORDB001 record"
-                                 : "truncated VORDB002 record");
+                                 : (is_v3 ? "truncated VORDB003 record"
+                                          : "truncated VORDB002 record"));
                     return false;
                 }
                 rec.type_id = type;
@@ -367,8 +372,15 @@ public:
                 for (uint32_t t = 0; t < num_tables; ++t) {
                     InspectedTable table;
                     uint32_t declared = 0;
-                    if (!reader.readString(table.name) || !reader.readU32(declared)) {
-                        setError("truncated VORDB002 table header");
+                    bool header_ok = reader.readString(table.name);
+                    if (header_ok && is_v3) {
+                        header_ok = reader.readU8(table.mode) &&
+                                    table.mode <= static_cast<uint8_t>(VorDB::TableMode::Deleted);
+                    }
+                    if (header_ok) header_ok = reader.readU32(declared);
+                    if (!header_ok) {
+                        setError(is_v3 ? "truncated VORDB003 table header"
+                                       : "truncated VORDB002 table header");
                         break;
                     }
                     table.declared_records = declared;
@@ -378,8 +390,36 @@ public:
                         out.tables.push_back(std::move(table));
                         break;
                     }
+                    if (is_v3) {
+                        uint32_t tombstones = 0;
+                        if (!reader.readU32(tombstones)) {
+                            setError("truncated VORDB003 tombstone count");
+                            table.counts_match = false;
+                            out.tables.push_back(std::move(table));
+                            break;
+                        }
+                        table.tombstone_count = tombstones;
+                        bool tomb_ok = true;
+                        for (uint32_t i = 0; i < tombstones; ++i) {
+                            std::string key;
+                            if (!reader.readString(key)) {
+                                tomb_ok = false;
+                                setError("truncated VORDB003 tombstone key");
+                                break;
+                            }
+                            table.tombstones.push_back(std::move(key));
+                        }
+                        if (!tomb_ok) {
+                            table.counts_match = table.declared_records == table.parsed_records;
+                            out.tables.push_back(std::move(table));
+                            break;
+                        }
+                    }
                     table.counts_match = table.declared_records == table.parsed_records;
-                    if (!table.counts_match) setError("VORDB002 record count mismatch");
+                    if (!table.counts_match) {
+                        setError(is_v3 ? "VORDB003 record count mismatch"
+                                       : "VORDB002 record count mismatch");
+                    }
                     out.tables.push_back(std::move(table));
                 }
             }
@@ -496,6 +536,37 @@ public:
                     case db::WalOp::CLEAR:
                         frame.op = "CLEAR";
                         break;
+                    case db::WalOp::TOMBSTONE_KEY:
+                        frame.op = "TOMBSTONE_KEY";
+                        if (!reader.readString(frame.table) || !reader.readString(frame.key)) {
+                            payload_ok = false;
+                        }
+                        break;
+                    case db::WalOp::TOMBSTONE_TABLE:
+                        frame.op = "TOMBSTONE_TABLE";
+                        if (!reader.readString(frame.table)) payload_ok = false;
+                        break;
+                    case db::WalOp::CREATE_TABLE:
+                        frame.op = "CREATE_TABLE";
+                        if (!reader.readString(frame.table)) payload_ok = false;
+                        break;
+                    case db::WalOp::CLEAR_OVERLAY: {
+                        frame.op = "CLEAR_OVERLAY";
+                        uint32_t count = 0;
+                        if (!reader.readU32(count) || count > 1'000'000U) {
+                            payload_ok = false;
+                            break;
+                        }
+                        for (uint32_t i = 0; i < count; ++i) {
+                            std::string table;
+                            if (!reader.readString(table)) {
+                                payload_ok = false;
+                                break;
+                            }
+                            addTableUnique(out.tables, table);
+                        }
+                        break;
+                    }
                     default:
                         payload_ok = false;
                         break;
@@ -558,7 +629,7 @@ public:
             return true;
         }
 
-        out.error = "unrecognized file format (expected VORDB001, VORDB002 or VORWAL01)";
+        out.error = "unrecognized file format (expected VORDB001, VORDB002, VORDB003 or VORWAL01)";
         if (error) *error = out.error;
         return false;
     }
@@ -587,6 +658,9 @@ public:
             for (const auto& table : v.tables) {
                 if (options.table && table.name != *options.table) continue;
                 out += std::format("  {}: {} records", table.name, table.parsed_records);
+                if (table.tombstone_count > 0) {
+                    out += std::format(" + {} tombstone(s)", table.tombstone_count);
+                }
                 if (!table.counts_match) {
                     out += std::format(" (declared {}, count mismatch)",
                                        table.declared_records);
@@ -701,9 +775,10 @@ public:
                 first = false;
                 out += "\n    {\"name\": ";
                 appendJsonEscaped(out, table.name);
-                out += std::format(", \"declared_records\": {}, \"parsed_records\": {}, "
-                                   "\"counts_match\": {}}}",
-                                   table.declared_records, table.parsed_records,
+                out += std::format(", \"mode\": {}, \"declared_records\": {}, \"parsed_records\": {}, "
+                                   "\"tombstones\": {}, \"counts_match\": {}}}",
+                                   table.mode, table.declared_records, table.parsed_records,
+                                   table.tombstone_count,
                                    table.counts_match ? "true" : "false");
             }
             if (!first) out += "\n  ";

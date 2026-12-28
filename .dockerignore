@@ -1,0 +1,11 @@
+.git
+.gitignore
+build
+.cache
+PDF
+*.k
+*.w
+**/__pycache__
+**/*.pyc
+deploy/docker/config/*
+!deploy/docker/config/.gitignore

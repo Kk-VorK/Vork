@@ -1,0 +1,94 @@
+name: klib
+
+x-klib-common: &klib-common
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  image: klib:2.8.0
+  restart: unless-stopped
+  networks:
+    - klib-net
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  klibd:
+    <<: *klib-common
+    command: ["klibd"]
+    environment:
+      KLIB_SOCKET: /run/klibd/vortex.sock
+      KLIB_DATA_DIR: /var/lib/klibd
+      KLIB_SAVE_INTERVAL: ${KLIB_SAVE_INTERVAL:-15}
+    volumes:
+      - klib_data:/var/lib/klibd
+      - klib_run:/run/klibd
+      # Optional sealed .x / plaintext config: acl.x, acl.txt
+      - ${KLIB_CONFIG_DIR:-./config}:/etc/klibd:ro
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    healthcheck:
+      test: ["CMD-SHELL", "KLIB_SOCKET=/run/klibd/vortex.sock k-cli ping >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 10s
+
+  klib-http:
+    <<: *klib-common
+    command: ["klib-http"]
+    depends_on:
+      klibd:
+        condition: service_healthy
+    environment:
+      KLIB_SOCKET: /run/klibd/vortex.sock
+      KLIB_HTTP_HOST: 0.0.0.0
+      KLIB_HTTP_PORT: 8085
+      KLIB_HTTP_TOKEN: ${KLIB_HTTP_TOKEN:-}
+    volumes:
+      - klib_run:/run/klibd
+      # Optional sealed/plain token: http.token.x, http.token
+      - ${KLIB_CONFIG_DIR:-./config}:/etc/klibd:ro
+    ports:
+      - "127.0.0.1:${KLIB_HTTP_PORT:-8085}:8085"
+    # Uses the image HEALTHCHECK: authenticated GET /v1/health
+    stop_grace_period: 10s
+
+  klib-redis:
+    <<: *klib-common
+    command: ["klib-redis"]
+    depends_on:
+      klibd:
+        condition: service_healthy
+    environment:
+      KLIB_SOCKET: /run/klibd/vortex.sock
+      KLIB_REDIS_HOST: 0.0.0.0
+      KLIB_REDIS_PORT: 6379
+      KLIB_REDIS_TOKEN: ${KLIB_REDIS_TOKEN:-}
+      KLIB_VAULT: ${KLIB_REDIS_VAULT:-redis}
+    volumes:
+      - klib_run:/run/klibd
+      # Optional sealed/plain token: redis.token.x, redis.token
+      - ${KLIB_CONFIG_DIR:-./config}:/etc/klibd:ro
+    ports:
+      - "127.0.0.1:${KLIB_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "KLIB_SOCKET=/run/klibd/vortex.sock k-cli ping >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 10s
+
+volumes:
+  klib_data:
+  klib_run:
+
+networks:
+  klib-net:
+    driver: bridge
+    internal: true

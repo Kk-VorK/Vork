@@ -1,5 +1,5 @@
 """
-klib_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (klib-http v2.6.0)
+klib_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (klib-http v2.7.0)
 Zero external dependencies (Python 3.11+ standard library only).
 """
 

@@ -72,6 +72,29 @@ std::optional<fs::ConfigKind> parseConfigKind(std::string_view raw) {
     return std::nullopt;
 }
 
+std::optional<RouteCode> resolveIpcRoute(std::string_view command,
+                                         const std::vector<std::string>& positional) {
+    if (command == "ping") return routes::Ping;
+    if (command == "stats") return routes::Telemetry;
+    if (command == "tables") return routes::Tables;
+    if (command == "keys") return routes::Keys;
+    if (command == "put") return routes::Put;
+    if (command == "get") return routes::Get;
+    if (command == "del" || command == "erase") return routes::Erase;
+    if (command == "scan") return routes::ScanPrefix;
+    if (command == "last") return routes::LastN;
+    if (command == "save") return routes::SaveNow;
+    if (command == "overlay") {
+        if (positional.empty()) return std::nullopt;
+        const std::string& sub = positional[0];
+        if (sub == "mount") return routes::MountOverlay;
+        if (sub == "status") return routes::OverlayStatus;
+        if (sub == "unmount") return routes::UnmountOverlay;
+        if (sub == "merge") return routes::MergeOverlay;
+    }
+    return std::nullopt;
+}
+
 bool parseValue(const std::string& raw, std::string_view type, VorCell& out) {
     try {
         if (type == "str") {
@@ -174,195 +197,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    VorClient client(vault, socket_path);
-
-    if (command == "ping") {
-        if (client.ping()) {
-            std::cout << "PONG_KLIBD_V2 (" << socket_path << ")\n";
-            return 0;
-        }
-        std::cerr << "Error: no response from klibd at " << socket_path << "\n";
-        return 1;
-    }
-
-    if (command == "stats") {
-        RemoteTelemetry tm;
-        if (!client.telemetry(tm)) {
-            std::cerr << "Error: could not read telemetry from " << socket_path << "\n";
-            return 1;
-        }
-        std::cout << "=== klibd Telemetry ===\n"
-                  << "Socket:             " << socket_path << "\n"
-                  << "Active vaults:      " << tm.active_vaults << "\n"
-                  << "Kernel page:        " << tm.page_size_bytes << " bytes\n"
-                  << "mlock blocks:       " << tm.mlock_locked_blocks << "\n"
-                  << "No-dump blocks:     " << tm.dump_excluded_blocks << "\n"
-                  << "RAM degradations:   " << tm.mlock_degradations << "\n";
-        return 0;
-    }
-
-    if (command == "tables") {
-        auto list = client.tables();
-        for (const auto& t : list) {
-            std::cout << t << "\n";
-        }
-        return 0;
-    }
-
-    if (command == "keys") {
-        auto list = client.keys(table);
-        for (const auto& k : list) {
-            std::cout << k << "\n";
-        }
-        return 0;
-    }
-
-    if (command == "put") {
-        if (positional.size() < 2) {
-            std::cerr << "Usage: k-put <KEY> <VALUE> [--type str|int|float|bool]\n";
-            return 1;
-        }
-        VorCell cell;
-        if (!parseValue(positional[1], type, cell)) {
-            std::cerr << "Error: invalid value for type '" << type << "'\n";
-            return 1;
-        }
-        if (client.put(table, positional[0], cell)) {
-            std::cout << "OK\n";
-            return 0;
-        }
-        std::cerr << "Error: failed to write key in vault '" << vault << "'\n";
-        return 1;
-    }
-
-    if (command == "get") {
-        if (positional.empty()) {
-            std::cerr << "Usage: k-get <KEY>\n";
-            return 1;
-        }
-        VorCell output;
-        if (client.get(table, positional[0], output)) {
-            printCell(output);
-            std::cout << "\n";
-            return 0;
-        }
-        std::cerr << "(not found)\n";
-        return 1;
-    }
-
-    if (command == "del" || command == "erase") {
-        if (positional.empty()) {
-            std::cerr << "Usage: k-del <KEY>\n";
-            return 1;
-        }
-        if (client.erase(table, positional[0])) {
-            std::cout << "OK\n";
-            return 0;
-        }
-        std::cerr << "(not found)\n";
-        return 1;
-    }
-
-    if (command == "scan") {
-        std::string prefix = positional.empty() ? "" : positional[0];
-        auto rows = client.scanPrefix(table, prefix, limit);
-        for (const auto& f : rows) {
-            std::cout << f.key << "\t";
-            printCell(f.value);
-            std::cout << "\n";
-        }
-        return 0;
-    }
-
-    if (command == "last") {
-        std::size_t n = positional.empty() ? 10 : static_cast<std::size_t>(std::stoull(positional[0]));
-        auto rows = client.lastN(table, n);
-        for (const auto& f : rows) {
-            std::cout << f.key << "\t";
-            printCell(f.value);
-            std::cout << "\n";
-        }
-        return 0;
-    }
-
-    if (command == "save") {
-        if (client.saveNow()) {
-            std::cout << "OK (vault '" << vault << "' saved and .w compacted)\n";
-            return 0;
-        }
-        std::cerr << "Error: could not save vault '" << vault << "'\n";
-        return 1;
-    }
-
-    if (command == "overlay") {
-        if (positional.empty()) {
-            std::cerr << "Usage: k-overlay mount <view> <upper> <base> | "
-                         "status <view> | unmount <view> | merge <view> [target]\n";
-            return 1;
-        }
-        const std::string& sub = positional[0];
-        if (sub == "mount") {
-            if (positional.size() < 4) {
-                std::cerr << "Usage: k-overlay mount <view> <upper> <base>\n";
-                return 1;
-            }
-            if (client.mountOverlay(positional[1], positional[2], positional[3])) {
-                std::cout << "OK (overlay '" << positional[1] << "' mounted: upper="
-                          << positional[2] << ", base=" << positional[3] << ")\n";
-                return 0;
-            }
-            std::cerr << "Error: could not mount overlay '" << positional[1] << "'\n";
-            return 1;
-        }
-        if (sub == "status") {
-            if (positional.size() < 2) {
-                std::cerr << "Usage: k-overlay status <view>\n";
-                return 1;
-            }
-            OverlayInfo info;
-            if (!client.overlayInfo(positional[1], info)) {
-                std::cerr << "Error: could not query overlay '" << positional[1] << "'\n";
-                return 1;
-            }
-            if (!info.mounted) {
-                std::cout << "UNMOUNTED\n";
-                return 0;
-            }
-            std::cout << "MOUNTED view=" << info.view << " upper=" << info.upper
-                      << " base=" << info.base << "\n";
-            return 0;
-        }
-        if (sub == "unmount") {
-            if (positional.size() < 2) {
-                std::cerr << "Usage: k-overlay unmount <view>\n";
-                return 1;
-            }
-            if (client.unmountOverlay(positional[1])) {
-                std::cout << "OK (overlay '" << positional[1] << "' unmounted)\n";
-                return 0;
-            }
-            std::cerr << "Error: overlay '" << positional[1] << "' is not mounted\n";
-            return 1;
-        }
-        if (sub == "merge") {
-            if (positional.size() < 2) {
-                std::cerr << "Usage: k-overlay merge <view> [target]\n";
-                return 1;
-            }
-            std::string target = positional.size() >= 3 ? positional[2] : std::string();
-            uint64_t records = 0;
-            if (client.mergeOverlay(positional[1], target, &records)) {
-                std::cout << "OK (overlay '" << positional[1] << "' merged " << records
-                          << " record(s))\n";
-                return 0;
-            }
-            std::cerr << "Error: could not merge overlay '" << positional[1] << "'\n";
-            return 1;
-        }
-        std::cerr << "Unknown overlay subcommand: " << sub << "\n";
-        return 1;
-    }
-
     if (command == "config") {
         if (positional.empty()) {
             std::cerr << "Usage: k-config compile <in.txt> [-o <out.x>] | show <file.x>\n";
@@ -451,7 +285,210 @@ int main(int argc, char* argv[]) {
         return fs::Inspector::isHealthy(result) ? 0 : 1;
     }
 
-    std::cerr << "Unknown command: " << command << "\n";
-    printHelp();
-    return 1;
+    // Resolve the CLI command to its KIPC0002 RouteCode before constructing
+    // the socket client or touching the Unix Domain Socket.
+    const auto resolved_route = resolveIpcRoute(command, positional);
+    if (!resolved_route) {
+        if (command == "overlay") {
+            if (positional.empty()) {
+                std::cerr << "Usage: k-overlay mount <view> <upper> <base> | "
+                             "status <view> | unmount <view> | merge <view> [target]\n";
+            } else {
+                std::cerr << "Unknown overlay subcommand: " << positional[0] << "\n";
+            }
+        } else {
+            std::cerr << "Unknown command: " << command << "\n";
+            printHelp();
+        }
+        return 1;
+    }
+
+    VorClient client(vault, socket_path);
+
+    switch (resolved_route->raw) {
+        case routes::Ping.raw: {
+            if (client.ping()) {
+                std::cout << "PONG_KLIBD_V2 (" << socket_path << ")\n";
+                return 0;
+            }
+            std::cerr << "Error: no response from klibd at " << socket_path << "\n";
+            return 1;
+        }
+
+        case routes::Telemetry.raw: {
+            RemoteTelemetry tm;
+            if (!client.telemetry(tm)) {
+                std::cerr << "Error: could not read telemetry from " << socket_path << "\n";
+                return 1;
+            }
+            std::cout << "=== klibd Telemetry ===\n"
+                      << "Socket:             " << socket_path << "\n"
+                      << "Active vaults:      " << tm.active_vaults << "\n"
+                      << "Kernel page:        " << tm.page_size_bytes << " bytes\n"
+                      << "mlock blocks:       " << tm.mlock_locked_blocks << "\n"
+                      << "No-dump blocks:     " << tm.dump_excluded_blocks << "\n"
+                      << "RAM degradations:   " << tm.mlock_degradations << "\n";
+            return 0;
+        }
+
+        case routes::Tables.raw: {
+            auto list = client.tables();
+            for (const auto& t : list) {
+                std::cout << t << "\n";
+            }
+            return 0;
+        }
+
+        case routes::Keys.raw: {
+            auto list = client.keys(table);
+            for (const auto& k : list) {
+                std::cout << k << "\n";
+            }
+            return 0;
+        }
+
+        case routes::Put.raw: {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-put <KEY> <VALUE> [--type str|int|float|bool]\n";
+                return 1;
+            }
+            VorCell cell;
+            if (!parseValue(positional[1], type, cell)) {
+                std::cerr << "Error: invalid value for type '" << type << "'\n";
+                return 1;
+            }
+            if (client.put(table, positional[0], cell)) {
+                std::cout << "OK\n";
+                return 0;
+            }
+            std::cerr << "Error: failed to write key in vault '" << vault << "'\n";
+            return 1;
+        }
+
+        case routes::Get.raw: {
+            if (positional.empty()) {
+                std::cerr << "Usage: k-get <KEY>\n";
+                return 1;
+            }
+            VorCell output;
+            if (client.get(table, positional[0], output)) {
+                printCell(output);
+                std::cout << "\n";
+                return 0;
+            }
+            std::cerr << "(not found)\n";
+            return 1;
+        }
+
+        case routes::Erase.raw: {
+            if (positional.empty()) {
+                std::cerr << "Usage: k-del <KEY>\n";
+                return 1;
+            }
+            if (client.erase(table, positional[0])) {
+                std::cout << "OK\n";
+                return 0;
+            }
+            std::cerr << "(not found)\n";
+            return 1;
+        }
+
+        case routes::ScanPrefix.raw: {
+            std::string prefix = positional.empty() ? "" : positional[0];
+            auto rows = client.scanPrefix(table, prefix, limit);
+            for (const auto& f : rows) {
+                std::cout << f.key << "\t";
+                printCell(f.value);
+                std::cout << "\n";
+            }
+            return 0;
+        }
+
+        case routes::LastN.raw: {
+            std::size_t n = positional.empty() ? 10 : static_cast<std::size_t>(std::stoull(positional[0]));
+            auto rows = client.lastN(table, n);
+            for (const auto& f : rows) {
+                std::cout << f.key << "\t";
+                printCell(f.value);
+                std::cout << "\n";
+            }
+            return 0;
+        }
+
+        case routes::SaveNow.raw: {
+            if (client.saveNow()) {
+                std::cout << "OK (vault '" << vault << "' saved and .w compacted)\n";
+                return 0;
+            }
+            std::cerr << "Error: could not save vault '" << vault << "'\n";
+            return 1;
+        }
+
+        case routes::MountOverlay.raw: {
+            if (positional.size() < 4) {
+                std::cerr << "Usage: k-overlay mount <view> <upper> <base>\n";
+                return 1;
+            }
+            if (client.mountOverlay(positional[1], positional[2], positional[3])) {
+                std::cout << "OK (overlay '" << positional[1] << "' mounted: upper="
+                          << positional[2] << ", base=" << positional[3] << ")\n";
+                return 0;
+            }
+            std::cerr << "Error: could not mount overlay '" << positional[1] << "'\n";
+            return 1;
+        }
+
+        case routes::OverlayStatus.raw: {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay status <view>\n";
+                return 1;
+            }
+            OverlayInfo info;
+            if (!client.overlayInfo(positional[1], info)) {
+                std::cerr << "Error: could not query overlay '" << positional[1] << "'\n";
+                return 1;
+            }
+            if (!info.mounted) {
+                std::cout << "UNMOUNTED\n";
+                return 0;
+            }
+            std::cout << "MOUNTED view=" << info.view << " upper=" << info.upper
+                      << " base=" << info.base << "\n";
+            return 0;
+        }
+
+        case routes::UnmountOverlay.raw: {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay unmount <view>\n";
+                return 1;
+            }
+            if (client.unmountOverlay(positional[1])) {
+                std::cout << "OK (overlay '" << positional[1] << "' unmounted)\n";
+                return 0;
+            }
+            std::cerr << "Error: overlay '" << positional[1] << "' is not mounted\n";
+            return 1;
+        }
+
+        case routes::MergeOverlay.raw: {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay merge <view> [target]\n";
+                return 1;
+            }
+            std::string target = positional.size() >= 3 ? positional[2] : std::string();
+            uint64_t records = 0;
+            if (client.mergeOverlay(positional[1], target, &records)) {
+                std::cout << "OK (overlay '" << positional[1] << "' merged " << records
+                          << " record(s))\n";
+                return 0;
+            }
+            std::cerr << "Error: could not merge overlay '" << positional[1] << "'\n";
+            return 1;
+        }
+
+        default:
+            std::cerr << "Error: unsupported IPC route 0x" << std::hex
+                      << resolved_route->raw << std::dec << "\n";
+            return 1;
+    }
 }

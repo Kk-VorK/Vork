@@ -65,7 +65,7 @@ private:
             fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
     }
 
-    bool transact(OpCode op,
+    bool transact(RouteCode route,
                   const std::vector<uint8_t>& req_payload,
                   OpCode& resp_op,
                   std::vector<uint8_t>& resp_payload) {
@@ -77,7 +77,8 @@ private:
 
             const uint32_t seq = seq_counter_++;
             KIPCHeader req_header;
-            req_header.opcode = op;
+            req_header.version = PROTOCOL_VERSION;
+            req_header.route = route;
             req_header.payload_len = static_cast<uint32_t>(req_payload.size());
             req_header.sequence_id = seq;
             auto out_header = req_header.serialize();
@@ -107,7 +108,12 @@ private:
                 return false;
             }
 
-            resp_op = resp_header.opcode;
+            const auto status = resp_header.route.toOpCode();
+            if (!status) {
+                closeConnectionLocked();
+                return false;
+            }
+            resp_op = *status;
             return true;
         }
         return false;
@@ -151,7 +157,7 @@ public:
     [[nodiscard]] bool ping() {
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::PING, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
+        if (!transact(routes::Ping, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
         BufferReader reader(resp);
         std::string greeting;
         return reader.readString(greeting) && greeting == "PONG_KLIBD_V2";
@@ -160,7 +166,7 @@ public:
     [[nodiscard]] bool telemetry(RemoteTelemetry& out) {
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::TELEMETRY, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
+        if (!transact(routes::Telemetry, {}, resp_op, resp) || resp_op != OpCode::OK) return false;
 
         BufferReader reader(resp);
         uint64_t page_size = 0;
@@ -180,7 +186,7 @@ public:
         w.writeString(vault_);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::SAVE_NOW, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(routes::SaveNow, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     // ------------------------------------------------------------------------
@@ -193,7 +199,7 @@ public:
         w.writeString(base);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::MOUNT_OVERLAY, std::move(w).extract(), resp_op, resp) &&
+        return transact(routes::MountOverlay, std::move(w).extract(), resp_op, resp) &&
                resp_op == OpCode::OK;
     }
 
@@ -202,7 +208,7 @@ public:
         w.writeString(view);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::UNMOUNT_OVERLAY, std::move(w).extract(), resp_op, resp) &&
+        return transact(routes::UnmountOverlay, std::move(w).extract(), resp_op, resp) &&
                resp_op == OpCode::OK;
     }
 
@@ -214,7 +220,7 @@ public:
         w.writeString(target);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::MERGE_OVERLAY, std::move(w).extract(), resp_op, resp) ||
+        if (!transact(routes::MergeOverlay, std::move(w).extract(), resp_op, resp) ||
             resp_op != OpCode::OK) {
             return false;
         }
@@ -232,7 +238,7 @@ public:
         w.writeString(view);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::OVERLAY_STATUS, std::move(w).extract(), resp_op, resp) ||
+        if (!transact(routes::OverlayStatus, std::move(w).extract(), resp_op, resp) ||
             resp_op != OpCode::OK) {
             return false;
         }
@@ -255,7 +261,7 @@ public:
         w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::CREATE_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::CreateTable, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -269,7 +275,7 @@ public:
         w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::DROP_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::DropTable, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -283,7 +289,7 @@ public:
         w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::HAS_TABLE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::HasTable, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -297,7 +303,7 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         std::vector<std::string> list;
-        if (!transact(OpCode::TABLES, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::Tables, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return list;
         }
         BufferReader r(resp);
@@ -323,7 +329,7 @@ public:
         w.writeCell(value);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::PUT, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(routes::Put, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     bool get(std::string_view table, std::string_view key, VorCell& output) {
@@ -333,7 +339,7 @@ public:
         w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::GET, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::Get, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -347,7 +353,7 @@ public:
         w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::ERASE, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(routes::Erase, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     [[nodiscard]] bool contains(std::string_view key, std::string_view table = VorDB::DEFAULT_TABLE) {
@@ -357,7 +363,7 @@ public:
         w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::CONTAINS, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::Contains, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return false;
         }
         BufferReader r(resp);
@@ -372,7 +378,7 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         std::vector<std::string> list;
-        if (!transact(OpCode::KEYS, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::Keys, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return list;
         }
         BufferReader r(resp);
@@ -393,7 +399,7 @@ public:
         w.writeString(table);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::SIZE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::Size, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return 0;
         }
         BufferReader r(resp);
@@ -410,7 +416,7 @@ public:
         w.writeString(vault_);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(OpCode::CLEAR_VAULT, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        return transact(routes::ClearVault, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
     }
 
     // ------------------------------------------------------------------------
@@ -429,7 +435,7 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         std::vector<VorDB::QueryResult> out;
-        if (!transact(OpCode::SCAN_PREFIX, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::ScanPrefix, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
@@ -452,7 +458,7 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         std::vector<VorDB::QueryResult> out;
-        if (!transact(OpCode::SCAN_RANGE, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::ScanRange, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
@@ -471,7 +477,7 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         std::vector<VorDB::QueryResult> out;
-        if (!transact(OpCode::LAST_N, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::LastN, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return out;
         }
         BufferReader r(resp);
@@ -487,7 +493,7 @@ public:
 
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        if (!transact(OpCode::PURGE_TTL, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
+        if (!transact(routes::PurgeTtl, std::move(w).extract(), resp_op, resp) || resp_op != OpCode::OK) {
             return 0;
         }
         BufferReader r(resp);

@@ -147,6 +147,34 @@ struct Process {
         return output;
     }
 
+    // Waits for natural process exit and returns its exit code, or -1 on
+    // timeout/signal. Does not send any signal; the destructor still cleans up.
+    int wait(int timeout_ms = 3000) {
+        if (pid <= 0) {
+            terminated = true;
+            return -1;
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            int status = 0;
+            pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid) {
+                terminated = true;
+                pid = -1;
+                return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            }
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                terminated = true;
+                pid = -1;
+                return -1;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return -1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
     bool stop(int wait_ms = 3000) {
         if (pid <= 0) {
             terminated = true;

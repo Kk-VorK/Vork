@@ -247,6 +247,14 @@ KLIB_TEST("ipc/k_cli_commands") {
     CHECK(res.code == 0);
     CHECK(std::filesystem::exists(env.data / "default.k"));
 
+    // Cold inspection works on the saved vault and compacted WAL.
+    res = Process::run({bin, "inspect", (env.data / "default.k").string()}, env_vars);
+    CHECK(res.code == 0);
+    CHECK(res.text.find("VORDB002") != std::string::npos);
+    res = Process::run({bin, "inspect", (env.data / "default.w").string(), "--json"}, env_vars);
+    CHECK(res.code == 0);
+    CHECK(res.text.find("\"valid_frames\": 0") != std::string::npos);
+
     // BusyBox-style invocation: argv[0] = k-<command> via symlinks to the same binary
     for (const char* name : {"k-put", "k-get", "k-scan", "k-del"}) {
         std::filesystem::create_symlink(std::filesystem::path(bin), env.tmp(name));

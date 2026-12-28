@@ -7,6 +7,7 @@
 #include "../sys/moment.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -51,6 +52,33 @@ struct VorKey {
         return key;
     }
 };
+
+// Shared on-disk vault envelope primitives (used by VorDB and cold inspector).
+namespace vault_format {
+
+inline constexpr std::array<char, 8> MAGIC_V1 = {
+    'V', 'O', 'R', 'D', 'B', '0', '0', '1'
+};
+inline constexpr std::array<char, 8> MAGIC_V2 = {
+    'V', 'O', 'R', 'D', 'B', '0', '0', '2'
+};
+inline constexpr std::size_t HEADER_SIZE = 24;
+
+inline void applyCipher(std::vector<uint8_t>& data, uint64_t seed) noexcept {
+    uint64_t state = seed ^ 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        data[i] ^= static_cast<uint8_t>((state >> ((i % 8) * 8)) & 0xFF);
+    }
+}
+
+[[nodiscard]] inline uint64_t checksum(const std::vector<uint8_t>& data) noexcept {
+    return security::computeIntegrity(data);
+}
+
+} // namespace vault_format
 
 class VorDB {
 public:
@@ -124,22 +152,11 @@ private:
     }
 
     static void applyVaultCipher(std::vector<uint8_t>& data, uint64_t seed) noexcept {
-        uint64_t state = seed ^ 0x9E3779B97F4A7C15ULL;
-        for (std::size_t i = 0; i < data.size(); ++i) {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            data[i] ^= static_cast<uint8_t>((state >> ((i % 8) * 8)) & 0xFF);
-        }
+        vault_format::applyCipher(data, seed);
     }
 
     [[nodiscard]] static uint64_t computeChecksum(const std::vector<uint8_t>& data) noexcept {
-        uint64_t hash = 14695981039346656037ULL;
-        for (uint8_t b : data) {
-            hash ^= b;
-            hash *= 1099511628211ULL;
-        }
-        return hash;
+        return vault_format::checksum(data);
     }
 
     bool loadSchemaV1(const std::vector<uint8_t>& body) {
@@ -566,9 +583,8 @@ public:
         uint64_t checksum = computeChecksum(body);
         applyVaultCipher(body, seed);
 
-        std::vector<uint8_t> out(24 + body.size());
-        const char magic[8] = { 'V', 'O', 'R', 'D', 'B', '0', '0', '2' };
-        std::memcpy(out.data(),      magic,     8);
+        std::vector<uint8_t> out(vault_format::HEADER_SIZE + body.size());
+        std::memcpy(out.data(),      vault_format::MAGIC_V2.data(), 8);
         std::memcpy(out.data() + 8,  &seed,     8);
         std::memcpy(out.data() + 16, &checksum, 8);
         std::memcpy(out.data() + 24, body.data(), body.size());
@@ -578,8 +594,8 @@ public:
     bool unpackDB(const std::vector<uint8_t>& raw) {
         if (raw.size() < 24) return false;
 
-        const bool is_v1 = (std::memcmp(raw.data(), "VORDB001", 8) == 0);
-        const bool is_v2 = (std::memcmp(raw.data(), "VORDB002", 8) == 0);
+        const bool is_v1 = (std::memcmp(raw.data(), vault_format::MAGIC_V1.data(), 8) == 0);
+        const bool is_v2 = (std::memcmp(raw.data(), vault_format::MAGIC_V2.data(), 8) == 0);
         if (!is_v1 && !is_v2) return false;
 
         uint64_t seed = 0, expected_checksum = 0;

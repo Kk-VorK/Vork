@@ -1,5 +1,5 @@
 // src/http.cpp
-// Version: v2.5.1 — REST/JSON Plasma Membrane + Web Observability Panel
+// Version: v2.6.0 — REST/JSON Plasma Membrane + Web Observability Panel
 // Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "klib/core/platform.hpp"
+#include "klib/fs/config.hpp"
 #include "klib/ipc/client.hpp"
 #include "klib/ipc/protocol.hpp"
 #include "klib/math/space.hpp"
@@ -785,20 +786,25 @@ std::string load_token(const std::string& token_file) {
     if (const char* env_tok = std::getenv("KLIB_HTTP_TOKEN"); env_tok && *env_tok) {
         return trim(env_tok);
     }
-    std::ifstream ifs(token_file);
-    if (!ifs.is_open()) {
+    std::string loaded;
+    if (!klib::fs::ConfigFile::loadTextAuto(token_file, loaded, nullptr, nullptr)) {
         return {};
     }
+    std::istringstream ifs(loaded);
     std::string line;
+    std::string token;
     while (std::getline(ifs, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#') continue;
         if (line.rfind("KLIB_HTTP_TOKEN=", 0) == 0) {
-            return trim(line.substr(16));
+            token = trim(line.substr(16));
+        } else {
+            token = line;
         }
-        return line;
+        break;
     }
-    return {};
+    klib::security::secureZeroRAM(loaded.data(), loaded.size());
+    return token;
 }
 
 class HttpBridgeServer {
@@ -1149,7 +1155,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"klib-http\",\"version\":\"2.5.1\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"klib-http\",\"version\":\"2.6.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats

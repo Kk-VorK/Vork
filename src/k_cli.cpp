@@ -1,9 +1,12 @@
 #include "klib/core/platform.hpp"
+#include "klib/fs/config.hpp"
+#include "klib/fs/inspector.hpp"
 #include "klib/ipc/client.hpp"
 
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -29,6 +32,9 @@ Usage:
   k-scan   <PREFIX> [--limit N] [--vault VAULT] [--table TABLE] [--sock PATH]
   k-last   <N> [--vault VAULT] [--table TABLE] [--sock PATH]
   k-save   [--vault VAULT] [--sock PATH]
+  k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
+  k-config show <file.x>
+  k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
 
 Optional environment variables:
   KLIB_SOCKET   Path to the socket (default: system path or /run/klibd/vortex.sock)
@@ -53,6 +59,13 @@ void printCell(const VorCell& cell) {
             std::cout << "<bytes:" << v.size() << ">";
         }
     }, cell);
+}
+
+std::optional<fs::ConfigKind> parseConfigKind(std::string_view raw) {
+    if (raw == "generic") return fs::ConfigKind::Generic;
+    if (raw == "acl") return fs::ConfigKind::Acl;
+    if (raw == "token") return fs::ConfigKind::Token;
+    return std::nullopt;
 }
 
 bool parseValue(const std::string& raw, std::string_view type, VorCell& out) {
@@ -94,8 +107,15 @@ int main(int argc, char* argv[]) {
     }
 
     std::string table(VorDB::DEFAULT_TABLE);
+    bool table_explicit = false;
     std::string type = "str";
     std::size_t limit = 0;
+    std::string output_path;
+    bool output_set = false;
+    std::string config_kind = "generic";
+    bool json_output = false;
+    std::string key_filter;
+    bool key_set = false;
 
     // BusyBox-style detection: if argv[0] starts with "k-" and is not "k-cli"
     std::string prog_name = fs_std::path(argv[0]).filename().string();
@@ -127,10 +147,21 @@ int main(int argc, char* argv[]) {
             vault = argv[++i];
         } else if ((arg == "--table" || arg == "-t") && i + 1 < argc) {
             table = argv[++i];
+            table_explicit = true;
         } else if (arg == "--type" && i + 1 < argc) {
             type = argv[++i];
         } else if ((arg == "--limit" || arg == "-l") && i + 1 < argc) {
             limit = static_cast<std::size_t>(std::stoull(argv[++i]));
+        } else if ((arg == "--out" || arg == "-o") && i + 1 < argc) {
+            output_path = argv[++i];
+            output_set = true;
+        } else if (arg == "--kind" && i + 1 < argc) {
+            config_kind = argv[++i];
+        } else if (arg == "--json") {
+            json_output = true;
+        } else if (arg == "--key" && i + 1 < argc) {
+            key_filter = argv[++i];
+            key_set = true;
         } else if (arg == "--help" || arg == "-h") {
             printHelp();
             return 0;
@@ -257,6 +288,94 @@ int main(int argc, char* argv[]) {
         }
         std::cerr << "Error: could not save vault '" << vault << "'\n";
         return 1;
+    }
+
+    if (command == "config") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-config compile <in.txt> [-o <out.x>] | show <file.x>\n";
+            return 1;
+        }
+        const std::string& sub = positional[0];
+        if (sub == "compile") {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]\n";
+                return 1;
+            }
+            const auto kind = parseConfigKind(config_kind);
+            if (!kind) {
+                std::cerr << "Error: invalid config kind '" << config_kind
+                          << "' (expected generic|acl|token)\n";
+                return 1;
+            }
+            fs_std::path input(positional[1]);
+            fs_std::path output(output_path);
+            if (!output_set) {
+                output = input;
+                output.replace_extension(".x");
+            }
+
+            std::vector<uint8_t> raw;
+            std::error_code read_ec;
+            if (!platform::read_file(input, raw, &read_ec)) {
+                std::cerr << "Error: could not read '" << input.string() << "': "
+                          << read_ec.message() << "\n";
+                return 1;
+            }
+            std::string text;
+            if (!raw.empty()) {
+                text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+            }
+
+            fs::ConfigDocument doc;
+            doc.kind = *kind;
+            doc.text = std::move(text);
+            std::string error;
+            if (!fs::ConfigFile::writeFile(output, doc, &error)) {
+                std::cerr << "Error: " << error << "\n";
+                return 1;
+            }
+            std::cout << "OK (" << output.string() << ")\n";
+            return 0;
+        }
+        if (sub == "show") {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-config show <file.x>\n";
+                return 1;
+            }
+            fs::ConfigDocument doc;
+            std::string error;
+            if (!fs::ConfigFile::readDocument(positional[1], doc, &error)) {
+                std::cerr << "Error: " << error << "\n";
+                return 1;
+            }
+            std::cout.write(doc.text.data(), static_cast<std::streamsize>(doc.text.size()));
+            return 0;
+        }
+        std::cerr << "Unknown config subcommand: " << sub << "\n";
+        return 1;
+    }
+
+    if (command == "inspect") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]\n";
+            return 1;
+        }
+        fs::InspectOptions options;
+        if (table_explicit) options.table = table;
+        if (key_set) options.key = key_filter;
+
+        fs::InspectionResult result;
+        std::string error;
+        if (!fs::Inspector::inspectFile(positional[0], result, &error)) {
+            std::cerr << "Error: " << (error.empty() ? result.error : error) << "\n";
+            return 1;
+        }
+        if (json_output) {
+            std::cout << fs::Inspector::renderJson(result, options);
+        } else {
+            std::cout << fs::Inspector::renderText(result, options);
+        }
+        return fs::Inspector::isHealthy(result) ? 0 : 1;
     }
 
     std::cerr << "Unknown command: " << command << "\n";

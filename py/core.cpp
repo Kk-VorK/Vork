@@ -83,8 +83,8 @@ void registerVor(py::module_& m, const char* class_name) {
         }, py::arg("port") = OutputPort::PythonOut,
            "Decrypts, verifies integrity and returns the data (or None if invalid)")
         .def("ingest_binary", [](VorData<T>& self, const std::string& raw_bytes, InputPort port) {
-            std::vector<uint8_t> vec(raw_bytes.begin(), raw_bytes.end());
-            return self.ingestBinary(vec, port);
+            const auto* data = reinterpret_cast<const uint8_t*>(raw_bytes.data());
+            return self.ingestBinary(std::span<const uint8_t>(data, raw_bytes.size()), port);
         }, py::arg("data_bytes"), py::arg("port") = InputPort::PythonIn)
         .def("export_binary", [](const VorData<T>& self, OutputPort port) -> py::bytes {
             auto vec = self.exportBinary(port);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(klib VERSION 2.6.0 LANGUAGES CXX)
+project(klib VERSION 2.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -119,6 +119,7 @@ add_executable(klib_tests
     tests/test_config.cpp
     tests/test_inspector.cpp
     tests/test_integration.cpp
+    tests/test_overlay.cpp
     tests/test_security.cpp
     tests/test_platform.cpp
 )
@@ -136,6 +137,7 @@ add_test(NAME klib_vault    COMMAND klib_tests vault)
 add_test(NAME klib_config   COMMAND klib_tests config)
 add_test(NAME klib_inspector COMMAND klib_tests inspector)
 add_test(NAME klib_ipc      COMMAND klib_tests ipc)
+add_test(NAME klib_overlay  COMMAND klib_tests overlay)
 add_test(NAME klib_http     COMMAND klib_tests http)
 add_test(NAME klib_security COMMAND klib_tests security)
 add_test(NAME klib_platform COMMAND klib_tests platform)

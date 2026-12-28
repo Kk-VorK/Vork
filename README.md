@@ -1,6 +1,6 @@
 # klib — Eukaryotic Cellular Architecture, VorDB Engine and `klibd` Daemon
 
-**Version:** `v2.6.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13
+**Version:** `v2.7.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13
 
 `klib` is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries require no external runtime dependencies; building the project does require **Eigen3**, **Python 3** and **pybind11** (see section 4).
 
@@ -10,15 +10,15 @@
 
 The architecture organizes the system into three concentric layers inspired by a **eukaryotic cell** and by the geometry of an inner bipyramid with an enclosing cube:
 
-| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v2.6.0`) |
+| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v2.7.0`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL, `.k` vaults (`VORDB002`), cold read-only inspector and sealed `VORCFG01` (`.x`) configuration. | **100% CLOSED** |
-| **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `klibd`, `VorClient`, `k-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/klibd/vortex.sock`, `0660` permissions), `KIPC0001` binary protocol, namespace shared by the socket group + optional granular per-UID ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`) and BusyBox-style CLI suite with `config` and `inspect` commands. | **100% CLOSED** |
+| **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present), composable overlay views (`OverlayDB`), cold read-only inspector and sealed `VORCFG01` (`.x`) configuration. | **100% CLOSED** |
+| **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `klibd`, `VorClient`, `k-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/klibd/vortex.sock`, `0660` permissions), `KIPC0001` binary protocol, namespace shared by the socket group + optional granular per-UID ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect` and `overlay` commands. | **100% CLOSED** |
 | **Layer 3** | **Plasma Membrane**<br>*(External Boundary)* | `klib-redis` (`src/redis.cpp`), `klib-http` (`src/http.cpp`), `sdk/python/` (`klib_sdk`) | RESP2 gateway with optional AUTH and strict limits, typed REST/JSON API (`R3`, `Moment`, `bytes`) with a protected web panel and CSP headers, and a self-contained Python SDK. | **100% CLOSED** |
 
 ---
 
-## 2. Consolidated Evolution (`v1.0.0` → `v2.6.0`)
+## 2. Consolidated Evolution (`v1.0.0` → `v2.7.0`)
 
 * **`v1.0.0` – `v2.1.0` (Layers 1 and 2 Completed):** Multi-table `VorDB` engine with `std::shared_mutex`, binary `VORWAL01` journal with `fdatasync()`, atomic `VORDB002` format (`.k`), `klibd` daemon with `0660` socket and optional granular ACL (`--acl-file`), and `k-cli` suite.
 * **`v2.2.0` (Layer 3 Opens — RESP Bridge):** `klib-redis` binary (`src/redis.cpp`) in pure C++23 with RESP2 protocol support for standard Redis ecosystem clients.
@@ -27,6 +27,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v2.5.0` (Layer 3 Completed, Hardening and Tests):** `sdk/python/klib_client.py` and `sdk/python/klib_store.py` clients with zero external dependencies and exact binary serialization of raw date/time fields in `Moment`; native `pybind11` bindings (`klib.so`) and Python package `klib_sdk`; CTest suite with unit, integration and security tests; IPC, HTTP and Redis hardening (optional ACL, limits, timeouts, unfiltered login shell, CSP and optional AUTH). Unified version `2.5.0` across build, binaries and documentation.
 * **`v2.5.1` (English API Migration):** Full migration of source code, comments, logs, identifiers, tests and documentation to English while preserving on-disk/network compatibility (`VORDB001`, `VORDB002`, `VORWAL01`, `KIPC0001`), protocol byte values and external interfaces. `/v1/stats` keys and the Python SDK now use English names (`page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations`, `active_vaults`), and the CTest suite includes the `platform` suite.
 * **`v2.6.0` (Cold Inspection and Sealed `.x` Configuration):** `VORCFG01` sealed binary configuration (`include/klib/fs/config.hpp`) with `k-cli config compile|show` and `--kind generic|acl|token`, automatically loaded from sealed `.x` files by `klibd --acl-file`, `klib-http --token-file` and `klib-redis --token-file` (failing closed on corruption); read-only cold inspector (`include/klib/fs/inspector.hpp`) and `k-cli inspect` for `.k` (`VORDB001`/`VORDB002`) and `.w` (`VORWAL01`) with FNV-1a verification, per-table metrics, key lookup and text/JSON output. CTest now runs 10 suites (adding `config` and `inspector`).
+* **`v2.7.0` (Overlay Vaults):** `OverlayDB` (`include/klib/db/overlay.hpp`) composes a read-only `base` vault with a writable `upper` vault; all mutations go to `upper`, and key/table tombstones hide base entries without touching base files. `VORDB003` extends the `.k` container with table modes and key tombstones (plain vaults remain `VORDB002`), and `VORWAL01` gains `TOMBSTONE_KEY`, `TOMBSTONE_TABLE`, `CREATE_TABLE` and `CLEAR_OVERLAY` operations. `klibd --overlay` (and dynamic `MOUNT_OVERLAY`/`UNMOUNT_OVERLAY`/`MERGE_OVERLAY`/`OVERLAY_STATUS`), `k-cli overlay` and `/v1/overlay/{view}` plus `/v1/overlay/{view}/merge` expose lifecycle and controlled promotion; `MERGE_OVERLAY` atomically materializes a clean merged snapshot (`VORDB002`). CTest now runs 11 suites (adding `overlay`).
 
 ---
 
@@ -35,12 +36,12 @@ The architecture organizes the system into three concentric layers inspired by a
 ```text
 klib/
 ├── CMakeLists.txt                  # Unified C++23 build (klibd, k-cli, klib-redis, klib-http, klib.so, klib_tests)
-├── README.md                       # Main documentation v2.6.0
+├── README.md                       # Main documentation v2.7.0
 ├── ROADMAP.md                      # Roadmap and consolidated milestones
 ├── include/klib/
 │   ├── core/                       # vor.hpp, memguard.hpp, platform.hpp, time.hpp, traits.hpp, viewers
-│   ├── db/                         # vordb.hpp, wal.hpp, index.hpp
-│   ├── fs/                         # vault.hpp (VORDB002), config.hpp (VORCFG01), inspector.hpp
+│   ├── db/                         # vordb.hpp, overlay.hpp, wal.hpp, index.hpp
+│   ├── fs/                         # vault.hpp (VORDB002/VORDB003), config.hpp (VORCFG01), inspector.hpp
 │   ├── ipc/                        # protocol.hpp (KIPC0001), client.hpp (VorClient)
 │   ├── math/                       # space.hpp (Real, R<N>, Tau, SpacetimePoint)
 │   └── sys/                        # instant.hpp, hardware.hpp, moment.hpp
@@ -53,7 +54,7 @@ klib/
 ├── sdk/python/
 │   ├── klib_client.py              # Self-contained Python SDK (zero external dependencies)
 │   └── klib_store.py               # High-level layer (JSON tables, TTL cache)
-├── tests/                          # CTest suite (10 suites: unit, config, inspector, integration, security and platform)
+├── tests/                          # CTest suite (11 suites: unit, config, inspector, overlay, integration, security and platform)
 ├── systemd/
 │   ├── klibd.service               # systemd service for the IPC core
 │   ├── klib-http.service           # systemd service for the HTTP Plasma Membrane
@@ -80,7 +81,7 @@ klib/
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build build -j$(nproc)
 
-# 2. Run the complete suite (10 suites: vor, vordb, wal, vault, config, inspector, ipc, http, security, platform)
+# 2. Run the complete suite (11 suites: vor, vordb, wal, vault, config, inspector, ipc, overlay, http, security, platform)
 ctest --test-dir build --output-on-failure
 
 # 3. Verify the native module before installing
@@ -123,7 +124,7 @@ sudo systemctl enable --now klibd.service klib-http.service
   * `<uid> = *` or `<uid> = * :rw|:ro` as a wildcard for all vaults.
   * Without `--acl-file`, any client with access to the socket can operate on any vault.
 * ACL and token files may be plain text or sealed `VORCFG01` (`.x`) artifacts. Detection is by the `VORCFG01` magic; `k-cli config compile` seals a file (`0600`) and `k-cli config show` validates and displays it. Corrupted or malformed sealed files fail closed on startup (`klibd`, `klib-http`, `klib-redis`) instead of falling back to plain text.
-* On disk, vaults are stored as `<vault>.k` (`VORDB002`) and `<vault>.w` (`VORWAL01`) **without UID prefixes**; `klibd` ignores the UID when constructing the internal file name.
+* On disk, vaults are stored as `<vault>.k` (`VORDB002`, or `VORDB003` when overlay tombstones/table modes are present) and `<vault>.w` (`VORWAL01`) **without UID prefixes**; `klibd` ignores the UID when constructing the internal file name. Overlay `base` files are loaded read-only, never modified or saved, and never get a base `.w` created; only explicit controlled promotion (`MERGE_OVERLAY` targeting `base`) atomically replaces the base snapshot.
 * "Encryption" of RAM and `.k` files is XOR obfuscation with a session key plus FNV-1a integrity: it is not authenticated cryptographic encryption. The `KIPC0001` IPC protocol validates a 16-byte header, a maximum 32 MiB payload, 15 s timeouts and up to 128 concurrent clients.
 
 ### Layer 3 — HTTP and Redis
@@ -137,7 +138,7 @@ sudo systemctl enable --now klibd.service klib-http.service
 
 ### A. REST/JSON API (`klib-http` on `127.0.0.1:8085`)
 
-`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`2.6.0`).
+`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`2.7.0`).
 
 ```bash
 export KLIB_HTTP_TOKEN=$(grep '^KLIB_HTTP_TOKEN=' /etc/klibd/http.token | cut -d= -f2)
@@ -161,6 +162,21 @@ curl -s -X PUT -H "Authorization: Bearer $KLIB_HTTP_TOKEN" \
 ```
 
 `/v1/stats` returns the English telemetry keys `page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations` and `active_vaults` (along with `vault` and `total_records`).
+
+Overlay administration is available under `/v1/overlay/{view}` (`POST` with `{"upper":"...","base":"..."}` to mount, `GET` for status, `DELETE` to unmount) and `POST /v1/overlay/{view}/merge` (optional `{"target":"..."}`; empty target promotes into the upper vault and detaches, `base` performs controlled promotion, or a new name writes a standalone snapshot).
+
+```bash
+# Mount an overlay view, write through it, inspect it, then merge it
+curl -s -X POST -H "Authorization: Bearer $KLIB_HTTP_TOKEN" \
+  -d '{"upper":"work","base":"prod"}' http://127.0.0.1:8085/v1/overlay/prod_view
+curl -s -X PUT -H "Authorization: Bearer $KLIB_HTTP_TOKEN" \
+  -d '{"type":"string","value":"staged"}' \
+  "http://127.0.0.1:8085/v1/kv/sensors/k1?vault=prod_view"
+curl -s "http://127.0.0.1:8085/v1/overlay/prod_view" \
+  -H "Authorization: Bearer $KLIB_HTTP_TOKEN"
+curl -s -X POST -H "Authorization: Bearer $KLIB_HTTP_TOKEN" \
+  -d '{"target":"prod"}' http://127.0.0.1:8085/v1/overlay/prod_view/merge
+```
 
 ### B. RESP/Redis Bridge (`klib-redis` on `127.0.0.1:6379`)
 
@@ -201,7 +217,16 @@ k-save --vault prod
 k-cli config compile acl.conf --kind acl -o acl.x
 k-cli config show acl.x
 k-cli inspect /var/lib/klibd/prod.k --table sessions --key node_pos --json
+
+# Overlay vaults (base is loaded read-only; mutations go to upper)
+k-cli overlay mount prod_view work prod
+k-cli --vault prod_view put api_key "staged" --table sessions
+k-cli overlay status prod_view
+k-cli overlay merge prod_view prod   # controlled promotion into base (or omit target for upper)
+k-cli overlay unmount prod_view
 ```
+
+`klibd` can also mount overlays at startup with `--overlay <view>:<upper>:<base>` (or shorthand `--overlay <upper>:<base>`). Overlay key/table tombstones and table modes are stored in `VORDB003` upper snapshots and replayed from `VORWAL01` (`TOMBSTONE_KEY` `0x05`, `TOMBSTONE_TABLE` `0x06`, `CREATE_TABLE` `0x07`, `CLEAR_OVERLAY` `0x08`); merged snapshots are clean `VORDB002` vaults.
 
 ---
 
@@ -210,7 +235,7 @@ k-cli inspect /var/lib/klibd/prod.k --table sessions --key node_pos --json
 See `ROADMAP.md` for details.
 
 * **Completed — `v2.6.0`:** cold read-only `k-inspect` for `.k`/`.w` files (FNV-1a verification, metrics, text/JSON) and `VORCFG01` sealed `.x` configuration with `k-cli config` (`compile` / `show`).
-* **`v2.7.0` — Overlay Vaults:** layered views (`base:ro` + `upper:rw`) with tombstones and `MERGE_OVERLAY` to promote validated changes to the base.
+* **Completed — `v2.7.0`:** overlay vaults (`base:ro` + `upper:rw`) with key/table tombstones, `VORDB003` overlay snapshots, `VORWAL01` tombstone operations, `klibd --overlay`, IPC/CLI/HTTP overlay administration and atomic `MERGE_OVERLAY` promotion.
 * **`v2.8.0` — Docker Integration and Migration Tools:** containerized deployment (images, volumes, compose/systemd integration) and migration/import tools for existing data and configuration.
 * **`v2.9.0` — `KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` Binary Routing:** compact 3×3-bit opcode layout with $O(1)$ domain/verb/mode dispatch.
 * **`v3.0.0+`:** encrypted inter-node transport (`klib/net`) and clustering, multi-language SDKs/translators, and advanced operations with verified backups.

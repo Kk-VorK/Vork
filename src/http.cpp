@@ -1,5 +1,5 @@
 // src/http.cpp
-// Version: v2.6.0 — REST/JSON Plasma Membrane + Web Observability Panel
+// Version: v2.7.0 — REST/JSON Plasma Membrane + Web Observability Panel
 // Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
@@ -1155,7 +1155,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"klib-http\",\"version\":\"2.6.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"klib-http\",\"version\":\"2.7.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats
@@ -1189,6 +1189,72 @@ private:
                 return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"save_failed"})"};
             }
             return {200, "OK", "application/json", "{\"ok\":true,\"saved\":true,\"vault\":\"" + json_escape(vault) + "\"}"};
+        }
+
+        // /v1/overlay/{view} -> mount (POST), status (GET), unmount (DELETE)
+        if (parts.size() == 3 && parts[0] == "v1" && parts[1] == "overlay") {
+            const std::string& view = parts[2];
+            if (!klib::ipc::isValidVaultName(view)) {
+                return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
+            }
+            if (req.method == "GET") {
+                klib::ipc::OverlayInfo info;
+                if (!client.overlayInfo(view, info)) {
+                    return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"overlay_status_failed"})"};
+                }
+                return {200, "OK", "application/json",
+                        std::string("{\"ok\":true,\"mounted\":") +
+                        (info.mounted ? "true" : "false") +
+                        ",\"view\":\"" + json_escape(info.view) +
+                        "\",\"upper\":\"" + json_escape(info.upper) +
+                        "\",\"base\":\"" + json_escape(info.base) + "\"}"};
+            }
+            if (req.method == "POST") {
+                auto upper = extract_json_value_raw(req.body, "upper");
+                auto base = extract_json_value_raw(req.body, "base");
+                if (!upper || !base || !klib::ipc::isValidVaultName(*upper) ||
+                    !klib::ipc::isValidVaultName(*base) || *upper == *base || view == *base) {
+                    return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_overlay_mount"})"};
+                }
+                if (!client.mountOverlay(view, *upper, *base)) {
+                    return {400, "Bad Request", "application/json", R"({"ok":false,"error":"mount_failed"})"};
+                }
+                return {200, "OK", "application/json",
+                        "{\"ok\":true,\"mounted\":true,\"view\":\"" + json_escape(view) +
+                        "\",\"upper\":\"" + json_escape(*upper) +
+                        "\",\"base\":\"" + json_escape(*base) + "\"}"};
+            }
+            if (req.method == "DELETE") {
+                if (!client.unmountOverlay(view)) {
+                    return {404, "Not Found", "application/json", R"({"ok":false,"error":"overlay_not_mounted"})"};
+                }
+                return {200, "OK", "application/json",
+                        "{\"ok\":true,\"unmounted\":true,\"view\":\"" + json_escape(view) + "\"}"};
+            }
+        }
+
+        // POST /v1/overlay/{view}/merge -> materialize overlay view
+        if (req.method == "POST" && parts.size() == 4 && parts[0] == "v1" &&
+            parts[1] == "overlay" && parts[3] == "merge") {
+            const std::string& view = parts[2];
+            if (!klib::ipc::isValidVaultName(view)) {
+                return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
+            }
+            std::string target;
+            if (auto raw_target = extract_json_value_raw(req.body, "target")) {
+                target = trim(*raw_target);
+            }
+            if (!target.empty() && !klib::ipc::isValidVaultName(target)) {
+                return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_target"})"};
+            }
+            uint64_t records = 0;
+            if (!client.mergeOverlay(view, target, &records)) {
+                return {400, "Bad Request", "application/json", R"({"ok":false,"error":"merge_failed"})"};
+            }
+            return {200, "OK", "application/json",
+                    "{\"ok\":true,\"merged\":true,\"view\":\"" + json_escape(view) +
+                    "\",\"target\":\"" + json_escape(target) +
+                    "\",\"records\":" + std::to_string(records) + "}"};
         }
 
         // GET /v1/tables

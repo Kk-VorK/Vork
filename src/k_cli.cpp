@@ -32,6 +32,10 @@ Usage:
   k-scan   <PREFIX> [--limit N] [--vault VAULT] [--table TABLE] [--sock PATH]
   k-last   <N> [--vault VAULT] [--table TABLE] [--sock PATH]
   k-save   [--vault VAULT] [--sock PATH]
+  k-overlay mount <view> <upper> <base> [--sock PATH]
+  k-overlay status <view> [--sock PATH]
+  k-overlay unmount <view> [--sock PATH]
+  k-overlay merge <view> [target] [--sock PATH]
   k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
   k-config show <file.x>
   k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
@@ -287,6 +291,75 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         std::cerr << "Error: could not save vault '" << vault << "'\n";
+        return 1;
+    }
+
+    if (command == "overlay") {
+        if (positional.empty()) {
+            std::cerr << "Usage: k-overlay mount <view> <upper> <base> | "
+                         "status <view> | unmount <view> | merge <view> [target]\n";
+            return 1;
+        }
+        const std::string& sub = positional[0];
+        if (sub == "mount") {
+            if (positional.size() < 4) {
+                std::cerr << "Usage: k-overlay mount <view> <upper> <base>\n";
+                return 1;
+            }
+            if (client.mountOverlay(positional[1], positional[2], positional[3])) {
+                std::cout << "OK (overlay '" << positional[1] << "' mounted: upper="
+                          << positional[2] << ", base=" << positional[3] << ")\n";
+                return 0;
+            }
+            std::cerr << "Error: could not mount overlay '" << positional[1] << "'\n";
+            return 1;
+        }
+        if (sub == "status") {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay status <view>\n";
+                return 1;
+            }
+            OverlayInfo info;
+            if (!client.overlayInfo(positional[1], info)) {
+                std::cerr << "Error: could not query overlay '" << positional[1] << "'\n";
+                return 1;
+            }
+            if (!info.mounted) {
+                std::cout << "UNMOUNTED\n";
+                return 0;
+            }
+            std::cout << "MOUNTED view=" << info.view << " upper=" << info.upper
+                      << " base=" << info.base << "\n";
+            return 0;
+        }
+        if (sub == "unmount") {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay unmount <view>\n";
+                return 1;
+            }
+            if (client.unmountOverlay(positional[1])) {
+                std::cout << "OK (overlay '" << positional[1] << "' unmounted)\n";
+                return 0;
+            }
+            std::cerr << "Error: overlay '" << positional[1] << "' is not mounted\n";
+            return 1;
+        }
+        if (sub == "merge") {
+            if (positional.size() < 2) {
+                std::cerr << "Usage: k-overlay merge <view> [target]\n";
+                return 1;
+            }
+            std::string target = positional.size() >= 3 ? positional[2] : std::string();
+            uint64_t records = 0;
+            if (client.mergeOverlay(positional[1], target, &records)) {
+                std::cout << "OK (overlay '" << positional[1] << "' merged " << records
+                          << " record(s))\n";
+                return 0;
+            }
+            std::cerr << "Error: could not merge overlay '" << positional[1] << "'\n";
+            return 1;
+        }
+        std::cerr << "Unknown overlay subcommand: " << sub << "\n";
         return 1;
     }
 

@@ -50,7 +50,7 @@
 ### `v2.5.0` — Layer 3 Completed, Python SDK, Bindings, CTest and Hardening
 - **Python SDK (`sdk/python/klib_client.py`, `klib_store.py`):** HTTP client and high-level layer with no external dependencies, with exact binary serialization of raw date/time fields in `Moment`; installed as package `klib_sdk`.
 - **Native `pybind11` Bindings:** `klib.so` module (`py/module.cpp`, `core.cpp`, `math.cpp`, `sys.cpp`) with GIL release in `VorDB` operations.
-- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0).
+- **CTest Suite:** Unit (`vor`, `vordb`, `wal`, `vault`, `platform`), integration (`ipc`, `http`) and security (`security`) tests, runnable with `ctest --test-dir build --output-on-failure` (8 suites at v2.5.0; extended to 10 at v2.6.0 and 11 at v2.7.0).
 - **IPC/HTTP/Redis Hardening:**
   * `klibd`: optional granular per-UID ACL (`--acl-file`, format `UID = vault:rw|ro`, using `SO_PEERCRED`), no UID prefixes in `.k`/`.w` files, 15 s timeouts, 128-client limit and orderly shutdown.
   * `klib-http`: minimal login shell on `/` and `/ui` without leaking routes or version, panel and `/v1/*` protected by `Bearer`/session cookie, CSP and hardening headers, query limits (`limit=100` default, maximum `1000`), 15 s deadline, 1 MiB body and 64 KiB headers.
@@ -63,7 +63,7 @@
 - **English Telemetry and SDK:** `/v1/stats` JSON keys and Python SDK dataclasses now use `page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations` and `active_vaults`.
 - **Documentation and Versioning:** `CMakeLists.txt`, `src/http.cpp` (`/v1/health`), `README.md` and `ROADMAP.md` aligned to `2.5.1`; documentation reflects the 8 CTest suites including `platform`.
 
-### `v2.6.0` — Cold Inspection and Sealed Binary Configuration (`.x`) *(Current)*
+### `v2.6.0` — Cold Inspection and Sealed Binary Configuration (`.x`)
 - **Read-Only Cold Inspector (`include/klib/fs/inspector.hpp`):** Parses `.k` (`VORDB001`/`VORDB002`) and `.w` (`VORWAL01`) files without opening `klibd` or modifying the file; verifies header, FNV-1a payload/frame checksums, structural schema, record counts, trailing bytes/truncation, per-table metrics, WAL operation counts and tables.
 - **`k-cli inspect`:** BusyBox-compatible `k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]` with human-readable or JSON output and exit code `0` only for healthy files (`1` for corruption, truncation or unknown format).
 - **Sealed `.x` Format (`VORCFG01`, `include/klib/fs/config.hpp`):** 32-byte header (`VORCFG01` magic, version, flags, payload length, 64-bit seed, FNV-1a plaintext checksum) with XOR-stream sealing routed through `VorData` validation; written atomically with `0600` permissions and fails closed on corruption, invalid flags/version or malformed payload.
@@ -71,14 +71,17 @@
 - **Sealed ACL and Token Files in Bridges/Daemon:** `klibd --acl-file`, `klib-http --token-file` and `klib-redis --token-file` accept either plain-text files or sealed `.x` artifacts via magic auto-detection; a corrupted sealed file aborts startup instead of falling back.
 - **CTest Suite Expanded to 10 Suites:** Added `config` and `inspector` suites (unit, CLI and BusyBox invocations), extended `ipc` integration tests with cold inspection, and `security` tests for sealed ACL/token files and fail-closed startup.
 
+### `v2.7.0` — Overlay Vaults *(Current)*
+- **Layered Views (`OverlayDB`, `include/klib/db/overlay.hpp`):** Composes a read-only `base` `VorDB` with a writable `upper` `VorDB`; reads resolve `upper` active record → `upper` key tombstone (not found, no fallback) → `base` active record. Tables/keys support `Merged`, `Detached` and `Deleted` states, and scans/keys/size/lastN merge visible entries deterministically.
+- **Upper-Only Mutations and Isolation:** `Put`, `Erase`, `DropTable`, `CreateTable`, `Clear` and purge operations write strictly to `upper`; base keys/tables remain untouched and deletions record key/table tombstones. Base `.k` is loaded read-only (optional base `.w` is replayed in memory only) and never saved; base/upper names are reserved while mounted.
+- **On-Disk Compatibility (`VORDB003`, `VORWAL01`):** Plain vaults keep emitting `VORDB002`. Overlay snapshots with tombstones or non-`Merged` table modes use `VORDB003` (24-byte header, same checksum/XOR envelope, per-table mode/record/tombstone sections). `VORWAL01` keeps `PUT`/`ERASE`/`DROP_TABLE`/`CLEAR` byte values and appends `TOMBSTONE_KEY` (`0x05`), `TOMBSTONE_TABLE` (`0x06`), `CREATE_TABLE` (`0x07`) and `CLEAR_OVERLAY` (`0x08`). Cold inspector understands `VORDB003` and the new WAL operations.
+- **Daemon, IPC, CLI and HTTP:** `klibd --overlay <view>:<upper>:<base>` (or `<upper>:<base>`) mounts overlays at startup. `KIPC0001` gains `MOUNT_OVERLAY` (`0x32`), `UNMOUNT_OVERLAY` (`0x33`), `MERGE_OVERLAY` (`0x34`) and `OVERLAY_STATUS` (`0x35`) with matching `VorClient` methods. `k-cli overlay mount|status|unmount|merge` and authenticated `/v1/overlay/{view}` (`POST`/`GET`/`DELETE`) plus `/v1/overlay/{view}/merge` (`POST`) expose administration.
+- **Controlled Promotion (`MERGE_OVERLAY`):** Materializes a clean standalone `VorDB` (no tombstones/table modes, timestamps preserved, output `VORDB002`) under the per-vault lock. Default/empty or `upper` target atomically writes `<upper>.k`, truncates `<upper>.w` and detaches the view; `base` target promotes atomically into `<base>.k`, clears upper and keeps the overlay mounted; any other unused name writes a standalone snapshot without disturbing the mount.
+- **CTest Suite Expanded to 11 Suites:** Added `overlay` covering layered reads/shadowing, key/table tombstones, clear/detach semantics, `VORDB003`/WAL roundtrips, daemon persistence across restart, base read-only verification, all merge targets, IPC/`VorClient`, CLI and HTTP routes.
+
 ---
 
 ## Upcoming Stages
-
-### `v2.7.0` — Overlay Vaults
-- **Layered Views:** Evolution of `--acl-file` / `.x` configuration to mount layered vaults (`base:ro` + `upper:rw`, *union mount* style).
-- **Isolation for Untrusted Processes/AI Agents:** Read base vaults without modifying them and write to an independent upper layer with tombstone support for logical deletions.
-- **Controlled Promotion (`MERGE_OVERLAY`):** Administrative command to validate and promote changes from the upper layer into the base vault.
 
 ### `v2.8.0` — Docker Integration and Migration Tools
 - **Containerized Deployment:** Official `klibd`, `klib-http` and `klib-redis` container images with persistent `/var/lib/klibd` volumes, Docker Compose integration and socket/network configuration.

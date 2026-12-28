@@ -50,6 +50,12 @@ enum class OpCode : uint8_t {
     SAVE_NOW     = 0x30,
     TELEMETRY    = 0x31,
 
+    // Overlay vault administration (Client -> Daemon)
+    MOUNT_OVERLAY   = 0x32,
+    UNMOUNT_OVERLAY = 0x33,
+    MERGE_OVERLAY   = 0x34,
+    OVERLAY_STATUS  = 0x35,
+
     // Responses (Daemon -> Client)
     OK           = 0x80,
     NOT_FOUND    = 0x81,

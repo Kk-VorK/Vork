@@ -21,6 +21,13 @@ struct RemoteTelemetry {
     uint64_t active_vaults{0};
 };
 
+struct OverlayInfo {
+    bool mounted{false};
+    std::string view;
+    std::string upper;
+    std::string base;
+};
+
 // Thread-safe proxy client to communicate with klibd over a Unix Domain Socket.
 // Mirrors the VorDB interface exactly so applications stay transport-agnostic.
 class VorClient {
@@ -174,6 +181,69 @@ public:
         OpCode resp_op{};
         std::vector<uint8_t> resp;
         return transact(OpCode::SAVE_NOW, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+    }
+
+    // ------------------------------------------------------------------------
+    // Overlay Vaults
+    // ------------------------------------------------------------------------
+    bool mountOverlay(std::string_view view, std::string_view upper, std::string_view base) {
+        BufferWriter w;
+        w.writeString(view);
+        w.writeString(upper);
+        w.writeString(base);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        return transact(OpCode::MOUNT_OVERLAY, std::move(w).extract(), resp_op, resp) &&
+               resp_op == OpCode::OK;
+    }
+
+    bool unmountOverlay(std::string_view view) {
+        BufferWriter w;
+        w.writeString(view);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        return transact(OpCode::UNMOUNT_OVERLAY, std::move(w).extract(), resp_op, resp) &&
+               resp_op == OpCode::OK;
+    }
+
+    bool mergeOverlay(std::string_view view,
+                      std::string_view target = {},
+                      uint64_t* merged_records = nullptr) {
+        BufferWriter w;
+        w.writeString(view);
+        w.writeString(target);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        if (!transact(OpCode::MERGE_OVERLAY, std::move(w).extract(), resp_op, resp) ||
+            resp_op != OpCode::OK) {
+            return false;
+        }
+        if (merged_records != nullptr) {
+            BufferReader r(resp);
+            uint64_t count = 0;
+            if (!r.readU64(count)) return false;
+            *merged_records = count;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool overlayInfo(std::string_view view, OverlayInfo& out) {
+        BufferWriter w;
+        w.writeString(view);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        if (!transact(OpCode::OVERLAY_STATUS, std::move(w).extract(), resp_op, resp) ||
+            resp_op != OpCode::OK) {
+            return false;
+        }
+        BufferReader r(resp);
+        uint8_t mounted = 0;
+        if (!r.readU8(mounted) || !r.readString(out.view) ||
+            !r.readString(out.upper) || !r.readString(out.base)) {
+            return false;
+        }
+        out.mounted = (mounted == 1);
+        return true;
     }
 
     // ------------------------------------------------------------------------

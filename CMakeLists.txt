@@ -141,3 +141,10 @@ add_test(NAME klib_overlay  COMMAND klib_tests overlay)
 add_test(NAME klib_http     COMMAND klib_tests http)
 add_test(NAME klib_security COMMAND klib_tests security)
 add_test(NAME klib_platform COMMAND klib_tests platform)
+add_test(NAME klib_migrate
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_klib_migrate.py
+        $<TARGET_FILE:klibd>
+        $<TARGET_FILE:klib-http>
+)
+set_tests_properties(klib_migrate PROPERTIES TIMEOUT 120)

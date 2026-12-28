@@ -372,9 +372,16 @@ public:
 // Per-line format: <subject> = <vault>:rw|<vault>:ro[, ...] or <subject> = * [:rw|:ro]
 class VaultAcl {
 public:
+    static constexpr uint8_t ReadBit  = 1u << 0;
+    static constexpr uint8_t WriteBit = 1u << 1;
+    static constexpr uint8_t ReadWriteBits = static_cast<uint8_t>(ReadBit | WriteBit);
+
     struct Permission {
-        bool read{false};
-        bool write{false};
+        uint8_t bits{0};
+
+        [[nodiscard]] constexpr bool allows(uint8_t required) const noexcept {
+            return (bits & required) == required;
+        }
     };
 
 private:
@@ -415,19 +422,18 @@ private:
 
     static bool parseMode(std::string_view mode, Permission& out) noexcept {
         if (mode == "rw" || mode == "*") {
-            out = {true, true};
+            out = Permission{ReadWriteBits};
             return true;
         }
         if (mode == "ro") {
-            out = {true, false};
+            out = Permission{ReadBit};
             return true;
         }
         return false;
     }
 
     static void merge(Permission& dest, Permission src) noexcept {
-        dest.read = dest.read || src.read;
-        dest.write = dest.write || src.write;
+        dest.bits = static_cast<uint8_t>(dest.bits | src.bits);
     }
 
 public:
@@ -475,7 +481,7 @@ public:
 
             std::string_view rhs = trim(sv.substr(eq + 1));
             if (rhs == "*") {
-                merge(acl.wildcards_[subject], {true, true});
+                merge(acl.wildcards_[subject], Permission{ReadWriteBits});
                 continue;
             }
 
@@ -516,38 +522,27 @@ public:
     }
 
     [[nodiscard]] bool allows(std::string_view subject, std::string_view vault,
-                              bool write) const noexcept {
+                              uint8_t required_mask) const noexcept {
         if (!active_) return true;
         const auto it = rules_.find(std::string(subject));
         if (it != rules_.end()) {
             if (const auto b = it->second.find(std::string(vault)); b != it->second.end()) {
-                return write ? b->second.write : b->second.read;
+                return b->second.allows(required_mask);
             }
         }
         if (const auto wc = wildcards_.find(std::string(subject)); wc != wildcards_.end()) {
-            return write ? wc->second.write : wc->second.read;
+            return wc->second.allows(required_mask);
         }
         return false;
     }
-};
 
-[[nodiscard]] bool isWriteOperation(OpCode op) noexcept {
-    switch (op) {
-        case OpCode::PUT:
-        case OpCode::ERASE:
-        case OpCode::PURGE_TTL:
-        case OpCode::CREATE_TABLE:
-        case OpCode::DROP_TABLE:
-        case OpCode::CLEAR_VAULT:
-        case OpCode::SAVE_NOW:
-        case OpCode::MOUNT_OVERLAY:
-        case OpCode::UNMOUNT_OVERLAY:
-        case OpCode::MERGE_OVERLAY:
-            return true;
-        default:
-            return false;
+    [[nodiscard]] bool allows(std::string_view subject, std::string_view vault,
+                              RouteCode route) const noexcept {
+        uint8_t required = ReadBit;
+        if (route.isWrite()) required = static_cast<uint8_t>(required | WriteBit);
+        return allows(subject, vault, required);
     }
-}
+};
 
 bool readExact(platform::SocketHandle fd, void* dst, std::size_t len) noexcept {
     if (len == 0) return true;
@@ -572,6 +567,574 @@ bool sendResponse(platform::SocketHandle fd, uint8_t version, OpCode status, uin
     return true;
 }
 
+struct RequestContext {
+    platform::SocketHandle fd;
+    uint8_t version;
+    uint32_t sequence_id;
+    const std::string& subject;
+    const VaultAcl& acl;
+    VaultManager& manager;
+    RouteCode route;
+    BufferReader& reader;
+    BufferWriter& writer;
+    std::shared_ptr<ManagedVault> vault;
+
+    void reply(OpCode status, std::vector<uint8_t> payload = {}) const {
+        sendResponse(fd, version, status, sequence_id, payload);
+    }
+
+    [[nodiscard]] bool authorize(std::string_view vault_name) const noexcept {
+        return acl.allows(subject, vault_name, route);
+    }
+};
+
+bool validTableName(std::string_view table, bool allow_empty = false) {
+    return (allow_empty && table.empty()) || isValidTableName(table);
+}
+
+bool readVaultAuthorized(RequestContext& ctx) {
+    std::string vault_name;
+    if (!ctx.reader.readString(vault_name)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return false;
+    }
+    if (!ctx.authorize(vault_name)) {
+        ctx.reply(OpCode::ERR_ACCESS);
+        return false;
+    }
+    ctx.vault = ctx.manager.getOrCreate(ctx.subject, vault_name);
+    if (!ctx.vault) {
+        ctx.reply(OpCode::ERR_ACCESS);
+        return false;
+    }
+    return true;
+}
+
+bool readOverlayViewAuthorized(RequestContext& ctx, std::string& view) {
+    if (!ctx.reader.readString(view)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return false;
+    }
+    if (!ctx.authorize(view)) {
+        ctx.reply(OpCode::ERR_ACCESS);
+        return false;
+    }
+    return true;
+}
+
+void handleUnsupported(RequestContext& ctx) {
+    ctx.reply(OpCode::ERR_INVALID);
+}
+
+void handlePing(RequestContext& ctx) {
+    ctx.writer.writeString("PONG_KLIBD_V2");
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleTelemetry(RequestContext& ctx) {
+    auto tm = VorDB::ramSecurityStatus();
+    ctx.writer.writeU64(static_cast<uint64_t>(tm.page_size_bytes));
+    ctx.writer.writeU64(tm.mlock_locked_blocks);
+    ctx.writer.writeU64(tm.dump_excluded_blocks);
+    ctx.writer.writeU64(tm.mlock_degradations);
+    ctx.writer.writeU64(static_cast<uint64_t>(ctx.manager.activeVaultCount()));
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleKvRead(RequestContext& ctx) {
+    const auto mode = ctx.route.mode();
+    if (mode != RouteMode::Auto && mode != RouteMode::Bool) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    if (mode == RouteMode::Auto) {
+        std::string table, key;
+        if (!ctx.reader.readString(table) || !ctx.reader.readString(key) ||
+            !validTableName(table) || !isValidKey(key)) {
+            ctx.reply(OpCode::ERR_INVALID);
+            return;
+        }
+        VorCell output;
+        bool found = ctx.vault->isOverlay()
+                         ? ctx.vault->overlay->get(table, key, output, OutputPort::AuditExport)
+                         : ctx.vault->db.get(table, key, output, OutputPort::AuditExport);
+        if (found) {
+            ctx.writer.writeCell(output);
+            ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+        } else {
+            ctx.reply(OpCode::NOT_FOUND);
+        }
+        return;
+    }
+
+    std::string table, key;
+    if (!ctx.reader.readString(table) || !ctx.reader.readString(key) ||
+        !validTableName(table) || !isValidKey(key)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool has_key = ctx.vault->isOverlay()
+                       ? ctx.vault->overlay->contains(key, table)
+                       : ctx.vault->db.contains(key, table);
+    ctx.writer.writeU8(has_key ? 1 : 0);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleKvPut(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table, key;
+    VorCell value;
+    if (!ctx.reader.readString(table) || !ctx.reader.readString(key) ||
+        !ctx.reader.readCell(value) || !validTableName(table) || !isValidKey(key)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool ok = false;
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        ok = ctx.vault->isOverlay()
+                 ? ctx.vault->overlay->put(table, key, value, InputPort::IngestBinary)
+                 : ctx.vault->db.put(table, key, value, InputPort::IngestBinary);
+        if (ok) {
+            ctx.vault->wal.recordPut(table, key, value);
+            ctx.vault->dirty.store(true, std::memory_order_release);
+        }
+    }
+    ctx.reply(ok ? OpCode::OK : OpCode::ERR_INVALID);
+}
+
+void handleKvErase(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table, key;
+    if (!ctx.reader.readString(table) || !ctx.reader.readString(key) ||
+        !validTableName(table) || !isValidKey(key)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool ok = false;
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        ok = ctx.vault->isOverlay()
+                 ? ctx.vault->overlay->erase(table, key)
+                 : ctx.vault->db.erase(table, key);
+        if (ok) {
+            bool tombstone = false;
+            if (ctx.vault->isOverlay()) {
+                VorCell ignored;
+                tombstone = ctx.vault->db.lookup(table, key, ignored,
+                                                  OutputPort::AuditExport) ==
+                            VorDB::LookupState::Tombstone;
+            }
+            if (tombstone) {
+                ctx.vault->wal.recordTombstoneKey(table, key);
+            } else {
+                ctx.vault->wal.recordErase(table, key);
+            }
+            ctx.vault->dirty.store(true, std::memory_order_release);
+        }
+    }
+    ctx.reply(ok ? OpCode::OK : OpCode::NOT_FOUND);
+}
+
+void handleKvKeys(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::String) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    if (!ctx.reader.readString(table) || !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    auto list = ctx.vault->isOverlay() ? ctx.vault->overlay->keys(table)
+                                       : ctx.vault->db.keys(table);
+    ctx.writer.writeU32(static_cast<uint32_t>(list.size()));
+    for (const auto& k : list) ctx.writer.writeString(k);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleKvSize(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Int64) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    if (!ctx.reader.readString(table) || !validTableName(table, true)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    uint64_t n = 0;
+    if (ctx.vault->isOverlay()) {
+        n = table.empty() ? ctx.vault->overlay->totalRecords()
+                          : ctx.vault->overlay->size(table);
+    } else {
+        n = table.empty() ? ctx.vault->db.totalRecords() : ctx.vault->db.size(table);
+    }
+    ctx.writer.writeU64(n);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleKvScan(RequestContext& ctx) {
+    const auto mode = ctx.route.mode();
+    if (mode != RouteMode::String && mode != RouteMode::Auto && mode != RouteMode::Moment) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    if (mode == RouteMode::String) {
+        std::string table, prefix;
+        uint32_t limit = 0;
+        if (!ctx.reader.readString(table) || !ctx.reader.readString(prefix) ||
+            !ctx.reader.readU32(limit) || !validTableName(table) ||
+            !isValidKeyText(prefix, true)) {
+            ctx.reply(OpCode::ERR_INVALID);
+            return;
+        }
+        auto res = ctx.vault->isOverlay()
+                       ? ctx.vault->overlay->scanPrefix(table, prefix, limit,
+                                                        OutputPort::AuditExport)
+                       : ctx.vault->db.scanPrefix(table, prefix, limit,
+                                                  OutputPort::AuditExport);
+        ctx.writer.writeU32(static_cast<uint32_t>(res.size()));
+        for (const auto& item : res) {
+            ctx.writer.writeString(item.key);
+            ctx.writer.writeCell(item.value);
+            ctx.writer.writeI64(item.timestamp_ns);
+        }
+        ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+        return;
+    }
+
+    if (mode == RouteMode::Auto) {
+        std::string table, start, end;
+        uint32_t limit = 0;
+        if (!ctx.reader.readString(table) || !ctx.reader.readString(start) ||
+            !ctx.reader.readString(end) || !ctx.reader.readU32(limit) ||
+            !validTableName(table) || !isValidKeyText(start, true) ||
+            !isValidKeyText(end, true)) {
+            ctx.reply(OpCode::ERR_INVALID);
+            return;
+        }
+        auto res = ctx.vault->isOverlay()
+                       ? ctx.vault->overlay->scanRange(table, start, end, limit,
+                                                       OutputPort::AuditExport)
+                       : ctx.vault->db.scanRange(table, start, end, limit,
+                                                 OutputPort::AuditExport);
+        ctx.writer.writeU32(static_cast<uint32_t>(res.size()));
+        for (const auto& item : res) {
+            ctx.writer.writeString(item.key);
+            ctx.writer.writeCell(item.value);
+            ctx.writer.writeI64(item.timestamp_ns);
+        }
+        ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+        return;
+    }
+
+    std::string table;
+    uint32_t n = 0;
+    if (!ctx.reader.readString(table) || !ctx.reader.readU32(n) || !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    auto res = ctx.vault->isOverlay()
+                   ? ctx.vault->overlay->lastN(table, n, OutputPort::AuditExport)
+                   : ctx.vault->db.lastN(table, n, OutputPort::AuditExport);
+    ctx.writer.writeU32(static_cast<uint32_t>(res.size()));
+    for (const auto& item : res) {
+        ctx.writer.writeString(item.key);
+        ctx.writer.writeCell(item.value);
+        ctx.writer.writeI64(item.timestamp_ns);
+    }
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handlePurgeTtl(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Int64) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    int64_t limit_ns = 0;
+    if (!ctx.reader.readString(table) || !ctx.reader.readI64(limit_ns) ||
+        !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::size_t purged = 0;
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        if (ctx.vault->isOverlay()) {
+            auto rows = ctx.vault->overlay->scanRange(table, "", "", 0,
+                                                      OutputPort::AuditExport);
+            for (const auto& row : rows) {
+                if (row.timestamp_ns >= limit_ns) continue;
+                if (!ctx.vault->overlay->erase(table, row.key)) continue;
+                VorCell ignored;
+                if (ctx.vault->db.lookup(table, row.key, ignored,
+                                         OutputPort::AuditExport) ==
+                    VorDB::LookupState::Tombstone) {
+                    ctx.vault->wal.recordTombstoneKey(table, row.key);
+                } else {
+                    ctx.vault->wal.recordErase(table, row.key);
+                }
+                purged++;
+            }
+        } else {
+            purged = ctx.vault->db.purgeBefore(table, limit_ns);
+        }
+        if (purged > 0) ctx.vault->dirty.store(true, std::memory_order_release);
+    }
+    ctx.writer.writeU64(static_cast<uint64_t>(purged));
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleTableCreate(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    if (!ctx.reader.readString(table) || !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool ok = false;
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        ok = ctx.vault->isOverlay()
+                 ? ctx.vault->overlay->createTable(table)
+                 : ctx.vault->db.createTable(table);
+        if (ok) {
+            if (ctx.vault->isOverlay()) ctx.vault->wal.recordCreateTable(table);
+            ctx.vault->dirty.store(true, std::memory_order_release);
+        }
+    }
+    ctx.writer.writeU8(ok ? 1 : 0);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleTableDrop(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    if (!ctx.reader.readString(table) || !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool ok = false;
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        ok = ctx.vault->isOverlay()
+                 ? ctx.vault->overlay->dropTable(table)
+                 : ctx.vault->db.dropTable(table);
+        if (ok) {
+            if (ctx.vault->isOverlay() && ctx.vault->db.isTableDeleted(table)) {
+                ctx.vault->wal.recordTombstoneTable(table);
+            } else {
+                ctx.vault->wal.recordDropTable(table);
+            }
+            ctx.vault->dirty.store(true, std::memory_order_release);
+        }
+    }
+    ctx.writer.writeU8(ok ? 1 : 0);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleTableHas(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Bool) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    std::string table;
+    if (!ctx.reader.readString(table) || !validTableName(table)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    bool exists = ctx.vault->isOverlay()
+                      ? ctx.vault->overlay->hasTable(table)
+                      : ctx.vault->db.hasTable(table);
+    ctx.writer.writeU8(exists ? 1 : 0);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleTableList(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::String) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    auto list = ctx.vault->isOverlay() ? ctx.vault->overlay->tables()
+                                       : ctx.vault->db.tables();
+    ctx.writer.writeU32(static_cast<uint32_t>(list.size()));
+    for (const auto& t : list) ctx.writer.writeString(t);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleOverlayMount(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::string view, upper, base;
+    if (!readOverlayViewAuthorized(ctx, view)) return;
+    if (!ctx.reader.readString(upper) || !ctx.reader.readString(base) ||
+        !isValidVaultName(upper) || !isValidVaultName(base) || upper == base) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    ctx.reply(ctx.manager.mountOverlay(view, upper, base) ? OpCode::OK : OpCode::ERR_INVALID);
+}
+
+void handleOverlayUnmount(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::string view;
+    if (!readOverlayViewAuthorized(ctx, view)) return;
+    ctx.reply(ctx.manager.unmountOverlay(view) ? OpCode::OK : OpCode::NOT_FOUND);
+}
+
+void handleOverlayMerge(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::string view;
+    if (!readOverlayViewAuthorized(ctx, view)) return;
+    std::string target;
+    if (!ctx.reader.readString(target)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    uint64_t merged_records = 0;
+    if (ctx.manager.mergeOverlay(view, target, merged_records)) {
+        ctx.writer.writeU64(merged_records);
+        ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+    } else {
+        ctx.reply(OpCode::ERR_INVALID);
+    }
+}
+
+void handleOverlayStatus(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::string view;
+    if (!readOverlayViewAuthorized(ctx, view)) return;
+    OverlayStatus info;
+    (void)ctx.manager.overlayInfo(view, info);
+    ctx.writer.writeU8(info.mounted ? 1 : 0);
+    ctx.writer.writeString(info.view);
+    ctx.writer.writeString(info.upper);
+    ctx.writer.writeString(info.base);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleClearVault(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    {
+        std::lock_guard op_guard(ctx.vault->op_mtx);
+        if (ctx.vault->isOverlay()) {
+            auto base_tables = ctx.vault->overlay->base().tables();
+            ctx.vault->overlay->clear();
+            ctx.vault->wal.recordClearOverlay(base_tables);
+        } else {
+            ctx.vault->db.clear();
+            ctx.vault->wal.recordClear();
+        }
+        ctx.vault->dirty.store(true, std::memory_order_release);
+    }
+    ctx.reply(OpCode::OK);
+}
+
+void handleSaveNow(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+
+    bool ok = ctx.manager.saveNow(*ctx.vault);
+    ctx.reply(ok ? OpCode::OK : OpCode::ERR_INTERNAL);
+}
+
+using HandlerFn = void (*)(RequestContext&);
+using DispatchMatrix = std::array<std::array<HandlerFn, 8>, 8>;
+
+constexpr std::size_t routeIndex(RouteDomain domain) noexcept {
+    return static_cast<std::size_t>(domain);
+}
+
+constexpr std::size_t routeIndex(RouteVerb verb) noexcept {
+    return static_cast<std::size_t>(verb);
+}
+
+const DispatchMatrix kDispatchTable = []() {
+    DispatchMatrix matrix{};
+    for (auto& row : matrix) row.fill(&handleUnsupported);
+
+    matrix[routeIndex(RouteDomain::System)][routeIndex(RouteVerb::Read)] = &handlePing;
+    matrix[routeIndex(RouteDomain::System)][routeIndex(RouteVerb::Stats)] = &handleTelemetry;
+
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::Read)] = &handleKvRead;
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::Write)] = &handleKvPut;
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::Delete)] = &handleKvErase;
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::List)] = &handleKvKeys;
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::Scan)] = &handleKvScan;
+    matrix[routeIndex(RouteDomain::KV)][routeIndex(RouteVerb::Stats)] = &handleKvSize;
+
+    matrix[routeIndex(RouteDomain::Table)][routeIndex(RouteVerb::Read)] = &handleTableHas;
+    matrix[routeIndex(RouteDomain::Table)][routeIndex(RouteVerb::Write)] = &handleTableCreate;
+    matrix[routeIndex(RouteDomain::Table)][routeIndex(RouteVerb::Delete)] = &handleTableDrop;
+    matrix[routeIndex(RouteDomain::Table)][routeIndex(RouteVerb::List)] = &handleTableList;
+
+    matrix[routeIndex(RouteDomain::TTL)][routeIndex(RouteVerb::Delete)] = &handlePurgeTtl;
+
+    matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Write)] = &handleOverlayMount;
+    matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Delete)] = &handleOverlayUnmount;
+    matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Merge)] = &handleOverlayMerge;
+    matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Stats)] = &handleOverlayStatus;
+
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Write)] = &handleSaveNow;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Delete)] = &handleClearVault;
+    return matrix;
+}();
+
 void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const VaultAcl& acl) {
     (void)platform::set_socket_timeouts(client_fd, CLIENT_TIMEOUT, CLIENT_TIMEOUT);
 
@@ -582,9 +1145,6 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
         return;
     }
     const std::string& client_subject = identity->subject;
-    auto validTable = [](std::string_view t, bool allow_empty = false) {
-        return (allow_empty && t.empty()) || isValidTableName(t);
-    };
 
     std::array<uint8_t, HEADER_SIZE> header_raw{};
     std::vector<uint8_t> payload_in;
@@ -597,436 +1157,23 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
             sendResponse(client_fd, PROTOCOL_VERSION_LEGACY, OpCode::ERR_INVALID, 0);
             break;
         }
-        const auto mapped_opcode = header.route.toOpCode();
-        if (!mapped_opcode) {
-            sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-            continue;
-        }
-        const OpCode opcode = *mapped_opcode;
 
         payload_in.resize(header.payload_len);
         if (header.payload_len > 0 && !readExact(client_fd, payload_in.data(), header.payload_len)) {
             break;
         }
 
-        BufferReader reader(payload_in);
-        BufferWriter writer;
-
-        if (opcode == OpCode::PING) {
-            writer.writeString("PONG_KLIBD_V2");
-            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-            continue;
-        }
-
-        if (opcode == OpCode::TELEMETRY) {
-            auto tm = VorDB::ramSecurityStatus();
-            writer.writeU64(static_cast<uint64_t>(tm.page_size_bytes));
-            writer.writeU64(tm.mlock_locked_blocks);
-            writer.writeU64(tm.dump_excluded_blocks);
-            writer.writeU64(tm.mlock_degradations);
-            writer.writeU64(static_cast<uint64_t>(manager.activeVaultCount()));
-            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-            continue;
-        }
-
-        // All other operations require the vault name as the first field
-        std::string vault_name;
-        if (!reader.readString(vault_name)) {
+        if (!header.route.isValid()) {
             sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
             continue;
         }
 
-        if (!acl.allows(client_subject, vault_name, isWriteOperation(opcode))) {
-            sendResponse(client_fd, header.version, OpCode::ERR_ACCESS, header.sequence_id);
-            continue;
-        }
-
-        if (opcode == OpCode::MOUNT_OVERLAY) {
-            std::string upper, base;
-            if (!reader.readString(upper) || !reader.readString(base) ||
-                !isValidVaultName(upper) || !isValidVaultName(base) || upper == base) {
-                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-            } else if (manager.mountOverlay(vault_name, upper, base)) {
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
-            } else {
-                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-            }
-            continue;
-        }
-        if (opcode == OpCode::UNMOUNT_OVERLAY) {
-            if (manager.unmountOverlay(vault_name)) {
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
-            } else {
-                sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
-            }
-            continue;
-        }
-        if (opcode == OpCode::MERGE_OVERLAY) {
-            std::string target;
-            if (!reader.readString(target)) {
-                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                continue;
-            }
-            uint64_t merged_records = 0;
-            if (manager.mergeOverlay(vault_name, target, merged_records)) {
-                writer.writeU64(merged_records);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-            } else {
-                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-            }
-            continue;
-        }
-        if (opcode == OpCode::OVERLAY_STATUS) {
-            OverlayStatus info;
-            (void)manager.overlayInfo(vault_name, info);
-            writer.writeU8(info.mounted ? 1 : 0);
-            writer.writeString(info.view);
-            writer.writeString(info.upper);
-            writer.writeString(info.base);
-            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-            continue;
-        }
-
-        auto vault = manager.getOrCreate(client_subject, vault_name);
-        if (!vault) {
-            sendResponse(client_fd, header.version, OpCode::ERR_ACCESS, header.sequence_id);
-            continue;
-        }
-
-        switch (opcode) {
-            case OpCode::PUT: {
-                std::string table, key;
-                VorCell value;
-                if (!reader.readString(table) || !reader.readString(key) || !reader.readCell(value) ||
-                    !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool ok = false;
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    ok = vault->isOverlay()
-                             ? vault->overlay->put(table, key, value, InputPort::IngestBinary)
-                             : vault->db.put(table, key, value, InputPort::IngestBinary);
-                    if (ok) {
-                        vault->wal.recordPut(table, key, value);
-                        vault->dirty.store(true, std::memory_order_release);
-                    }
-                }
-                if (ok) {
-                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
-                } else {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                }
-                break;
-            }
-
-            case OpCode::GET: {
-                std::string table, key;
-                if (!reader.readString(table) || !reader.readString(key) ||
-                    !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                VorCell output;
-                bool found = vault->isOverlay()
-                                 ? vault->overlay->get(table, key, output, OutputPort::AuditExport)
-                                 : vault->db.get(table, key, output, OutputPort::AuditExport);
-                if (found) {
-                    writer.writeCell(output);
-                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                } else {
-                    sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
-                }
-                break;
-            }
-
-            case OpCode::ERASE: {
-                std::string table, key;
-                if (!reader.readString(table) || !reader.readString(key) ||
-                    !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool ok = false;
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    ok = vault->isOverlay()
-                             ? vault->overlay->erase(table, key)
-                             : vault->db.erase(table, key);
-                    if (ok) {
-                        bool tombstone = false;
-                        if (vault->isOverlay()) {
-                            VorCell ignored;
-                            tombstone = vault->db.lookup(table, key, ignored,
-                                                          OutputPort::AuditExport) ==
-                                        VorDB::LookupState::Tombstone;
-                        }
-                        if (tombstone) {
-                            vault->wal.recordTombstoneKey(table, key);
-                        } else {
-                            vault->wal.recordErase(table, key);
-                        }
-                        vault->dirty.store(true, std::memory_order_release);
-                    }
-                }
-                if (ok) {
-                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
-                } else {
-                    sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
-                }
-                break;
-            }
-
-            case OpCode::CONTAINS: {
-                std::string table, key;
-                if (!reader.readString(table) || !reader.readString(key) ||
-                    !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool has_key = vault->isOverlay()
-                                   ? vault->overlay->contains(key, table)
-                                   : vault->db.contains(key, table);
-                writer.writeU8(has_key ? 1 : 0);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::KEYS: {
-                std::string table;
-                if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                auto list = vault->isOverlay() ? vault->overlay->keys(table)
-                                               : vault->db.keys(table);
-                writer.writeU32(static_cast<uint32_t>(list.size()));
-                for (const auto& k : list) writer.writeString(k);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::SIZE: {
-                std::string table;
-                if (!reader.readString(table) || !validTable(table, true)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                uint64_t n = 0;
-                if (vault->isOverlay()) {
-                    n = table.empty() ? vault->overlay->totalRecords()
-                                      : vault->overlay->size(table);
-                } else {
-                    n = table.empty() ? vault->db.totalRecords() : vault->db.size(table);
-                }
-                writer.writeU64(n);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::SCAN_PREFIX: {
-                std::string table, prefix;
-                uint32_t limit = 0;
-                if (!reader.readString(table) || !reader.readString(prefix) || !reader.readU32(limit) ||
-                    !validTable(table) || !isValidKeyText(prefix, true)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                auto res = vault->isOverlay()
-                               ? vault->overlay->scanPrefix(table, prefix, limit,
-                                                            OutputPort::AuditExport)
-                               : vault->db.scanPrefix(table, prefix, limit,
-                                                      OutputPort::AuditExport);
-                writer.writeU32(static_cast<uint32_t>(res.size()));
-                for (const auto& item : res) {
-                    writer.writeString(item.key);
-                    writer.writeCell(item.value);
-                    writer.writeI64(item.timestamp_ns);
-                }
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::SCAN_RANGE: {
-                std::string table, start, end;
-                uint32_t limit = 0;
-                if (!reader.readString(table) || !reader.readString(start) ||
-                    !reader.readString(end) || !reader.readU32(limit) ||
-                    !validTable(table) || !isValidKeyText(start, true) || !isValidKeyText(end, true)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                auto res = vault->isOverlay()
-                               ? vault->overlay->scanRange(table, start, end, limit,
-                                                           OutputPort::AuditExport)
-                               : vault->db.scanRange(table, start, end, limit,
-                                                     OutputPort::AuditExport);
-                writer.writeU32(static_cast<uint32_t>(res.size()));
-                for (const auto& item : res) {
-                    writer.writeString(item.key);
-                    writer.writeCell(item.value);
-                    writer.writeI64(item.timestamp_ns);
-                }
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::LAST_N: {
-                std::string table;
-                uint32_t n = 0;
-                if (!reader.readString(table) || !reader.readU32(n) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                auto res = vault->isOverlay()
-                               ? vault->overlay->lastN(table, n, OutputPort::AuditExport)
-                               : vault->db.lastN(table, n, OutputPort::AuditExport);
-                writer.writeU32(static_cast<uint32_t>(res.size()));
-                for (const auto& item : res) {
-                    writer.writeString(item.key);
-                    writer.writeCell(item.value);
-                    writer.writeI64(item.timestamp_ns);
-                }
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::PURGE_TTL: {
-                std::string table;
-                int64_t limit_ns = 0;
-                if (!reader.readString(table) || !reader.readI64(limit_ns) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                std::size_t purged = 0;
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    if (vault->isOverlay()) {
-                        auto rows = vault->overlay->scanRange(table, "", "", 0,
-                                                              OutputPort::AuditExport);
-                        for (const auto& row : rows) {
-                            if (row.timestamp_ns >= limit_ns) continue;
-                            if (!vault->overlay->erase(table, row.key)) continue;
-                            VorCell ignored;
-                            if (vault->db.lookup(table, row.key, ignored,
-                                                 OutputPort::AuditExport) ==
-                                VorDB::LookupState::Tombstone) {
-                                vault->wal.recordTombstoneKey(table, row.key);
-                            } else {
-                                vault->wal.recordErase(table, row.key);
-                            }
-                            purged++;
-                        }
-                    } else {
-                        purged = vault->db.purgeBefore(table, limit_ns);
-                    }
-                    if (purged > 0) vault->dirty.store(true, std::memory_order_release);
-                }
-                writer.writeU64(static_cast<uint64_t>(purged));
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::CREATE_TABLE: {
-                std::string table;
-                if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool ok = false;
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    ok = vault->isOverlay()
-                             ? vault->overlay->createTable(table)
-                             : vault->db.createTable(table);
-                    if (ok) {
-                        if (vault->isOverlay()) vault->wal.recordCreateTable(table);
-                        vault->dirty.store(true, std::memory_order_release);
-                    }
-                }
-                writer.writeU8(ok ? 1 : 0);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::DROP_TABLE: {
-                std::string table;
-                if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool ok = false;
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    ok = vault->isOverlay()
-                             ? vault->overlay->dropTable(table)
-                             : vault->db.dropTable(table);
-                    if (ok) {
-                        if (vault->isOverlay() && vault->db.isTableDeleted(table)) {
-                            vault->wal.recordTombstoneTable(table);
-                        } else {
-                            vault->wal.recordDropTable(table);
-                        }
-                        vault->dirty.store(true, std::memory_order_release);
-                    }
-                }
-                writer.writeU8(ok ? 1 : 0);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::HAS_TABLE: {
-                std::string table;
-                if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                    break;
-                }
-                bool exists = vault->isOverlay()
-                                  ? vault->overlay->hasTable(table)
-                                  : vault->db.hasTable(table);
-                writer.writeU8(exists ? 1 : 0);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::TABLES: {
-                auto list = vault->isOverlay() ? vault->overlay->tables()
-                                               : vault->db.tables();
-                writer.writeU32(static_cast<uint32_t>(list.size()));
-                for (const auto& t : list) writer.writeString(t);
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
-                break;
-            }
-
-            case OpCode::CLEAR_VAULT: {
-                {
-                    std::lock_guard op_guard(vault->op_mtx);
-                    if (vault->isOverlay()) {
-                        auto base_tables = vault->overlay->base().tables();
-                        vault->overlay->clear();
-                        vault->wal.recordClearOverlay(base_tables);
-                    } else {
-                        vault->db.clear();
-                        vault->wal.recordClear();
-                    }
-                    vault->dirty.store(true, std::memory_order_release);
-                }
-                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
-                break;
-            }
-
-            case OpCode::SAVE_NOW: {
-                bool ok = manager.saveNow(*vault);
-                sendResponse(client_fd, header.version, ok ? OpCode::OK : OpCode::ERR_INTERNAL,
-                             header.sequence_id);
-                break;
-            }
-
-            default:
-                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
-                break;
-        }
+        BufferReader reader(payload_in);
+        BufferWriter writer;
+        RequestContext ctx{client_fd, header.version, header.sequence_id, client_subject,
+                           acl, manager, header.route, reader, writer, nullptr};
+        const auto fields = header.route.fields();
+        kDispatchTable[routeIndex(fields.domain)][routeIndex(fields.verb)](ctx);
     }
 
     platform::close_socket(client_fd);

@@ -21,7 +21,8 @@
 namespace klib::ipc {
 
 inline constexpr std::array<char, 4> MAGIC_KIPC = {'K', 'I', 'P', 'C'};
-inline constexpr uint8_t PROTOCOL_VERSION = 0x01;
+inline constexpr uint8_t PROTOCOL_VERSION_LEGACY = 0x01;
+inline constexpr uint8_t PROTOCOL_VERSION = 0x02;
 inline constexpr std::size_t HEADER_SIZE = 16;
 inline constexpr std::size_t MAX_PAYLOAD_SIZE = 32 * 1024 * 1024; // 32 MiB safe limit
 inline constexpr std::size_t MAX_VAULT_NAME_LEN = 64;
@@ -278,17 +279,60 @@ static_assert(LEGACY_OPCODE_ROUTES.size() == 256);
 static_assert(sizeof(LEGACY_OPCODE_ROUTES) == 512);
 
 struct KIPCHeader {
-    OpCode opcode{OpCode::PING};
-    uint16_t flags{0};
+    uint8_t version{PROTOCOL_VERSION};
+    RouteCode route{};
+    uint16_t legacy_flags{0};
     uint32_t payload_len{0};
     uint32_t sequence_id{0};
+
+    [[nodiscard]] static constexpr KIPCHeader forRoute(RouteCode code,
+                                                       uint32_t len = 0,
+                                                       uint32_t seq = 0,
+                                                       uint8_t ver = PROTOCOL_VERSION) noexcept {
+        KIPCHeader header;
+        header.version = ver;
+        header.route = code;
+        header.payload_len = len;
+        header.sequence_id = seq;
+        return header;
+    }
+
+    [[nodiscard]] static constexpr KIPCHeader forLegacy(OpCode op,
+                                                        uint32_t len = 0,
+                                                        uint32_t seq = 0) noexcept {
+        KIPCHeader header;
+        header.version = PROTOCOL_VERSION_LEGACY;
+        header.route = RouteCode::fromOpCode(op);
+        header.payload_len = len;
+        header.sequence_id = seq;
+        return header;
+    }
+
+    [[nodiscard]] static constexpr KIPCHeader forStatus(uint8_t ver,
+                                                        OpCode status,
+                                                        uint32_t seq,
+                                                        uint32_t len = 0) noexcept {
+        KIPCHeader header;
+        header.version = ver;
+        header.route = RouteCode::fromOpCode(status);
+        header.payload_len = len;
+        header.sequence_id = seq;
+        return header;
+    }
 
     [[nodiscard]] std::array<uint8_t, HEADER_SIZE> serialize() const noexcept {
         std::array<uint8_t, HEADER_SIZE> buf{};
         std::memcpy(buf.data(), MAGIC_KIPC.data(), 4);
-        buf[4] = PROTOCOL_VERSION;
-        buf[5] = static_cast<uint8_t>(opcode);
-        std::memcpy(buf.data() + 6, &flags, sizeof(uint16_t));
+        buf[4] = version;
+        if (version == PROTOCOL_VERSION_LEGACY) {
+            const auto op = route.toOpCode();
+            buf[5] = op ? static_cast<uint8_t>(*op) : 0;
+            std::memcpy(buf.data() + 6, &legacy_flags, sizeof(uint16_t));
+        } else {
+            uint16_t route_bits = route.raw;
+            std::memcpy(buf.data() + 5, &route_bits, sizeof(uint16_t));
+            buf[7] = 0;
+        }
         std::memcpy(buf.data() + 8, &payload_len, sizeof(uint32_t));
         std::memcpy(buf.data() + 12, &sequence_id, sizeof(uint32_t));
         return buf;
@@ -297,14 +341,27 @@ struct KIPCHeader {
     [[nodiscard]] static bool deserialize(std::span<const uint8_t, HEADER_SIZE> buf,
                                           KIPCHeader& out) noexcept {
         if (std::memcmp(buf.data(), MAGIC_KIPC.data(), 4) != 0) return false;
-        if (buf[4] != PROTOCOL_VERSION) return false;
 
-        out.opcode = static_cast<OpCode>(buf[5]);
-        std::memcpy(&out.flags, buf.data() + 6, sizeof(uint16_t));
-        std::memcpy(&out.payload_len, buf.data() + 8, sizeof(uint32_t));
-        std::memcpy(&out.sequence_id, buf.data() + 12, sizeof(uint32_t));
+        KIPCHeader parsed;
+        parsed.version = buf[4];
+        if (parsed.version == PROTOCOL_VERSION_LEGACY) {
+            parsed.route = RouteCode{LEGACY_OPCODE_ROUTES[buf[5]]};
+            std::memcpy(&parsed.legacy_flags, buf.data() + 6, sizeof(uint16_t));
+        } else if (parsed.version == PROTOCOL_VERSION) {
+            uint16_t route_bits = 0;
+            std::memcpy(&route_bits, buf.data() + 5, sizeof(uint16_t));
+            if (buf[7] != 0 || (route_bits & ROUTE_FLAGS_MASK) != 0) return false;
+            parsed.route = RouteCode{static_cast<uint16_t>(route_bits & ROUTE_MASK)};
+            parsed.legacy_flags = 0;
+        } else {
+            return false;
+        }
 
-        return out.payload_len <= MAX_PAYLOAD_SIZE;
+        std::memcpy(&parsed.payload_len, buf.data() + 8, sizeof(uint32_t));
+        std::memcpy(&parsed.sequence_id, buf.data() + 12, sizeof(uint32_t));
+        if (parsed.payload_len > MAX_PAYLOAD_SIZE) return false;
+        out = parsed;
+        return true;
     }
 };
 

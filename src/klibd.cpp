@@ -561,12 +561,10 @@ bool writeExact(platform::SocketHandle fd, const void* src, std::size_t len) noe
         fd, std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(src), len));
 }
 
-bool sendResponse(platform::SocketHandle fd, OpCode status, uint32_t seq_id,
+bool sendResponse(platform::SocketHandle fd, uint8_t version, OpCode status, uint32_t seq_id,
                   const std::vector<uint8_t>& payload = {}) {
-    KIPCHeader header;
-    header.opcode = status;
-    header.payload_len = static_cast<uint32_t>(payload.size());
-    header.sequence_id = seq_id;
+    const auto header = KIPCHeader::forStatus(version, status, seq_id,
+                                              static_cast<uint32_t>(payload.size()));
     auto header_bytes = header.serialize();
 
     if (!writeExact(fd, header_bytes.data(), header_bytes.size())) return false;
@@ -596,9 +594,15 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
 
         KIPCHeader header;
         if (!KIPCHeader::deserialize(header_raw, header)) {
-            sendResponse(client_fd, OpCode::ERR_INVALID, 0);
+            sendResponse(client_fd, PROTOCOL_VERSION_LEGACY, OpCode::ERR_INVALID, 0);
             break;
         }
+        const auto mapped_opcode = header.route.toOpCode();
+        if (!mapped_opcode) {
+            sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
+            continue;
+        }
+        const OpCode opcode = *mapped_opcode;
 
         payload_in.resize(header.payload_len);
         if (header.payload_len > 0 && !readExact(client_fd, payload_in.data(), header.payload_len)) {
@@ -608,94 +612,94 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
         BufferReader reader(payload_in);
         BufferWriter writer;
 
-        if (header.opcode == OpCode::PING) {
+        if (opcode == OpCode::PING) {
             writer.writeString("PONG_KLIBD_V2");
-            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
             continue;
         }
 
-        if (header.opcode == OpCode::TELEMETRY) {
+        if (opcode == OpCode::TELEMETRY) {
             auto tm = VorDB::ramSecurityStatus();
             writer.writeU64(static_cast<uint64_t>(tm.page_size_bytes));
             writer.writeU64(tm.mlock_locked_blocks);
             writer.writeU64(tm.dump_excluded_blocks);
             writer.writeU64(tm.mlock_degradations);
             writer.writeU64(static_cast<uint64_t>(manager.activeVaultCount()));
-            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
             continue;
         }
 
         // All other operations require the vault name as the first field
         std::string vault_name;
         if (!reader.readString(vault_name)) {
-            sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+            sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
             continue;
         }
 
-        if (!acl.allows(client_subject, vault_name, isWriteOperation(header.opcode))) {
-            sendResponse(client_fd, OpCode::ERR_ACCESS, header.sequence_id);
+        if (!acl.allows(client_subject, vault_name, isWriteOperation(opcode))) {
+            sendResponse(client_fd, header.version, OpCode::ERR_ACCESS, header.sequence_id);
             continue;
         }
 
-        if (header.opcode == OpCode::MOUNT_OVERLAY) {
+        if (opcode == OpCode::MOUNT_OVERLAY) {
             std::string upper, base;
             if (!reader.readString(upper) || !reader.readString(base) ||
                 !isValidVaultName(upper) || !isValidVaultName(base) || upper == base) {
-                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
             } else if (manager.mountOverlay(vault_name, upper, base)) {
-                sendResponse(client_fd, OpCode::OK, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
             } else {
-                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
             }
             continue;
         }
-        if (header.opcode == OpCode::UNMOUNT_OVERLAY) {
+        if (opcode == OpCode::UNMOUNT_OVERLAY) {
             if (manager.unmountOverlay(vault_name)) {
-                sendResponse(client_fd, OpCode::OK, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
             } else {
-                sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
             }
             continue;
         }
-        if (header.opcode == OpCode::MERGE_OVERLAY) {
+        if (opcode == OpCode::MERGE_OVERLAY) {
             std::string target;
             if (!reader.readString(target)) {
-                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                 continue;
             }
             uint64_t merged_records = 0;
             if (manager.mergeOverlay(vault_name, target, merged_records)) {
                 writer.writeU64(merged_records);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
             } else {
-                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
             }
             continue;
         }
-        if (header.opcode == OpCode::OVERLAY_STATUS) {
+        if (opcode == OpCode::OVERLAY_STATUS) {
             OverlayStatus info;
             (void)manager.overlayInfo(vault_name, info);
             writer.writeU8(info.mounted ? 1 : 0);
             writer.writeString(info.view);
             writer.writeString(info.upper);
             writer.writeString(info.base);
-            sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+            sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
             continue;
         }
 
         auto vault = manager.getOrCreate(client_subject, vault_name);
         if (!vault) {
-            sendResponse(client_fd, OpCode::ERR_ACCESS, header.sequence_id);
+            sendResponse(client_fd, header.version, OpCode::ERR_ACCESS, header.sequence_id);
             continue;
         }
 
-        switch (header.opcode) {
+        switch (opcode) {
             case OpCode::PUT: {
                 std::string table, key;
                 VorCell value;
                 if (!reader.readString(table) || !reader.readString(key) || !reader.readCell(value) ||
                     !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool ok = false;
@@ -710,9 +714,9 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     }
                 }
                 if (ok) {
-                    sendResponse(client_fd, OpCode::OK, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
                 } else {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                 }
                 break;
             }
@@ -721,7 +725,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 std::string table, key;
                 if (!reader.readString(table) || !reader.readString(key) ||
                     !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 VorCell output;
@@ -730,9 +734,9 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                                  : vault->db.get(table, key, output, OutputPort::AuditExport);
                 if (found) {
                     writer.writeCell(output);
-                    sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 } else {
-                    sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
                 }
                 break;
             }
@@ -741,7 +745,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 std::string table, key;
                 if (!reader.readString(table) || !reader.readString(key) ||
                     !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool ok = false;
@@ -767,9 +771,9 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     }
                 }
                 if (ok) {
-                    sendResponse(client_fd, OpCode::OK, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
                 } else {
-                    sendResponse(client_fd, OpCode::NOT_FOUND, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::NOT_FOUND, header.sequence_id);
                 }
                 break;
             }
@@ -778,35 +782,35 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 std::string table, key;
                 if (!reader.readString(table) || !reader.readString(key) ||
                     !validTable(table) || !isValidKey(key)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool has_key = vault->isOverlay()
                                    ? vault->overlay->contains(key, table)
                                    : vault->db.contains(key, table);
                 writer.writeU8(has_key ? 1 : 0);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::KEYS: {
                 std::string table;
                 if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 auto list = vault->isOverlay() ? vault->overlay->keys(table)
                                                : vault->db.keys(table);
                 writer.writeU32(static_cast<uint32_t>(list.size()));
                 for (const auto& k : list) writer.writeString(k);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::SIZE: {
                 std::string table;
                 if (!reader.readString(table) || !validTable(table, true)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 uint64_t n = 0;
@@ -817,7 +821,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     n = table.empty() ? vault->db.totalRecords() : vault->db.size(table);
                 }
                 writer.writeU64(n);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -826,7 +830,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 uint32_t limit = 0;
                 if (!reader.readString(table) || !reader.readString(prefix) || !reader.readU32(limit) ||
                     !validTable(table) || !isValidKeyText(prefix, true)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 auto res = vault->isOverlay()
@@ -840,7 +844,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -850,7 +854,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 if (!reader.readString(table) || !reader.readString(start) ||
                     !reader.readString(end) || !reader.readU32(limit) ||
                     !validTable(table) || !isValidKeyText(start, true) || !isValidKeyText(end, true)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 auto res = vault->isOverlay()
@@ -864,7 +868,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -872,7 +876,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 std::string table;
                 uint32_t n = 0;
                 if (!reader.readString(table) || !reader.readU32(n) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 auto res = vault->isOverlay()
@@ -884,7 +888,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     writer.writeCell(item.value);
                     writer.writeI64(item.timestamp_ns);
                 }
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -892,7 +896,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                 std::string table;
                 int64_t limit_ns = 0;
                 if (!reader.readString(table) || !reader.readI64(limit_ns) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 std::size_t purged = 0;
@@ -920,14 +924,14 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     if (purged > 0) vault->dirty.store(true, std::memory_order_release);
                 }
                 writer.writeU64(static_cast<uint64_t>(purged));
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::CREATE_TABLE: {
                 std::string table;
                 if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool ok = false;
@@ -942,14 +946,14 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     }
                 }
                 writer.writeU8(ok ? 1 : 0);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::DROP_TABLE: {
                 std::string table;
                 if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool ok = false;
@@ -968,21 +972,21 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     }
                 }
                 writer.writeU8(ok ? 1 : 0);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
             case OpCode::HAS_TABLE: {
                 std::string table;
                 if (!reader.readString(table) || !validTable(table)) {
-                    sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                    sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                     break;
                 }
                 bool exists = vault->isOverlay()
                                   ? vault->overlay->hasTable(table)
                                   : vault->db.hasTable(table);
                 writer.writeU8(exists ? 1 : 0);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -991,7 +995,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                                                : vault->db.tables();
                 writer.writeU32(static_cast<uint32_t>(list.size()));
                 for (const auto& t : list) writer.writeString(t);
-                sendResponse(client_fd, OpCode::OK, header.sequence_id, std::move(writer).extract());
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id, std::move(writer).extract());
                 break;
             }
 
@@ -1008,18 +1012,19 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
                     }
                     vault->dirty.store(true, std::memory_order_release);
                 }
-                sendResponse(client_fd, OpCode::OK, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::OK, header.sequence_id);
                 break;
             }
 
             case OpCode::SAVE_NOW: {
                 bool ok = manager.saveNow(*vault);
-                sendResponse(client_fd, ok ? OpCode::OK : OpCode::ERR_INTERNAL, header.sequence_id);
+                sendResponse(client_fd, header.version, ok ? OpCode::OK : OpCode::ERR_INTERNAL,
+                             header.sequence_id);
                 break;
             }
 
             default:
-                sendResponse(client_fd, OpCode::ERR_INVALID, header.sequence_id);
+                sendResponse(client_fd, header.version, OpCode::ERR_INVALID, header.sequence_id);
                 break;
         }
     }
@@ -1194,7 +1199,7 @@ int main(int argc, char* argv[]) {
         auto client_fd = platform::accept_socket(server_fd);
         if (!client_fd) continue;
         if (!pool.registerClient(*client_fd, manager, acl)) {
-            sendResponse(*client_fd, OpCode::ERR_INTERNAL, 0);
+            sendResponse(*client_fd, PROTOCOL_VERSION, OpCode::ERR_INTERNAL, 0);
             platform::close_socket(*client_fd);
         }
     }

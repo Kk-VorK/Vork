@@ -223,10 +223,7 @@ struct RawSocket {
 };
 
 std::vector<uint8_t> ipcFrame(OpCode op, const std::vector<uint8_t>& payload) {
-    KIPCHeader header{};
-    header.opcode = op;
-    header.payload_len = static_cast<uint32_t>(payload.size());
-    header.sequence_id = 99;
+    const auto header = KIPCHeader::forLegacy(op, static_cast<uint32_t>(payload.size()), 99);
     const auto hdr = header.serialize();
     std::vector<uint8_t> out(hdr.begin(), hdr.end());
     out.insert(out.end(), payload.begin(), payload.end());

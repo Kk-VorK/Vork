@@ -1,6 +1,6 @@
 # klib — Eukaryotic Cellular Architecture, VorDB Engine and `klibd` Daemon
 
-**Version:** `v2.7.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13
+**Version:** `v2.8.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13
 
 `klib` is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries require no external runtime dependencies; building the project does require **Eigen3**, **Python 3** and **pybind11** (see section 4).
 
@@ -10,7 +10,7 @@
 
 The architecture organizes the system into three concentric layers inspired by a **eukaryotic cell** and by the geometry of an inner bipyramid with an enclosing cube:
 
-| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v2.7.0`) |
+| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v2.8.0`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present), composable overlay views (`OverlayDB`), cold read-only inspector and sealed `VORCFG01` (`.x`) configuration. | **100% CLOSED** |
 | **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `klibd`, `VorClient`, `k-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/klibd/vortex.sock`, `0660` permissions), `KIPC0001` binary protocol, namespace shared by the socket group + optional granular per-UID ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect` and `overlay` commands. | **100% CLOSED** |
@@ -18,7 +18,7 @@ The architecture organizes the system into three concentric layers inspired by a
 
 ---
 
-## 2. Consolidated Evolution (`v1.0.0` → `v2.7.0`)
+## 2. Consolidated Evolution (`v1.0.0` → `v2.8.0`)
 
 * **`v1.0.0` – `v2.1.0` (Layers 1 and 2 Completed):** Multi-table `VorDB` engine with `std::shared_mutex`, binary `VORWAL01` journal with `fdatasync()`, atomic `VORDB002` format (`.k`), `klibd` daemon with `0660` socket and optional granular ACL (`--acl-file`), and `k-cli` suite.
 * **`v2.2.0` (Layer 3 Opens — RESP Bridge):** `klib-redis` binary (`src/redis.cpp`) in pure C++23 with RESP2 protocol support for standard Redis ecosystem clients.
@@ -28,6 +28,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v2.5.1` (English API Migration):** Full migration of source code, comments, logs, identifiers, tests and documentation to English while preserving on-disk/network compatibility (`VORDB001`, `VORDB002`, `VORWAL01`, `KIPC0001`), protocol byte values and external interfaces. `/v1/stats` keys and the Python SDK now use English names (`page_size_bytes`, `mlock_locked_blocks`, `dump_excluded_blocks`, `mlock_degradations`, `active_vaults`), and the CTest suite includes the `platform` suite.
 * **`v2.6.0` (Cold Inspection and Sealed `.x` Configuration):** `VORCFG01` sealed binary configuration (`include/klib/fs/config.hpp`) with `k-cli config compile|show` and `--kind generic|acl|token`, automatically loaded from sealed `.x` files by `klibd --acl-file`, `klib-http --token-file` and `klib-redis --token-file` (failing closed on corruption); read-only cold inspector (`include/klib/fs/inspector.hpp`) and `k-cli inspect` for `.k` (`VORDB001`/`VORDB002`) and `.w` (`VORWAL01`) with FNV-1a verification, per-table metrics, key lookup and text/JSON output. CTest now runs 10 suites (adding `config` and `inspector`).
 * **`v2.7.0` (Overlay Vaults):** `OverlayDB` (`include/klib/db/overlay.hpp`) composes a read-only `base` vault with a writable `upper` vault; all mutations go to `upper`, and key/table tombstones hide base entries without touching base files. `VORDB003` extends the `.k` container with table modes and key tombstones (plain vaults remain `VORDB002`), and `VORWAL01` gains `TOMBSTONE_KEY`, `TOMBSTONE_TABLE`, `CREATE_TABLE` and `CLEAR_OVERLAY` operations. `klibd --overlay` (and dynamic `MOUNT_OVERLAY`/`UNMOUNT_OVERLAY`/`MERGE_OVERLAY`/`OVERLAY_STATUS`), `k-cli overlay` and `/v1/overlay/{view}` plus `/v1/overlay/{view}/merge` expose lifecycle and controlled promotion; `MERGE_OVERLAY` atomically materializes a clean merged snapshot (`VORDB002`). CTest now runs 11 suites (adding `overlay`).
+* **`v2.8.0` (Containers, Zero-Copy Ingestion and Migration Tools):** `VorData::ingestBinary` accepts `std::span<const uint8_t>` and writes directly into the reusable encrypted payload buffer (no intermediate vector copy), eliminating GCC 14 `-Wfree-nonheap-object` warnings and avoiding per-record allocations in `VorDB` loading and Python bindings. Multi-stage non-root OCI image (`deploy/docker/Dockerfile`, amd64/arm64, `/var/lib/klibd` and `/run/klibd` volumes, authenticated `/v1/health` `HEALTHCHECK`), Docker Compose stack with optional sealed `.x` config mounts (`deploy/docker/docker-compose.yml`) and lightweight Kubernetes StatefulSet/PVC/Service manifest (`deploy/k8s/statefulset.yaml`). Zero-dependency `sdk/python/klib_migrate.py` exports/imports JSON/NDJSON vault snapshots and imports live Redis strings over RESP2 (`SCAN`/`TYPE`/`GET`/`PTTL`) with TTL preservation. CTest now runs 12 suites (adding `klib_migrate`).
 
 ---
 
@@ -36,7 +37,7 @@ The architecture organizes the system into three concentric layers inspired by a
 ```text
 klib/
 ├── CMakeLists.txt                  # Unified C++23 build (klibd, k-cli, klib-redis, klib-http, klib.so, klib_tests)
-├── README.md                       # Main documentation v2.7.0
+├── README.md                       # Main documentation v2.8.0
 ├── ROADMAP.md                      # Roadmap and consolidated milestones
 ├── include/klib/
 │   ├── core/                       # vor.hpp, memguard.hpp, platform.hpp, time.hpp, traits.hpp, viewers
@@ -53,8 +54,17 @@ klib/
 ├── py/                             # Native pybind11 bindings (klib.so)
 ├── sdk/python/
 │   ├── klib_client.py              # Self-contained Python SDK (zero external dependencies)
-│   └── klib_store.py               # High-level layer (JSON tables, TTL cache)
-├── tests/                          # CTest suite (11 suites: unit, config, inspector, overlay, integration, security and platform)
+│   ├── klib_store.py               # High-level layer (JSON tables, TTL cache)
+│   └── klib_migrate.py             # JSON/NDJSON vault snapshots and RESP Redis import tool
+├── deploy/
+│   ├── docker/
+│   │   ├── Dockerfile              # Multi-stage non-root OCI image (amd64/arm64)
+│   │   ├── docker-compose.yml      # klibd + klib-http + klib-redis + volumes + .x configs
+│   │   ├── klib-entrypoint.sh      # Role defaults and optional sealed config wiring
+│   │   └── klib-healthcheck.sh     # Authenticated GET /v1/health probe
+│   └── k8s/
+│       └── statefulset.yaml        # StatefulSet + PVC + Service (single-node/edge)
+├── tests/                          # CTest suite (12 suites: unit, config, inspector, overlay, migration, integration, security and platform)
 ├── systemd/
 │   ├── klibd.service               # systemd service for the IPC core
 │   ├── klib-http.service           # systemd service for the HTTP Plasma Membrane
@@ -81,7 +91,7 @@ klib/
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build build -j$(nproc)
 
-# 2. Run the complete suite (11 suites: vor, vordb, wal, vault, config, inspector, ipc, overlay, http, security, platform)
+# 2. Run the complete suite (12 suites: vor, vordb, wal, vault, config, inspector, ipc, overlay, http, security, platform, migrate)
 ctest --test-dir build --output-on-failure
 
 # 3. Verify the native module before installing
@@ -112,6 +122,39 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now klibd.service klib-http.service
 ```
 
+#### Container deployment (`deploy/`)
+
+The deployment assets add zero bytes to the C++ binaries. The multi-stage image builds with `KLIB_ENABLE_NATIVE_OPT=OFF` so the same image runs on `linux/amd64` and `linux/arm64`.
+
+```bash
+# Build the multi-binary OCI image (non-root UID/GID 10001)
+docker build -f deploy/docker/Dockerfile -t klib:2.8.0 .
+
+# Or run the full stack: klibd + klib-http + klib-redis on an internal network
+KLIB_HTTP_TOKEN="$(openssl rand -hex 32)" \
+KLIB_REDIS_TOKEN="$(openssl rand -hex 32)" \
+docker compose -f deploy/docker/docker-compose.yml up -d --build
+
+# Optional sealed .x configs: drop acl.x, http.token.x, redis.token.x into
+# deploy/docker/config/ (mounted read-only at /etc/klibd inside the containers)
+k-cli config compile acl.conf --kind acl -o deploy/docker/config/acl.x
+k-cli config compile http.token --kind token -o deploy/docker/config/http.token.x
+```
+
+Persistent data lives in the `klib_data` volume (`/var/lib/klibd`) and the shared socket in `klib_run` (`/run/klibd`). Ports bind to `127.0.0.1` by default. `klibd` runs with `memlock` unlimited; the image `HEALTHCHECK` calls authenticated `GET /v1/health` on `klib-http`.
+
+For single-node/edge Kubernetes or k3s:
+
+```bash
+kubectl create secret generic klib-config \
+  --from-file=acl.x=deploy/docker/config/acl.x \
+  --from-file=http.token.x=deploy/docker/config/http.token.x \
+  --from-file=redis.token.x=deploy/docker/config/redis.token.x
+kubectl apply -f deploy/k8s/statefulset.yaml
+```
+
+The manifest creates a `PersistentVolumeClaim` (`klibd-data`), headless `Service` (`klibd`) and single-replica `StatefulSet` with `klibd`, `klib-http` and `klib-redis` containers sharing an `emptyDir` socket, liveness/readiness probes and non-root/read-only-rootfs security contexts.
+
 ---
 
 ## 5. Security and Access Control
@@ -138,7 +181,7 @@ sudo systemctl enable --now klibd.service klib-http.service
 
 ### A. REST/JSON API (`klib-http` on `127.0.0.1:8085`)
 
-`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`2.7.0`).
+`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`2.8.0`).
 
 ```bash
 export KLIB_HTTP_TOKEN=$(grep '^KLIB_HTTP_TOKEN=' /etc/klibd/http.token | cut -d= -f2)
@@ -204,6 +247,26 @@ cli.save()
 
 The native module `klib.so` exposes the C++ utilities from `math`, `sys` and `core` via `pybind11` (`import klib` with `PYTHONPATH=build` before installing, or from *site-packages* after installing).
 
+#### Portable snapshots and Redis migration (`klib_migrate`)
+
+`sdk/python/klib_migrate.py` is a standalone zero-dependency tool (Python stdlib + `klib_sdk`) that talks to `klib-http`, so it can move data without stopping `klibd`. JSON and NDJSON snapshots preserve typed values (`i64`, `f64`, `bool`, `string`, `r3`, `moment`, `bytes`) and exported timestamps; imported records receive fresh daemon timestamps. It also imports live Redis string keys over RESP2 (`SCAN`/`TYPE`/`GET`/`PTTL`), preserving TTLs in the `__ttl__:<key>` auxiliary keys used by `klib-redis`.
+
+```bash
+# Export a vault to portable JSON or streaming NDJSON
+python3 sdk/python/klib_migrate.py export --vault prod -o prod.json
+python3 sdk/python/klib_migrate.py export --vault prod -o prod.ndjson --format ndjson
+
+# Import a snapshot into another vault/container
+python3 sdk/python/klib_migrate.py import --vault prod_restored -i prod.json
+
+# Import live string keys from an existing Redis server (optional AUTH/db/pattern)
+python3 sdk/python/klib_migrate.py import-redis \
+  --url http://127.0.0.1:8085 --vault redis_import --table imported \
+  --host 127.0.0.1 --port 6379 --db 0 --match '*'
+```
+
+As installed package `klib_sdk`, the same helpers are available as `from klib_sdk import export_vault, import_snapshot, import_redis` and `python3 -m klib_sdk.klib_migrate ...`.
+
 ### D. CLI Tool (`k-cli` / `k-*` aliases)
 
 ```bash
@@ -236,6 +299,6 @@ See `ROADMAP.md` for details.
 
 * **Completed — `v2.6.0`:** cold read-only `k-inspect` for `.k`/`.w` files (FNV-1a verification, metrics, text/JSON) and `VORCFG01` sealed `.x` configuration with `k-cli config` (`compile` / `show`).
 * **Completed — `v2.7.0`:** overlay vaults (`base:ro` + `upper:rw`) with key/table tombstones, `VORDB003` overlay snapshots, `VORWAL01` tombstone operations, `klibd --overlay`, IPC/CLI/HTTP overlay administration and atomic `MERGE_OVERLAY` promotion.
-* **`v2.8.0` — Docker Integration and Migration Tools:** containerized deployment (images, volumes, compose/systemd integration) and migration/import tools for existing data and configuration.
+* **Completed — `v2.8.0`:** zero-copy `VorData::ingestBinary` spans, multi-stage non-root OCI image/Docker Compose/Kubernetes StatefulSet manifests under `deploy/`, and `klib_migrate.py` JSON/NDJSON snapshots plus RESP2 Redis import with TTL preservation. CTest now runs 12 suites (adding `klib_migrate`).
 * **`v2.9.0` — `KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` Binary Routing:** compact 3×3-bit opcode layout with $O(1)$ domain/verb/mode dispatch.
 * **`v3.0.0+`:** encrypted inter-node transport (`klib/net`) and clustering, multi-language SDKs/translators, and advanced operations with verified backups.

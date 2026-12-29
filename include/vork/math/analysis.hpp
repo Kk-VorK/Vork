@@ -1,26 +1,28 @@
 #pragma once
-#include "fields.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <format>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <vork/math/fields.hpp>
+
 namespace vork {
 
 // Topological classification of critical points and singularities
 enum class CriticalPointType {
-    Sink,           // Sink / Stable node: Re(λ) < 0 for all λ
-    Source,         // Source / Unstable node: Re(λ) > 0 for all λ
-    Saddle,         // Saddle point: Re(λ) with opposite signs
-    StableFocus,    // Focus / Stable spiral: complex with Re(λ) < 0
-    UnstableFocus,  // Focus / Unstable spiral: complex with Re(λ) > 0
-    Center,         // Center / Closed orbit: pure imaginary Re(λ) ≈ 0
-    Degenerate,     // Degenerate / Non-hyperbolic: some λ ≈ 0
-    Singularity     // Pole or discontinuity: ||F(x)|| -> ∞ or NaN
+    Sink,           // Sink / Stable node: Re(lambda) < 0 for all lambda
+    Source,         // Source / Unstable node: Re(lambda) > 0 for all lambda
+    Saddle,         // Saddle point: Re(lambda) with opposite signs
+    StableFocus,    // Focus / Stable spiral: complex with Re(lambda) < 0
+    UnstableFocus,  // Focus / Unstable spiral: complex with Re(lambda) > 0
+    Center,         // Center / Closed orbit: pure imaginary Re(lambda) ~ 0
+    Degenerate,     // Degenerate / Non-hyperbolic: some lambda ~ 0
+    Singularity     // Pole or discontinuity: ||F(x)|| -> inf or NaN
 };
 
 inline std::string toString(CriticalPointType type) {
@@ -57,7 +59,7 @@ public:
     using MatrixN = Eigen::Matrix<double, N, N>;
     using VectorN = Eigen::Matrix<double, N, 1>;
 
-    // 1. Computes the Jacobian matrix J_ij = ∂F_i / ∂x_j at a point x
+    // 1. Computes the Jacobian matrix J_ij = dF_i / dx_j at a point x
     static MatrixN jacobian(const VectorField<N>& field, const R<N>& x, Real h = Real(1e-6)) {
         MatrixN J;
         for (std::size_t j = 0; j < N; ++j) {
@@ -144,7 +146,7 @@ public:
                 return classify(field, guess, tol);
             }
 
-            // Convergence: F(x) ≈ 0
+            // Convergence: F(x) ~ 0
             if (norm < tol) {
                 return classify(field, guess, 1e-5);
             }

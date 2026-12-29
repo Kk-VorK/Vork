@@ -13,6 +13,15 @@ if(DEFINED KLIB_ENABLE_NATIVE_OPT)
     set(VORK_ENABLE_NATIVE_OPT_DEFAULT "${KLIB_ENABLE_NATIVE_OPT}")
 endif()
 option(VORK_ENABLE_NATIVE_OPT "Build with native CPU optimizations (-march=native)" ${VORK_ENABLE_NATIVE_OPT_DEFAULT})
+option(VORK_ENABLE_MATH "Enable Eigen3 math headers and visualizer support" OFF)
+option(VORK_ENABLE_VISUALIZERS "Build Raylib visualizer targets (implies VORK_ENABLE_MATH)" OFF)
+
+# Raylib visualizer targets require the optional math headers.
+if(VORK_ENABLE_VISUALIZERS AND NOT VORK_ENABLE_MATH)
+    message(STATUS "VORK_ENABLE_VISUALIZERS=ON: enabling VORK_ENABLE_MATH")
+    set(VORK_ENABLE_MATH ON CACHE BOOL
+        "Enable Eigen3 math headers and visualizer support" FORCE)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -33,18 +42,39 @@ else()
 endif()
 
 find_package(Threads REQUIRED)
-find_package(Eigen3 3.4 REQUIRED NO_MODULE)
+if(VORK_ENABLE_MATH)
+    find_package(Eigen3 3.4 REQUIRED NO_MODULE)
+endif()
 find_package(Python3 3.13 COMPONENTS Interpreter Development REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
+
+# Full header-only math layout. Explicit entries are supplemented by a
+# recursive scan so new math headers are registered automatically.
+set(VORK_MATH_HEADERS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/analysis.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/fields.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/space.hpp"
+)
+file(GLOB_RECURSE VORK_MATH_HEADERS_DISCOVERED CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/*.hpp"
+)
+list(APPEND VORK_MATH_HEADERS ${VORK_MATH_HEADERS_DISCOVERED})
+list(REMOVE_DUPLICATES VORK_MATH_HEADERS)
+list(SORT VORK_MATH_HEADERS)
 
 # Eukaryotic Cell headers (Layer 1 and Layer 2)
 add_library(vork_headers INTERFACE)
 target_include_directories(vork_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(vork_headers INTERFACE
-    Eigen3::Eigen
+target_sources(vork_headers INTERFACE
+    ${VORK_MATH_HEADERS}
 )
+if(VORK_ENABLE_MATH)
+    target_link_libraries(vork_headers INTERFACE
+        Eigen3::Eigen
+    )
+endif()
 if(WIN32)
     target_link_libraries(vork_headers INTERFACE
         ws2_32
@@ -89,6 +119,9 @@ pybind11_add_module(vork MODULE
     py/sys.cpp
 )
 target_link_libraries(vork PRIVATE vork_headers Threads::Threads)
+if(VORK_ENABLE_MATH)
+    target_compile_definitions(vork PRIVATE VORK_ENABLE_MATH=1)
+endif()
 
 # ==============================================================================
 # BINARY INSTALLATION
@@ -174,3 +207,36 @@ add_test(NAME vork_migrate
         $<TARGET_FILE:vork-http>
 )
 set_tests_properties(vork_migrate PROPERTIES TIMEOUT 120)
+
+# ==============================================================================
+# OPTIONAL MATH HEADER COMPILE CHECK (requires VORK_ENABLE_MATH=ON)
+# ==============================================================================
+if(VORK_ENABLE_MATH)
+    set(VORK_MATH_HEADER_CHECK_SOURCES)
+    foreach(math_header IN LISTS VORK_MATH_HEADERS)
+        file(RELATIVE_PATH math_header_rel
+            "${CMAKE_CURRENT_SOURCE_DIR}/include" "${math_header}")
+        string(MAKE_C_IDENTIFIER "${math_header_rel}" math_header_id)
+        set(math_header_check
+            "${CMAKE_CURRENT_BINARY_DIR}/math_header_checks/${math_header_id}.cpp")
+        file(GENERATE OUTPUT "${math_header_check}"
+            CONTENT "#include <${math_header_rel}>\n")
+        list(APPEND VORK_MATH_HEADER_CHECK_SOURCES "${math_header_check}")
+    endforeach()
+
+    set(VORK_MATH_HEADER_CHECK_MAIN
+        "${CMAKE_CURRENT_BINARY_DIR}/math_header_checks/main.cpp")
+    file(GENERATE OUTPUT "${VORK_MATH_HEADER_CHECK_MAIN}"
+        CONTENT "int main() { return 0; }\n")
+
+    add_library(vork_math_headers_check_obj OBJECT
+        ${VORK_MATH_HEADER_CHECK_SOURCES})
+    target_link_libraries(vork_math_headers_check_obj PRIVATE vork_headers)
+
+    add_executable(vork_math_headers_check
+        ${VORK_MATH_HEADER_CHECK_MAIN}
+        $<TARGET_OBJECTS:vork_math_headers_check_obj>
+    )
+    target_link_libraries(vork_math_headers_check PRIVATE vork_headers)
+    add_test(NAME vork_math_headers COMMAND vork_math_headers_check)
+endif()

@@ -15,18 +15,13 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.os }} (VORK_ENABLE_MATH=${{ matrix.math }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Linux (GCC)
-            os: ubuntu-latest
-          - name: macOS (AppleClang)
-            os: macos-latest
-          - name: Windows (MSVC)
-            os: windows-latest
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        math: [OFF, ON]
 
     steps:
       - name: Checkout
@@ -39,20 +34,34 @@ jobs:
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
+          packages=(cmake ninja-build g++ pybind11-dev)
+          if [ "${{ matrix.math }}" = "ON" ]; then
+            packages+=(libeigen3-dev)
+          fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ libeigen3-dev pybind11-dev
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja eigen pybind11
+        shell: bash
+        run: |
+          packages=(cmake ninja pybind11)
+          if [ "${{ matrix.math }}" = "ON" ]; then
+            packages+=(eigen)
+          fi
+          brew install "${packages[@]}"
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install eigen3:x64-windows pybind11:x64-windows
+          $packages = @("pybind11:x64-windows")
+          if ("${{ matrix.math }}" -eq "ON") {
+            $packages += "eigen3:x64-windows"
+          }
+          vcpkg install @packages
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Configure
@@ -65,9 +74,10 @@ jobs:
           fi
 
           cmake_args=(
-            -S . -B build
+            -S . -B "build-${{ matrix.math }}"
             -DCMAKE_BUILD_TYPE=Release
             -DVORK_ENABLE_NATIVE_OPT=OFF
+            -DVORK_ENABLE_MATH="${{ matrix.math }}"
             -DPython3_EXECUTABLE="$PYTHON_EXE"
           )
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -85,23 +95,30 @@ jobs:
           cmake "${cmake_args[@]}"
 
       - name: Build C++ binaries and tests
+        shell: bash
         run: |
-          cmake --build build --config Release --parallel \
+          cmake --build "build-${{ matrix.math }}" --config Release --parallel \
             --target vorkd vork-cli vork-http vork-redis vork_tests
+          if [ "${{ matrix.math }}" = "ON" ]; then
+            cmake --build "build-${{ matrix.math }}" --config Release --parallel \
+              --target vork_math_headers_check
+          fi
 
       - name: Build Python module last
-        run: cmake --build build --config Release --parallel --target vork
+        shell: bash
+        run: cmake --build "build-${{ matrix.math }}" --config Release --parallel --target vork
 
       - name: Run test suite
-        run: ctest --test-dir build -C Release --output-on-failure
+        shell: bash
+        run: ctest --test-dir "build-${{ matrix.math }}" -C Release --output-on-failure
 
       - name: Verify Python module (POSIX)
         if: runner.os != 'Windows'
-        run: PYTHONPATH=build python3 -c "import vork"
+        run: PYTHONPATH="build-${{ matrix.math }}" python3 -c "import vork"
 
       - name: Verify Python module (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $env:PYTHONPATH = (Resolve-Path build/Release).Path
+          $env:PYTHONPATH = (Resolve-Path "build-${{ matrix.math }}/Release").Path
           python -c "import vork"

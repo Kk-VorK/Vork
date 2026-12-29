@@ -2,7 +2,7 @@
 
 #include "../core/platform.hpp"
 #include "../db/vordb.hpp"
-#include "../math/space.hpp"
+#include <vork/math/space.hpp>
 #include "../sys/moment.hpp"
 
 #include <algorithm>

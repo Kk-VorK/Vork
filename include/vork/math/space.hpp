@@ -1,16 +1,18 @@
 #pragma once
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <format>
 #include <numbers>
+#include <ostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <ostream>
+#include <vector>
 
-#include "../core/traits.hpp"
+#include <vork/core/traits.hpp>
 
 namespace vork {
 
@@ -179,7 +181,7 @@ public:
     Tau operator+(const Tau& other) const { return Tau(value_ + other.value_); }
     Tau operator+(Real delta_rad) const { return Tau(value_ + delta_rad); }
 
-    std::string toString() const { return std::format("τ={:.4f} rad", value_.value()); }
+    std::string toString() const { return std::format("tau={:.4f} rad", value_.value()); }
 };
 
 // Generic manifold R^N x T x Tau (default N=3)
@@ -202,7 +204,7 @@ struct SpacetimePoint {
     }
 };
 
-//Spatial Customs rule: reject NaN and infinities
+// Spatial Customs rule: reject NaN and infinities
 template <std::size_t N>
 struct VorTraits<R<N>> {
     static bool validate(const R<N>& v) {
@@ -225,7 +227,7 @@ struct VorTraits<R<N>> {
     }
 };
 
-//Temporal Customs rule
+// Temporal Customs rule
 template <std::size_t N>
 struct VorTraits<SpacetimePoint<N>> {
     static bool validate(const SpacetimePoint<N>& p) {

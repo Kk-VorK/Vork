@@ -2,7 +2,7 @@
 
 **Version:** `v2.10.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
 
-`Vork` (formerly `klib`) is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries require no external runtime dependencies; building the project does require **Eigen3**, **Python 3** and **pybind11** (see section 4).
+`Vork` (formerly `klib`) is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries and the core native module compile with zero external C++ dependencies; building requires **Python 3** and **pybind11**, while **Eigen3** is optional and only needed for the math analyzer and visualizer support when `VORK_ENABLE_MATH=ON` (see section 4).
 
 ---
 
@@ -30,7 +30,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v2.7.0` (Overlay Vaults):** `OverlayDB` (`include/vork/db/overlay.hpp`) composes a read-only `base` vault with a writable `upper` vault; all mutations go to `upper`, and key/table tombstones hide base entries without touching base files. `VORDB003` extends the `.k` container with table modes and key tombstones (plain vaults remain `VORDB002`), and `VORWAL01` gains `TOMBSTONE_KEY`, `TOMBSTONE_TABLE`, `CREATE_TABLE` and `CLEAR_OVERLAY` operations. `vorkd --overlay` (and dynamic `MOUNT_OVERLAY`/`UNMOUNT_OVERLAY`/`MERGE_OVERLAY`/`OVERLAY_STATUS`), `vork-cli overlay` and `/v1/overlay/{view}` plus `/v1/overlay/{view}/merge` expose lifecycle and controlled promotion; `MERGE_OVERLAY` atomically materializes a clean merged snapshot (`VORDB002`). CTest now runs 11 suites (adding `overlay`).
 * **`v2.8.0` (Containers, Zero-Copy Ingestion and Migration Tools):** `VorData::ingestBinary` accepts `std::span<const uint8_t>` and writes directly into the reusable encrypted payload buffer (no intermediate vector copy), eliminating GCC 14 `-Wfree-nonheap-object` warnings and avoiding per-record allocations in `VorDB` loading and Python bindings. Multi-stage non-root OCI image (`deploy/docker/Dockerfile`, amd64/arm64, `/var/lib/vorkd` and `/run/vorkd` volumes, authenticated `/v1/health` `HEALTHCHECK`), Docker Compose stack with optional sealed `.x` config mounts (`deploy/docker/docker-compose.yml`) and lightweight Kubernetes StatefulSet/PVC/Service manifest (`deploy/k8s/statefulset.yaml`). Zero-dependency `sdk/python/vork_migrate.py` exports/imports JSON/NDJSON vault snapshots and imports live Redis strings over RESP2 (`SCAN`/`TYPE`/`GET`/`PTTL`) with TTL preservation. CTest now runs 12 suites (adding `vork_migrate`).
 * **`v2.9.0` (KIPC0002 3×3-Bit Binary Routing Protocol):** `RouteCode` packs a 9-bit `[Domain|Verb|Mode]` route (`uint16_t`, upper 7 bits reserved for protocol flags) with constexpr encode/decode helpers, `RouteCode::fromOpCode`/`toOpCode`, and a 256-entry (512-byte) constexpr `KIPC0001` opcode-to-route lookup table. The 16-byte `KIPC0002` header carries the 16-bit route directly while the daemon mirrors legacy `KIPC0001` responses for old clients. `vorkd` replaces its monolithic opcode switch with an $O(1)$ `8×8` `[domain][verb]` handler matrix and bitmask `VaultAcl` write checks driven by `RouteCode::isWrite()` (`Write`/`Delete`/`Merge`). `VorClient` and `vork-cli` resolve commands to `RouteCode` before socket I/O. CTest now runs 13 suites (adding `vork_routing`).
-* **`v2.10.0` (Vork Rebrand and MIT License):** The project identity, C++ namespace, headers, binaries (`vorkd`, `vork-cli`, `vork-http`, `vork-redis`), Python module (`vork`), SDK (`vork_sdk`), deployment assets and documentation are rebranded from `klib` to **Vork** under the MIT License ("Vork Contributors"). Legacy compatibility is preserved: `k-*` BusyBox aliases and the `k-cli` symlink point to `vork-cli`, the deprecated `klib_sdk` Python shim re-exports `vork_sdk`, `KLIB_*` environment variables and the `klib_session` cookie / `x-klib-vault` header remain accepted as fallbacks, and the `PONG_KLIBD_V2` wire greeting, `klib.snapshot/v1` snapshot format and all on-disk layouts are unchanged. CTest runs 13 `vork_*` suites.
+* **`v2.10.0` (Vork Rebrand, Optional Math and MIT License):** The project identity, C++ namespace, headers, binaries (`vorkd`, `vork-cli`, `vork-http`, `vork-redis`), Python module (`vork`), SDK (`vork_sdk`), deployment assets and documentation are rebranded from `klib` to **Vork** under the MIT License ("Vork Contributors"). Eigen3 is now optional behind `-DVORK_ENABLE_MATH=ON` (default `OFF`), so the core binaries, Python module and 13 default CTest suites build with zero external C++ dependencies. Legacy compatibility is preserved: `k-*` BusyBox aliases and the `k-cli` symlink point to `vork-cli`, the deprecated `klib_sdk` Python shim re-exports `vork_sdk`, `KLIB_*` environment variables and the `klib_session` cookie / `x-klib-vault` header remain accepted as fallbacks, and the `PONG_KLIBD_V2` wire greeting, `klib.snapshot/v1` snapshot format and all on-disk layouts are unchanged.
 
 ---
 
@@ -49,7 +49,7 @@ vork/
 │   ├── db/                         # vordb.hpp, overlay.hpp, wal.hpp, index.hpp
 │   ├── fs/                         # vault.hpp (VORDB002/VORDB003), config.hpp (VORCFG01), inspector.hpp
 │   ├── ipc/                        # protocol.hpp (KIPC0002/Routing), client.hpp (VorClient)
-│   ├── math/                       # space.hpp (Real, R<N>, Tau, SpacetimePoint)
+│   ├── math/                       # space.hpp, fields.hpp, analysis.hpp (Eigen optional via VORK_ENABLE_MATH)
 │   └── sys/                        # instant.hpp, hardware.hpp, moment.hpp
 ├── src/
 │   ├── vorkd.cpp                   # Resident system daemon (Layer 2)
@@ -86,16 +86,17 @@ vork/
 ### Actual dependencies
 
 * **C++23 compiler** (GCC 14 on Debian 13) and **CMake ≥ 3.25**; release builds use `-O3` and opt-in `-march=native` is controlled by `VORK_ENABLE_NATIVE_OPT` (default `OFF` for portable artifacts; `KLIB_ENABLE_NATIVE_OPT` remains accepted with a deprecation notice).
-* **Eigen3 ≥ 3.4** (`find_package(Eigen3 3.4 REQUIRED NO_MODULE)`): included by `include/vork/math/analysis.hpp` and `py/math.cpp` and propagated through `vork_headers`.
 * **Python 3.13** (`Interpreter` and `Development`) and **pybind11**: required to configure the project, even when only building the C++ binaries.
 * **Threads** (POSIX) for the daemon, bridges and tests.
+* **Eigen3 ≥ 3.4 (optional):** only enabled with `-DVORK_ENABLE_MATH=ON` (default `OFF`); `find_package(Eigen3 3.4 REQUIRED NO_MODULE)` and linking `Eigen3::Eigen` into `vork_headers` happen only in that mode. `-DVORK_ENABLE_VISUALIZERS=ON` automatically enables `VORK_ENABLE_MATH` for Raylib visualizer support. With `VORK_ENABLE_MATH=OFF`, `include/vork/math/analysis.hpp` is not compiled, the math analyzer bindings are omitted from `vork.so`, and `vorkd`, `vork-cli`, `vork-http`, `vork-redis`, `vork_tests` and `vork.so` build with zero external C++ dependencies.
 * Layer 1/2 headers are *header-only* under `include/vork/`.
 
 ### Build and tests
 
 ```bash
-# 1. Configure (generates compile_commands.json) and build
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DVORK_ENABLE_NATIVE_OPT=OFF
+# 1. Configure (generates compile_commands.json) and build the default zero-dependency core
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=OFF
 cmake --build build -j$(nproc)
 
 # 2. Run the complete suite (13 vork_* suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, migrate)
@@ -103,6 +104,14 @@ ctest --test-dir build --output-on-failure
 
 # 3. Verify the native module before installing
 PYTHONPATH=build python3 -c "import vork"
+
+# Optional: enable Eigen3 math analyzer/headers and verify all math headers compile
+cmake -S . -B build-math -DCMAKE_BUILD_TYPE=Release \
+  -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=ON
+cmake --build build-math -j$(nproc) --target vorkd vork-cli vork-http vork-redis vork_tests vork_math_headers_check
+cmake --build build-math -j$(nproc) --target vork
+ctest --test-dir build-math --output-on-failure  # 14 suites (adds vork_math_headers)
+PYTHONPATH=build-math python3 -c "import vork"
 ```
 
 `compile_commands.json` is only generated with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (the repository contains a symlink to `build/compile_commands.json`).
@@ -131,7 +140,7 @@ sudo systemctl enable --now vorkd.service vork-http.service
 
 #### Container deployment (`deploy/`)
 
-The deployment assets add zero bytes to the C++ binaries. The multi-stage image builds with `VORK_ENABLE_NATIVE_OPT=OFF` so the same image runs on `linux/amd64` and `linux/arm64`.
+The deployment assets add zero bytes to the C++ binaries. The multi-stage image builds with `VORK_ENABLE_NATIVE_OPT=OFF` and `VORK_ENABLE_MATH=OFF` (no `libeigen3-dev` in the builder stage) so the same image runs on `linux/amd64` and `linux/arm64` with zero external C++ dependencies.
 
 ```bash
 # Build the multi-binary OCI image (non-root UID/GID 10001)
@@ -252,7 +261,7 @@ cli.capture_moment("sessions", "start_snap", label="startup")
 cli.save()
 ```
 
-The native module `vork.so` exposes the C++ utilities from `math`, `sys` and `core` via `pybind11` (`import vork` with `PYTHONPATH=build` before installing, or from *site-packages* after installing).
+The native module `vork.so` exposes the C++ utilities from `math`, `sys` and `core` via `pybind11` (`import vork` with `PYTHONPATH=build` before installing, or from *site-packages* after installing). The spatial math bindings (`R2`, `R3`, `Tau`, `SpacetimePoint`) are always available; the Eigen3-powered field analyzer bindings (`VectorField*`, `CriticalPoint*`, `FieldAnalyzer*`) are registered when built with `-DVORK_ENABLE_MATH=ON`.
 
 #### Portable snapshots and Redis migration (`vork_migrate`)
 

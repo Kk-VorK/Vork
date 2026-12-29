@@ -1,7 +1,10 @@
 #pragma once
-#include "space.hpp"
+#include <cstddef>
 #include <functional>
+#include <utility>
 #include <vector>
+
+#include <vork/math/space.hpp>
 
 namespace vork {
 
@@ -37,7 +40,7 @@ public:
 
     // --- Dimension-specific operators (C++20 requires) ---
 
-    // 1. Gradient (∇f) for Scalar Fields (N == 1) -> Returns a vector in R^M
+    // 1. Gradient (grad f) for Scalar Fields (N == 1) -> Returns a vector in R^M
     R<M> gradient(const Domain& x, Real h = Real(1e-6)) const requires (N == 1) {
         R<M> grad;
         for (std::size_t i = 0; i < M; ++i) {
@@ -46,18 +49,18 @@ public:
         return grad;
     }
 
-    // 2. Tangent Vector / Velocity (dγ/dt) for Trajectories (M == 1) -> Returns a vector in R^N
+    // 2. Tangent Vector / Velocity (dgamma/dt) for Trajectories (M == 1) -> Returns a vector in R^N
     R<N> velocity(Real t, Real h = Real(1e-6)) const requires (M == 1) {
         return partial(R<1>(t), 0, h);
     }
 
-    // 3. Acceleration (d²γ/dt²) for Trajectories (M == 1) -> Returns a vector in R^N
+    // 3. Acceleration (d^2 gamma/dt^2) for Trajectories (M == 1) -> Returns a vector in R^N
     R<N> acceleration(Real t, Real h = Real(1e-5)) const requires (M == 1) {
         Domain t_plus(t + h), t_zero(t), t_minus(t - h);
         return (func_(t_plus) - func_(t_zero) * Real(2.0) + func_(t_minus)) * (Real(1.0) / (h * h));
     }
 
-    // 4. Divergence (∇ · F) for Vector Fields (M == N) -> Returns a Real scalar
+    // 4. Divergence (div F) for Vector Fields (M == N) -> Returns a Real scalar
     Real divergence(const Domain& x, Real h = Real(1e-6)) const requires (M == N) {
         Real div{0.0};
         for (std::size_t i = 0; i < N; ++i) {
@@ -66,16 +69,16 @@ public:
         return div;
     }
 
-    // 5. Curl (∇ × F), exclusive to R^3 -> R^3
+    // 5. Curl (curl F), exclusive to R^3 -> R^3
     R<3> curl(const R<3>& x, Real h = Real(1e-6)) const requires (M == 3 && N == 3) {
         auto dF_dx = partial(x, 0, h);
         auto dF_dy = partial(x, 1, h);
         auto dF_dz = partial(x, 2, h);
 
         return R<3>(
-            dF_dy[2] - dF_dz[1], // ∂Fz/∂y - ∂Fy/∂z
-            dF_dz[0] - dF_dx[2], // ∂Fx/∂z - ∂Fz/∂x
-            dF_dx[1] - dF_dy[0]  // ∂Fy/∂x - ∂Fx/∂y
+            dF_dy[2] - dF_dz[1], // dFz/dy - dFy/dz
+            dF_dz[0] - dF_dx[2], // dFx/dz - dFz/dx
+            dF_dx[1] - dF_dy[0]  // dFy/dx - dFx/dy
         );
     }
 };
@@ -90,7 +93,7 @@ template <std::size_t N>
 using ScalarField = Field<N, 1>;   // f: R^N -> R^1
 
 template <std::size_t N>
-using Trajectory = Field<1, N>;    // γ: R^1 -> R^N
+using Trajectory = Field<1, N>;    // gamma: R^1 -> R^N
 
 // ============================================================================
 // TRAJECTORY OVER EXTENDED TEMPORAL MANIFOLD (T x Tau -> R^N)

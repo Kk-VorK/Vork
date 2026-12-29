@@ -12,7 +12,6 @@ RUN apt-get update \
       build-essential \
       cmake \
       ninja-build \
-      libeigen3-dev \
       python3 \
       python3-dev \
       pybind11-dev \
@@ -30,6 +29,7 @@ COPY sdk ./sdk
 RUN cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DVORK_ENABLE_NATIVE_OPT=OFF \
+      -DVORK_ENABLE_MATH=OFF \
  && cmake --build build \
       --target vorkd vork-cli vork-http vork-redis \
       -j"$(nproc)"

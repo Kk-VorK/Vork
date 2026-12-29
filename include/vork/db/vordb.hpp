@@ -3,7 +3,7 @@
 #include "../core/memguard.hpp"
 #include "../core/time.hpp"
 #include "../core/vor.hpp"
-#include "../math/space.hpp"
+#include <vork/math/space.hpp>
 #include "../sys/moment.hpp"
 
 #include <algorithm>

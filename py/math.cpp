@@ -3,7 +3,11 @@
 #include <pybind11/functional.h>
 #include <pybind11/stl.h>
 #include <pybind11/complex.h>
-#include "vork/math/analysis.hpp"
+
+#include <vork/math/space.hpp>
+#ifdef VORK_ENABLE_MATH
+#include <vork/math/analysis.hpp>
+#endif
 
 namespace py = pybind11;
 
@@ -31,6 +35,7 @@ void bind_rn(py::module_& m, const char* name) {
         .def("__str__", &vork::R<N>::toString);
 }
 
+#ifdef VORK_ENABLE_MATH
 // Helper to register VectorField<N> and FieldAnalyzer<N>
 template <std::size_t N>
 void bind_field_analysis(py::module_& m, const char* vf_name, const char* cp_name, const char* analyzer_name) {
@@ -55,6 +60,7 @@ void bind_field_analysis(py::module_& m, const char* vf_name, const char* cp_nam
         .def_static("find_critical_point", &vork::FieldAnalyzer<N>::findCriticalPoint,
                     py::arg("field"), py::arg("guess"), py::arg("max_iter") = 60, py::arg("tol") = 1e-8);
 }
+#endif
 
 void init_math_bindings(py::module_& m) {
     m.doc() = "C++20 library for R^N Spaces, Vector Fields and Topological Analysis";
@@ -93,6 +99,7 @@ void init_math_bindings(py::module_& m) {
         .def_readwrite("tau", &vork::SpacetimePoint<3>::tau)
         .def("__str__", &vork::SpacetimePoint<3>::toString);
 
+#ifdef VORK_ENABLE_MATH
     // Critical point types
     py::enum_<vork::CriticalPointType>(m, "CriticalPointType")
         .value("Sink", vork::CriticalPointType::Sink)
@@ -113,4 +120,5 @@ void init_math_bindings(py::module_& m) {
         .def("curl", [](const vork::VectorField<3>& vf, const vork::R3& x) {
             return vf.curl(x);
         });
+#endif
 }

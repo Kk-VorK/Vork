@@ -32,6 +32,10 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -75,6 +79,7 @@ jobs:
 
           cmake_args=(
             -S . -B "build-${{ matrix.math }}"
+            -G Ninja
             -DCMAKE_BUILD_TYPE=Release
             -DVORK_ENABLE_NATIVE_OPT=OFF
             -DVORK_ENABLE_MATH="${{ matrix.math }}"
@@ -82,13 +87,11 @@ jobs:
           )
           if [ "${{ runner.os }}" = "Windows" ]; then
             cmake_args+=(
-              -G "Visual Studio 17 2022" -A x64
               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
               -DVCPKG_TARGET_TRIPLET=x64-windows
             )
           else
             cmake_args+=(
-              -G Ninja
               -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             )
           fi
@@ -120,5 +123,5 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $env:PYTHONPATH = (Resolve-Path "build-${{ matrix.math }}/Release").Path
+          $env:PYTHONPATH = (Resolve-Path "build-${{ matrix.math }}").Path
           python -c "import vork"

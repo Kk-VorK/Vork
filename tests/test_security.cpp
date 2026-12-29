@@ -15,12 +15,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifndef VORK_BIN_VORKD
@@ -507,6 +509,214 @@ VORK_TEST("security/http_panel_login_and_headers") {
     CHECK(res.status == 200);
     CHECK(res.body.find("login-form") != std::string::npos);
     CHECK(httpRequest(port, "GET", "/v1/health", {cookie}).status == 401);
+
+    http.stop();
+    env.daemon.stop();
+}
+
+VORK_TEST("security/http_acl_file_per_vault_modes_and_reload") {
+    SecurityEnv env("sec_http_acl");
+    env.daemon = env.startDaemon();
+    REQUIRE(env.daemon.pid > 0);
+
+    const std::string rw_tok(40, 'a');
+    const std::string ro_tok(40, 'b');
+    const std::string other_tok(40, 'c');
+    const std::string wild_tok(40, 'w');
+    fs::ConfigDocument acl_doc;
+    acl_doc.kind = fs::ConfigKind::Acl;
+    acl_doc.text = "# HTTP token ACL\n" +
+                   rw_tok + ":alpha:rw\n" +
+                   ro_tok + ":alpha:r\n" +
+                   other_tok + ":beta:ro\n" +
+                   wild_tok + ":*:ro\n";
+    const auto acl_file = env.tmp("acl.x");
+    REQUIRE(fs::ConfigFile::writeFile(acl_file, acl_doc));
+
+    const uint16_t port = vork::tests::freePort();
+    REQUIRE(port != 0);
+    auto http = Process::launch({VORK_BIN_VORK_HTTP,
+                                 "--host", "127.0.0.1",
+                                 "--port", std::to_string(port),
+                                 "--socket", env.socket.string(),
+                                 "--acl-file", acl_file.string()},
+                                {"VORK_HTTP_TOKEN=", "KLIB_HTTP_TOKEN=",
+                                 "VORK_ACL_FILE=", "KLIB_ACL_FILE="},
+                                env.tmp("vork-http-acl.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
+
+    // Invalid or missing token -> 401 Unauthorized.
+    auto res = httpRequest(port, "GET", "/v1/health?vault=alpha", {bearer("wrong_token")});
+    CHECK(res.status == 401);
+    CHECK(res.body.find("\"error\":\"unauthorized\"") != std::string::npos);
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=alpha").status == 401);
+
+    // rw token on its vault: reads and writes succeed.
+    res = httpRequest(port, "GET", "/v1/health?vault=alpha", {bearer(rw_tok)});
+    CHECK(res.status == 200);
+    res = httpRequest(port, "PUT", "/v1/kv/t/k?vault=alpha", {bearer(rw_tok)},
+                      R"({"type":"string","value":"alpha_val"})");
+    CHECK(res.status == 200);
+    res = httpRequest(port, "GET", "/v1/kv/t/k?vault=alpha", {bearer(rw_tok)});
+    CHECK(res.status == 200);
+    CHECK(res.body.find("alpha_val") != std::string::npos);
+    CHECK(httpRequest(port, "POST", "/v1/tables/t2?vault=alpha", {bearer(rw_tok)}).status == 201);
+    CHECK(httpRequest(port, "POST", "/v1/save?vault=alpha", {bearer(rw_tok)}).status == 200);
+    CHECK(httpRequest(port, "DELETE", "/v1/kv/t/k?vault=alpha", {bearer(rw_tok)}).status == 200);
+
+    // Read-only token: reads succeed, mutating methods return 403 read_only.
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=alpha", {bearer(ro_tok)}).status == 200);
+    CHECK(httpRequest(port, "HEAD", "/v1/health?vault=alpha", {bearer(ro_tok)}).status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/tables?vault=alpha", {bearer(ro_tok)}).status == 200);
+    res = httpRequest(port, "PATCH", "/v1/kv/t/k?vault=alpha", {bearer(ro_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"read_only\"") != std::string::npos);
+    res = httpRequest(port, "PUT", "/v1/kv/t/k?vault=alpha", {bearer(ro_tok)},
+                      R"({"type":"string","value":"blocked"})");
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"read_only\"") != std::string::npos);
+    res = httpRequest(port, "POST", "/v1/tables/t3?vault=alpha", {bearer(ro_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"read_only\"") != std::string::npos);
+    res = httpRequest(port, "DELETE", "/v1/kv/t/k?vault=alpha", {bearer(ro_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"read_only\"") != std::string::npos);
+    res = httpRequest(port, "POST", "/v1/save?vault=alpha", {bearer(ro_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"read_only\"") != std::string::npos);
+
+    // Valid token on an unauthorized vault -> 403 forbidden_vault (default vault included).
+    res = httpRequest(port, "GET", "/v1/tables?vault=beta", {bearer(rw_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"forbidden_vault\"") != std::string::npos);
+    res = httpRequest(port, "GET", "/v1/health", {bearer(rw_tok)});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"forbidden_vault\"") != std::string::npos);
+    res = httpRequest(port, "PUT", "/v1/kv/t/k?vault=beta", {bearer(ro_tok)},
+                      R"({"type":"string","value":"blocked"})");
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"forbidden_vault\"") != std::string::npos);
+
+    // Vault-specific read-only and wildcard read-only rules.
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=beta", {bearer(other_tok)}).status == 200);
+    CHECK(httpRequest(port, "PUT", "/v1/kv/t/k?vault=beta", {bearer(other_tok)},
+                      R"({"type":"string","value":"blocked"})").status == 403);
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=gamma", {bearer(wild_tok)}).status == 200);
+    CHECK(httpRequest(port, "PUT", "/v1/kv/t/k?vault=gamma", {bearer(wild_tok)},
+                      R"({"type":"string","value":"blocked"})").status == 403);
+
+    // Web panel login and vault-scoped API calls accept an ACL token.
+    CHECK(httpRequest(port, "POST", "/ui/login", {bearer("wrong_token")}).status == 401);
+    res = httpRequest(port, "POST", "/ui/login", {bearer(ro_tok)});
+    CHECK(res.status == 200);
+    const std::size_t cpos = res.headers.find("Set-Cookie: vork_session=");
+    REQUIRE(cpos != std::string::npos);
+    const std::size_t end = res.headers.find(';', cpos);
+    REQUIRE(end != std::string::npos);
+    const std::string cookie = "Cookie: " + res.headers.substr(cpos + 12, end - (cpos + 12));
+    res = httpRequest(port, "GET", "/", {cookie});
+    CHECK(res.status == 200);
+    CHECK(res.body.find("/ui/app.js") != std::string::npos);
+    CHECK(res.body.find("login-form") == std::string::npos);
+    CHECK(httpRequest(port, "GET", "/ui/app.js", {cookie}).status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/tables?vault=alpha", {cookie}).status == 200);
+    res = httpRequest(port, "GET", "/v1/tables?vault=beta", {cookie});
+    CHECK(res.status == 403);
+    CHECK(res.body.find("\"error\":\"forbidden_vault\"") != std::string::npos);
+
+    // VORK_ACL_FILE environment variable selects ACL mode without VORK_HTTP_TOKEN.
+    const uint16_t env_port = vork::tests::freePort();
+    REQUIRE(env_port != 0);
+    auto env_http = Process::launch({VORK_BIN_VORK_HTTP,
+                                     "--host", "127.0.0.1",
+                                     "--port", std::to_string(env_port),
+                                     "--socket", env.socket.string()},
+                                    {"VORK_HTTP_TOKEN=", "KLIB_HTTP_TOKEN=",
+                                     "VORK_ACL_FILE=" + acl_file.string(),
+                                     "KLIB_ACL_FILE="},
+                                    env.tmp("vork-http-acl-env.log").string());
+    REQUIRE(vork::tests::waitForPort(env_port, 4000));
+    CHECK(httpRequest(env_port, "GET", "/v1/health?vault=alpha", {bearer(rw_tok)}).status == 200);
+    env_http.stop();
+
+    // Hot reload by mtime: ro token becomes rw and removed tokens stop working.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    fs::ConfigDocument updated;
+    updated.kind = fs::ConfigKind::Acl;
+    updated.text = rw_tok + ":alpha:rw\n" + ro_tok + ":alpha:rw\n";
+    REQUIRE(fs::ConfigFile::writeFile(acl_file, updated));
+    CHECK(httpRequest(port, "PUT", "/v1/kv/t/k?vault=alpha", {bearer(ro_tok)},
+                      R"({"type":"string","value":"reloaded"})").status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=beta", {bearer(other_tok)}).status == 401);
+
+    // Hot reload by SIGHUP forces a reload even if mtime granularity matches.
+    fs::ConfigDocument after_sighup;
+    after_sighup.kind = fs::ConfigKind::Acl;
+    after_sighup.text = rw_tok + ":alpha:rw\n";
+    REQUIRE(fs::ConfigFile::writeFile(acl_file, after_sighup));
+    ::kill(http.pid, SIGHUP);
+    bool revoked = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (httpRequest(port, "GET", "/v1/health?vault=alpha", {bearer(ro_tok)}).status == 401) {
+            revoked = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK(revoked);
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=alpha", {bearer(rw_tok)}).status == 200);
+    http.stop();
+
+    // Corrupted sealed ACL fails closed at startup.
+    std::vector<uint8_t> bad_bytes;
+    REQUIRE(fs::ConfigFile::seal(acl_doc, bad_bytes));
+    bad_bytes.back() ^= 0xFF;
+    const auto bad_acl = env.tmp("bad-acl.x");
+    {
+        std::ofstream out(bad_acl, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bad_bytes.data()),
+                  static_cast<std::streamsize>(bad_bytes.size()));
+    }
+    const uint16_t bad_port = vork::tests::freePort();
+    REQUIRE(bad_port != 0);
+    auto bad_http = Process::launch({VORK_BIN_VORK_HTTP,
+                                     "--host", "127.0.0.1",
+                                     "--port", std::to_string(bad_port),
+                                     "--socket", env.socket.string(),
+                                     "--acl-file", bad_acl.string()},
+                                    {"VORK_HTTP_TOKEN=", "KLIB_HTTP_TOKEN=",
+                                     "VORK_ACL_FILE=", "KLIB_ACL_FILE="},
+                                    env.tmp("vork-http-bad-acl.log").string());
+    CHECK(bad_http.wait(3000) == 1);
+
+    env.daemon.stop();
+}
+
+VORK_TEST("security/http_legacy_token_without_acl_file") {
+    SecurityEnv env("sec_http_legacy");
+    env.daemon = env.startDaemon();
+    REQUIRE(env.daemon.pid > 0);
+
+    const std::string token(40, 'L');
+    const uint16_t port = vork::tests::freePort();
+    REQUIRE(port != 0);
+    auto http = Process::launch({VORK_BIN_VORK_HTTP,
+                                 "--host", "127.0.0.1",
+                                 "--port", std::to_string(port),
+                                 "--socket", env.socket.string()},
+                                {"VORK_HTTP_TOKEN=" + token,
+                                 "KLIB_HTTP_TOKEN=",
+                                 "VORK_ACL_FILE=", "KLIB_ACL_FILE="},
+                                env.tmp("vork-http-legacy.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
+
+    CHECK(httpRequest(port, "GET", "/v1/health", {bearer(token)}).status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/health?vault=any_legacy_vault", {bearer(token)}).status == 200);
+    CHECK(httpRequest(port, "PUT", "/v1/kv/t/k?vault=any_legacy_vault", {bearer(token)},
+                      R"({"type":"string","value":"legacy"})").status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/kv/t/k?vault=any_legacy_vault", {bearer(token)}).status == 200);
+    CHECK(httpRequest(port, "GET", "/v1/health", {bearer("wrong_token")}).status == 401);
 
     http.stop();
     env.daemon.stop();

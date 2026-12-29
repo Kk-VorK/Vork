@@ -55,10 +55,15 @@ We will acknowledge reports as soon as possible and coordinate disclosure.
   `--acl-file` for per-UID read/write rules via `SO_PEERCRED`.
 - The IPC frame parser enforces a 32 MiB limit, timeouts and a maximum of 128
   clients. Legacy `KIPC0001` frames are translated at ingress.
-- `vork-http` requires a Bearer token of at least 32 characters from
-  `VORK_HTTP_TOKEN` / `KLIB_HTTP_TOKEN` or `--token-file`; comparisons are
-  constant time. `/` and `/ui` expose only a minimal login shell without
-  version or endpoint details. Responses include CSP and hardening headers.
+- `vork-http` requires a Bearer token from `VORK_HTTP_TOKEN` /
+  `KLIB_HTTP_TOKEN` or `--token-file` (at least 32 characters, constant-time
+  comparison) or a per-token/per-vault rule loaded from a sealed `VORCFG01`
+  ACL (`--acl-file` / `VORK_ACL_FILE` / legacy `KLIB_ACL_FILE`). ACL rules
+  enforce exact or wildcard vault access (`401 unauthorized`, `403
+  forbidden_vault`) and read-only vs read/write methods (`403 read_only`), and
+  reload on `SIGHUP` or file modification time changes. `/` and `/ui` expose
+  only a minimal login shell without version or endpoint details. Responses
+  include CSP and hardening headers.
 - `vork-redis` supports optional `AUTH` with a token of at least 32 characters
   and enforces argument, line and bulk limits.
 - Treat tokens, ACL files and sealed `.x` artifacts as secrets and never commit

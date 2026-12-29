@@ -228,29 +228,42 @@ public:
         return unseal(raw, out, error);
     }
 
+    // Reads either a VORCFG01 artifact or a legacy plain-text file, returning
+    // the document (including its kind) plus whether the file was sealed.
+    // Detection is strictly by the first 8 magic bytes; corrupted sealed files
+    // fail closed instead of falling back to plain text.
+    [[nodiscard]] static bool loadDocumentAuto(const std::filesystem::path& path,
+                                               ConfigDocument& out,
+                                               bool* was_sealed = nullptr,
+                                               std::string* error = nullptr) {
+        std::vector<uint8_t> raw;
+        if (!readRaw(path, raw, error)) return false;
+
+        if (isSealed(raw)) {
+            if (!unseal(raw, out, error)) return false;
+            if (was_sealed) *was_sealed = true;
+            return true;
+        }
+
+        out.kind = ConfigKind::Generic;
+        if (raw.empty()) {
+            out.text.clear();
+        } else {
+            out.text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+        }
+        if (was_sealed) *was_sealed = false;
+        return true;
+    }
+
     // Reads either a VORCFG01 artifact or a legacy plain-text file. Detection
     // is strictly by the first 8 magic bytes; plain text is returned unchanged.
     [[nodiscard]] static bool loadTextAuto(const std::filesystem::path& path,
                                            std::string& out,
                                            bool* was_sealed = nullptr,
                                            std::string* error = nullptr) {
-        std::vector<uint8_t> raw;
-        if (!readRaw(path, raw, error)) return false;
-
-        if (isSealed(raw)) {
-            ConfigDocument doc;
-            if (!unseal(raw, doc, error)) return false;
-            out = std::move(doc.text);
-            if (was_sealed) *was_sealed = true;
-            return true;
-        }
-
-        if (raw.empty()) {
-            out.clear();
-        } else {
-            out.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
-        }
-        if (was_sealed) *was_sealed = false;
+        ConfigDocument doc;
+        if (!loadDocumentAuto(path, doc, was_sealed, error)) return false;
+        out = std::move(doc.text);
         return true;
     }
 };

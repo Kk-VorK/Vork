@@ -1,10 +1,10 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
-#include "klib/core/memguard.hpp"
-#include "klib/core/platform.hpp"
-#include "klib/sys/hardware.hpp"
-#include "klib/sys/moment.hpp"
+#include "vork/core/memguard.hpp"
+#include "vork/core/platform.hpp"
+#include "vork/sys/hardware.hpp"
+#include "vork/sys/moment.hpp"
 
 #include <array>
 #include <chrono>
@@ -14,10 +14,10 @@
 #include <system_error>
 #include <vector>
 
-using namespace klib;
-using klib::tests::TempDir;
+using namespace vork;
+using vork::tests::TempDir;
 
-KLIB_TEST("platform/memory_page_and_locking") {
+VORK_TEST("platform/memory_page_and_locking") {
     const std::size_t ps = platform::page_size();
     CHECK(ps >= 4096);
     CHECK((ps & (ps - 1)) == 0);
@@ -34,7 +34,7 @@ KLIB_TEST("platform/memory_page_and_locking") {
     CHECK(block.front() == 0xAB);
 }
 
-KLIB_TEST("platform/atomic_file_and_permissions") {
+VORK_TEST("platform/atomic_file_and_permissions") {
     TempDir tmp("platform_file");
     const std::filesystem::path path = tmp("data.bin");
 
@@ -79,7 +79,7 @@ KLIB_TEST("platform/atomic_file_and_permissions") {
     CHECK(static_cast<bool>(failed_error));
 }
 
-KLIB_TEST("platform/unix_socket_timeouts_and_peer") {
+VORK_TEST("platform/unix_socket_timeouts_and_peer") {
     TempDir tmp("platform_sock");
     const std::filesystem::path path = tmp("vortex.sock");
     std::error_code ec;
@@ -122,7 +122,7 @@ KLIB_TEST("platform/unix_socket_timeouts_and_peer") {
     std::filesystem::remove(path, rm_ec);
 }
 
-KLIB_TEST("platform/path_utilities_and_hardware") {
+VORK_TEST("platform/path_utilities_and_hardware") {
     std::array<std::uint8_t, 32> a{};
     std::array<std::uint8_t, 32> b{};
     CHECK(platform::secure_random_bytes(a));

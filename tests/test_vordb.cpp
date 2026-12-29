@@ -1,9 +1,9 @@
 #include "runner.hpp"
 
-#include "klib/core/time.hpp"
-#include "klib/db/index.hpp"
-#include "klib/db/vordb.hpp"
-#include "klib/math/space.hpp"
+#include "vork/core/time.hpp"
+#include "vork/db/index.hpp"
+#include "vork/db/vordb.hpp"
+#include "vork/math/space.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -14,9 +14,9 @@
 #include <thread>
 #include <vector>
 
-using namespace klib;
+using namespace vork;
 
-KLIB_TEST("vordb/multi_table_crud_and_types") {
+VORK_TEST("vordb/multi_table_crud_and_types") {
     VorDB db;
     CHECK(db.createTable("alpha"));
     CHECK(db.createTable("beta"));
@@ -71,7 +71,7 @@ KLIB_TEST("vordb/multi_table_crud_and_types") {
     CHECK(db.tables().empty());
 }
 
-KLIB_TEST("vordb/big_endian_order_ranges_and_chronology") {
+VORK_TEST("vordb/big_endian_order_ranges_and_chronology") {
     VorDB db;
     REQUIRE(db.createTable("series"));
     for (uint64_t id : {1ULL, 2ULL, 256ULL, 3ULL}) {
@@ -108,7 +108,7 @@ KLIB_TEST("vordb/big_endian_order_ranges_and_chronology") {
     CHECK(db.lastN("series", 5).empty());
 }
 
-KLIB_TEST("vordb/vordb002_packing_and_checksum") {
+VORK_TEST("vordb/vordb002_packing_and_checksum") {
     VorDB db;
     REQUIRE(db.put("t1", "key", std::string("safe_value")));
     REQUIRE(db.put("t2", "number", int64_t{12345}));
@@ -138,7 +138,7 @@ KLIB_TEST("vordb/vordb002_packing_and_checksum") {
     CHECK(!loaded.unpackDB(invalid_magic));
 }
 
-KLIB_TEST("vordb/reader_writer_concurrency") {
+VORK_TEST("vordb/reader_writer_concurrency") {
     VorDB db;
     REQUIRE(db.createTable("conc"));
 
@@ -172,7 +172,7 @@ KLIB_TEST("vordb/reader_writer_concurrency") {
     CHECK(std::get<int64_t>(cell) == 3019);
 }
 
-KLIB_TEST("vordb/secondary_index") {
+VORK_TEST("vordb/secondary_index") {
     VorDB db;
     db::VorIndex index;
     REQUIRE(db.createTable("idx"));

@@ -1,13 +1,13 @@
 #include "raylib.h"
-#include "klib/core/vor.hpp"
-#include "klib/core/viewer_bipyramid.hpp"
-#include "klib/core/viewer_board.hpp"
+#include "vork/core/vor.hpp"
+#include "vork/core/viewer_bipyramid.hpp"
+#include "vork/core/viewer_board.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>
 
-using namespace klib;
+using namespace vork;
 
 static std::string sanitize(std::string s) {
     auto begin = std::find_if_not(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c); });

@@ -1,9 +1,9 @@
 #include <raylib.h>
 #include <array>
 #include <string>
-#include "klib/sys/vortex.hpp"
+#include "vork/sys/vortex.hpp"
 
-Vector3 toRaylib(const klib::R3& v) {
+Vector3 toRaylib(const vork::R3& v) {
     return Vector3{
         static_cast<float>(v.x().value()),
         static_cast<float>(v.z().value()),
@@ -12,8 +12,8 @@ Vector3 toRaylib(const klib::R3& v) {
 }
 
 int main() {
-    klib::VorData<std::string> vor;
-    auto coords = klib::VorData<std::string>::octahedronGeometry(2.5);
+    vork::VorData<std::string> vor;
+    auto coords = vork::VorData<std::string>::octahedronGeometry(2.5);
 
     const std::array<const char*, 9> labels = {
         "0: Constructor (N Pole)", "1: Digitizer", "2: Reader",
@@ -21,7 +21,7 @@ int main() {
         "6: Printer", "7: Nuller (Center)", "8: Destructor (S Pole)"
     };
 
-    InitWindow(1024, 768, "klib::VorData - 3D State Octahedron");
+    InitWindow(1024, 768, "vork::VorData - 3D State Octahedron");
     SetTargetFPS(30);
 
     Camera3D camera{};
@@ -38,7 +38,7 @@ int main() {
 
         // Interactive keyboard controls to trigger Vor states
         if (IsKeyPressed(KEY_ONE))   { vor.turnAllOff(); vor.constructor(); }
-        if (IsKeyPressed(KEY_TWO))   { vor.turnAllOff(); vor.assign("Raspi5_KLIB"); }
+        if (IsKeyPressed(KEY_TWO))   { vor.turnAllOff(); vor.assign("Raspi5_VORK"); }
         if (IsKeyPressed(KEY_THREE)) { vor.viewer(); }
         if (IsKeyPressed(KEY_FOUR))  { vor.printer("/tmp/vortice_out.txt"); }
         if (IsKeyPressed(KEY_FIVE))  { vor.turnAllOff(); vor.nuller(); }

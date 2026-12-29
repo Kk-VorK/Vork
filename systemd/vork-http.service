@@ -1,0 +1,27 @@
+[Unit]
+Description=vork-http - REST/JSON Plasma Membrane over vorkd
+Documentation=https://github.com
+After=network.target docker.service vorkd.service
+Requires=vorkd.service
+
+[Service]
+Type=simple
+User=kvrvkhvn
+Group=vork
+EnvironmentFile=/etc/vorkd/http.token
+ExecStart=/usr/local/bin/vork-http --host 172.20.0.1 --port 8085 --socket /run/vorkd/vortex.sock
+Restart=always
+RestartSec=2
+
+# systemd hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

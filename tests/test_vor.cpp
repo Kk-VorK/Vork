@@ -1,8 +1,8 @@
 #include "runner.hpp"
 
-#include "klib/core/memguard.hpp"
-#include "klib/core/vor.hpp"
-#include "klib/math/space.hpp"
+#include "vork/core/memguard.hpp"
+#include "vork/core/vor.hpp"
+#include "vork/math/space.hpp"
 
 #include <array>
 #include <cstdint>
@@ -10,9 +10,9 @@
 #include <string>
 #include <vector>
 
-using namespace klib;
+using namespace vork;
 
-KLIB_TEST("vor/seal_roundtrip_and_telemetry") {
+VORK_TEST("vor/seal_roundtrip_and_telemetry") {
     const std::vector<uint8_t> original{1, 2, 3, 4, 5};
     VorData<std::vector<uint8_t>> vor;
 
@@ -38,7 +38,7 @@ KLIB_TEST("vor/seal_roundtrip_and_telemetry") {
     CHECK(tel[static_cast<std::size_t>(OutputPort::PythonOut)] >= 1);
 }
 
-KLIB_TEST("vor/fnv1a_integrity") {
+VORK_TEST("vor/fnv1a_integrity") {
     const std::vector<uint8_t> empty{};
     const std::vector<uint8_t> a{'a'};
     const std::vector<uint8_t> foobar{'f', 'o', 'o', 'b', 'a', 'r'};
@@ -62,7 +62,7 @@ KLIB_TEST("vor/fnv1a_integrity") {
     CHECK(security::computeIntegrity(output) == security::computeIntegrity(five));
 }
 
-KLIB_TEST("vor/rejection_nulling_and_movement") {
+VORK_TEST("vor/rejection_nulling_and_movement") {
     VorData<std::vector<uint8_t>> vor;
     CHECK(!vor.setter({})); // Customs rejects empty payload
     CHECK(!vor.isValid());
@@ -92,12 +92,12 @@ KLIB_TEST("vor/rejection_nulling_and_movement") {
     }
 }
 
-KLIB_TEST("vor/typed_traits_and_ports") {
+VORK_TEST("vor/typed_traits_and_ports") {
     VorData<std::string> text;
-    REQUIRE(text.ingestBinary({'k', 'l', 'i', 'b'}, InputPort::PythonIn));
+    REQUIRE(text.ingestBinary({'v', 'o', 'r', 'k'}, InputPort::PythonIn));
     std::string output;
     REQUIRE(text.getter(output, OutputPort::PythonOut));
-    CHECK(output == "klib");
+    CHECK(output == "vork");
     CHECK(text.boardTelemetry()[static_cast<std::size_t>(InputPort::PythonIn)] == 1);
     CHECK(text.boardTelemetry()[static_cast<std::size_t>(OutputPort::PythonOut)] == 1);
 
@@ -114,7 +114,7 @@ KLIB_TEST("vor/typed_traits_and_ports") {
     CHECK(tel.posix_support_active);
 }
 
-KLIB_TEST("vor/ingest_binary_span_and_compatibility") {
+VORK_TEST("vor/ingest_binary_span_and_compatibility") {
     const std::array<uint8_t, 4> raw{'k', 'l', 'i', 'b'};
 
     VorData<std::vector<uint8_t>> from_span;

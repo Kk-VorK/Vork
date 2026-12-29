@@ -1,16 +1,16 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "klib/core/memguard.hpp"
-#include "klib/core/vor.hpp"
-#include "klib/db/vordb.hpp"
-#include "klib/fs/vault.hpp"
-#include "klib/ipc/client.hpp"
-#include "klib/math/space.hpp"
-#include "klib/sys/moment.hpp"
+#include "vork/core/memguard.hpp"
+#include "vork/core/vor.hpp"
+#include "vork/db/vordb.hpp"
+#include "vork/fs/vault.hpp"
+#include "vork/ipc/client.hpp"
+#include "vork/math/space.hpp"
+#include "vork/sys/moment.hpp"
 
 namespace py = pybind11;
-using namespace klib;
+using namespace vork;
 
 namespace {
 
@@ -271,12 +271,12 @@ void init_core_bindings(py::module_& m) {
             return self.unpackDB(vec);
         });
 
-    // 4. IPC client to klibd (Unix Domain Socket): VorClient
+    // 4. IPC client to vorkd (Unix Domain Socket): VorClient
     py::class_<ipc::VorClient>(m, "VorClient")
         .def(py::init<std::string, std::string>(),
              py::arg("vault") = "default",
-             py::arg("socket_path") = "/run/klibd/vortex.sock",
-             "Connects to the klibd daemon to operate on an isolated vault")
+             py::arg("socket_path") = "/run/vorkd/vortex.sock",
+             "Connects to the vorkd daemon to operate on an isolated vault")
         .def_property_readonly("vault", &ipc::VorClient::vault)
         .def_property_readonly("socket_path", &ipc::VorClient::socketPath)
         .def("ping", [](ipc::VorClient& self) {

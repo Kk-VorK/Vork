@@ -1,8 +1,8 @@
 #include <raylib.h>
 #include <cmath>
-#include "klib/math/fields.hpp"
+#include "vork/math/fields.hpp"
 
-Vector3 toRaylib(const klib::R3& v) {
+Vector3 toRaylib(const vork::R3& v) {
     return Vector3{
         static_cast<float>(v.x().value()),
         static_cast<float>(v.z().value()),
@@ -11,19 +11,19 @@ Vector3 toRaylib(const klib::R3& v) {
 }
 
 int main() {
-    klib::SpacetimeTrajectory<3> helix([](klib::Real t, klib::Tau tau) -> klib::R3 {
+    vork::SpacetimeTrajectory<3> helix([](vork::Real t, vork::Tau tau) -> vork::R3 {
         double radius = 3.0;
         double pitch = 0.25;
-        return klib::R3(
+        return vork::R3(
             radius * tau.cos().value(),
             radius * tau.sin().value(),
             pitch * t.value() - 4.0
         );
     });
 
-    auto points = helix.sample(klib::Real(0.0), klib::Real(32.0), klib::Real(0.08), klib::Real(1.2));
+    auto points = helix.sample(vork::Real(0.0), vork::Real(32.0), vork::Real(0.08), vork::Real(1.2));
 
-    InitWindow(1024, 768, "klib::SpacetimeTrajectory - 3D Helix (R3 x T x Tau)");
+    InitWindow(1024, 768, "vork::SpacetimeTrajectory - 3D Helix (R3 x T x Tau)");
     SetTargetFPS(30); // Lighter and more stable for VGA
 
     Camera3D camera{};

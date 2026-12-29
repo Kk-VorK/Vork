@@ -1,0 +1,23 @@
+[Unit]
+Description=vorkd - Multi-Vault Encrypted Core Daemon (VorDB IPC)
+After=network.target local-fs.target
+
+[Service]
+Type=simple
+User=kvrvkhvn
+Group=vork
+RuntimeDirectory=vorkd
+RuntimeDirectoryMode=0770
+StateDirectory=vorkd
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/vorkd --socket /run/vorkd/vortex.sock --data-dir /var/lib/vorkd --save-interval 15
+Restart=on-failure
+RestartSec=2s
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/vorkd /var/lib/vorkd
+
+[Install]
+WantedBy=multi-user.target

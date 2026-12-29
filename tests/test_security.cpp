@@ -4,9 +4,9 @@
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
-#include "klib/fs/config.hpp"
-#include "klib/ipc/client.hpp"
-#include "klib/ipc/protocol.hpp"
+#include "vork/fs/config.hpp"
+#include "vork/ipc/client.hpp"
+#include "vork/ipc/protocol.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -23,20 +23,20 @@
 #include <string_view>
 #include <vector>
 
-#ifndef KLIB_BIN_KLIBD
-#define KLIB_BIN_KLIBD "klibd"
+#ifndef VORK_BIN_VORKD
+#define VORK_BIN_VORKD "vorkd"
 #endif
-#ifndef KLIB_BIN_KHTTP
-#define KLIB_BIN_KHTTP "klib-http"
+#ifndef VORK_BIN_VORK_HTTP
+#define VORK_BIN_VORK_HTTP "vork-http"
 #endif
-#ifndef KLIB_BIN_KREDIS
-#define KLIB_BIN_KREDIS "klib-redis"
+#ifndef VORK_BIN_VORK_REDIS
+#define VORK_BIN_VORK_REDIS "vork-redis"
 #endif
 
-using namespace klib;
-using namespace klib::ipc;
-using klib::tests::Process;
-using klib::tests::TempDir;
+using namespace vork;
+using namespace vork::ipc;
+using vork::tests::Process;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -50,13 +50,13 @@ struct SecurityEnv {
         : tmp(suffix), socket(tmp("vortex.sock")), data(tmp("data")) {}
 
     Process startDaemon(const std::vector<std::string>& extra = {}) {
-        std::vector<std::string> args{KLIB_BIN_KLIBD,
+        std::vector<std::string> args{VORK_BIN_VORKD,
                                       "--socket", socket.string(),
                                       "--data-dir", data.string(),
                                       "--save-interval", "60"};
         args.insert(args.end(), extra.begin(), extra.end());
-        auto p = Process::launch(args, {}, tmp("klibd.log").string());
-        if (!klib::tests::waitForSocket(socket, 4000)) p.stop();
+        auto p = Process::launch(args, {}, tmp("vorkd.log").string());
+        if (!vork::tests::waitForSocket(socket, 4000)) p.stop();
         return p;
     }
 };
@@ -246,7 +246,7 @@ std::string bearer(std::string_view token) {
 
 } // namespace
 
-KLIB_TEST("security/acl_uid_rw_ro_and_clean_names") {
+VORK_TEST("security/acl_uid_rw_ro_and_clean_names") {
     SecurityEnv env("sec_acl");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -311,7 +311,7 @@ KLIB_TEST("security/acl_uid_rw_ro_and_clean_names") {
     env.daemon.stop();
 }
 
-KLIB_TEST("security/sealed_acl_and_token_files") {
+VORK_TEST("security/sealed_acl_and_token_files") {
     SecurityEnv env("sec_sealed");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -366,19 +366,19 @@ KLIB_TEST("security/sealed_acl_and_token_files") {
     const std::string http_token(40, 'x');
     fs::ConfigDocument http_doc;
     http_doc.kind = fs::ConfigKind::Token;
-    http_doc.text = "KLIB_HTTP_TOKEN=" + http_token + "\n";
+    http_doc.text = "VORK_HTTP_TOKEN=" + http_token + "\n";
     const auto http_token_file = env.tmp("http.x");
     REQUIRE(fs::ConfigFile::writeFile(http_token_file, http_doc));
 
-    const uint16_t http_port = klib::tests::freePort();
+    const uint16_t http_port = vork::tests::freePort();
     REQUIRE(http_port != 0);
-    auto http = Process::launch({KLIB_BIN_KHTTP,
+    auto http = Process::launch({VORK_BIN_VORK_HTTP,
                                  "--host", "127.0.0.1",
                                  "--port", std::to_string(http_port),
                                  "--socket", env.socket.string(),
                                  "--token-file", http_token_file.string()},
-                                {"KLIB_HTTP_TOKEN="}, env.tmp("klib-http.log").string());
-    REQUIRE(klib::tests::waitForPort(http_port, 4000));
+                                {"VORK_HTTP_TOKEN="}, env.tmp("vork-http.log").string());
+    REQUIRE(vork::tests::waitForPort(http_port, 4000));
     CHECK(httpRequest(http_port, "GET", "/v1/health").status == 401);
     auto res = httpRequest(http_port, "GET", "/v1/health", {bearer(http_token)});
     CHECK(res.status == 200);
@@ -389,20 +389,20 @@ KLIB_TEST("security/sealed_acl_and_token_files") {
     const std::string redis_token(40, 'y');
     fs::ConfigDocument redis_doc;
     redis_doc.kind = fs::ConfigKind::Token;
-    redis_doc.text = "KLIB_REDIS_TOKEN=" + redis_token + "\n";
+    redis_doc.text = "VORK_REDIS_TOKEN=" + redis_token + "\n";
     const auto redis_token_file = env.tmp("redis.x");
     REQUIRE(fs::ConfigFile::writeFile(redis_token_file, redis_doc));
 
-    const uint16_t redis_port = klib::tests::freePort();
+    const uint16_t redis_port = vork::tests::freePort();
     REQUIRE(redis_port != 0);
-    auto redis = Process::launch({KLIB_BIN_KREDIS,
+    auto redis = Process::launch({VORK_BIN_VORK_REDIS,
                                   "--host", "127.0.0.1",
                                   "--port", std::to_string(redis_port),
                                   "--socket", env.socket.string(),
                                   "--vault", "sealed_sec",
                                   "--token-file", redis_token_file.string()},
-                                 {"KLIB_REDIS_TOKEN="}, env.tmp("klib-redis.log").string());
-    REQUIRE(klib::tests::waitForPort(redis_port, 4000));
+                                 {"VORK_REDIS_TOKEN="}, env.tmp("vork-redis.log").string());
+    REQUIRE(vork::tests::waitForPort(redis_port, 4000));
     {
         RawSocket s;
         REQUIRE(s.connectTcp(redis_port));
@@ -418,7 +418,7 @@ KLIB_TEST("security/sealed_acl_and_token_files") {
     }
     redis.stop();
 
-    // Corrupted sealed token fails closed: klib-http refuses to start.
+    // Corrupted sealed token fails closed: vork-http refuses to start.
     std::vector<uint8_t> bad_bytes;
     REQUIRE(fs::ConfigFile::seal(http_doc, bad_bytes));
     bad_bytes.back() ^= 0xFF;
@@ -428,38 +428,38 @@ KLIB_TEST("security/sealed_acl_and_token_files") {
         out.write(reinterpret_cast<const char*>(bad_bytes.data()),
                   static_cast<std::streamsize>(bad_bytes.size()));
     }
-    const uint16_t bad_port = klib::tests::freePort();
+    const uint16_t bad_port = vork::tests::freePort();
     REQUIRE(bad_port != 0);
-    auto bad_http = Process::launch({KLIB_BIN_KHTTP,
+    auto bad_http = Process::launch({VORK_BIN_VORK_HTTP,
                                      "--host", "127.0.0.1",
                                      "--port", std::to_string(bad_port),
                                      "--socket", env.socket.string(),
                                      "--token-file", bad_token_file.string()},
-                                    {"KLIB_HTTP_TOKEN="}, env.tmp("klib-http-bad.log").string());
+                                    {"VORK_HTTP_TOKEN="}, env.tmp("vork-http-bad.log").string());
     CHECK(bad_http.wait(3000) == 1);
 }
 
-KLIB_TEST("security/http_panel_login_and_headers") {
+VORK_TEST("security/http_panel_login_and_headers") {
     SecurityEnv env("sec_http_panel");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
     const std::string token(40, 's');
-    const uint16_t port = klib::tests::freePort();
+    const uint16_t port = vork::tests::freePort();
     REQUIRE(port != 0);
-    auto http = Process::launch({KLIB_BIN_KHTTP,
+    auto http = Process::launch({VORK_BIN_VORK_HTTP,
                                  "--host", "127.0.0.1",
                                  "--port", std::to_string(port),
                                  "--socket", env.socket.string()},
-                                {"KLIB_HTTP_TOKEN=" + token}, env.tmp("klib-http.log").string());
-    REQUIRE(klib::tests::waitForPort(port, 4000));
+                                {"VORK_HTTP_TOKEN=" + token}, env.tmp("vork-http.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
 
     // Unauthenticated: only login shell, no endpoints, version or token path
     auto res = httpRequest(port, "GET", "/");
     CHECK(res.status == 200);
     CHECK(res.body.find("login-form") != std::string::npos);
     CHECK(res.body.find("/v1/kv") == std::string::npos);
-    CHECK(res.body.find("/etc/klibd/http.token") == std::string::npos);
+    CHECK(res.body.find("/etc/vorkd/http.token") == std::string::npos);
     CHECK(res.body.find("v2.4.0") == std::string::npos);
     CHECK(res.body.find("localStorage") == std::string::npos);
 
@@ -476,13 +476,13 @@ KLIB_TEST("security/http_panel_login_and_headers") {
     CHECK(res.headers.find("Cache-Control: no-store") != std::string::npos);
     CHECK(res.headers.find("X-Content-Type-Options: nosniff") != std::string::npos);
     CHECK(res.headers.find("Referrer-Policy: no-referrer") != std::string::npos);
-    CHECK(res.headers.find("klib-http/2.4.0") == std::string::npos);
+    CHECK(res.headers.find("vork-http/2.4.0") == std::string::npos);
 
     // Login: wrong and correct token
     CHECK(httpRequest(port, "POST", "/ui/login", {bearer("wrong")}).status == 401);
     res = httpRequest(port, "POST", "/ui/login", {bearer(token)});
     CHECK(res.status == 200);
-    const std::size_t cpos = res.headers.find("Set-Cookie: klib_session=");
+    const std::size_t cpos = res.headers.find("Set-Cookie: vork_session=");
     REQUIRE(cpos != std::string::npos);
     CHECK(res.headers.find("HttpOnly", cpos) != std::string::npos);
     CHECK(res.headers.find("SameSite=Strict", cpos) != std::string::npos);
@@ -512,7 +512,7 @@ KLIB_TEST("security/http_panel_login_and_headers") {
     env.daemon.stop();
 }
 
-KLIB_TEST("security/http_limit_parser_and_validation") {
+VORK_TEST("security/http_limit_parser_and_validation") {
     SecurityEnv env("sec_http_limits");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -526,14 +526,14 @@ KLIB_TEST("security/http_limit_parser_and_validation") {
     }
 
     const std::string token(40, 'l');
-    const uint16_t port = klib::tests::freePort();
+    const uint16_t port = vork::tests::freePort();
     REQUIRE(port != 0);
-    auto http = Process::launch({KLIB_BIN_KHTTP,
+    auto http = Process::launch({VORK_BIN_VORK_HTTP,
                                  "--host", "127.0.0.1",
                                  "--port", std::to_string(port),
                                  "--socket", env.socket.string()},
-                                {"KLIB_HTTP_TOKEN=" + token}, env.tmp("klib-http.log").string());
-    REQUIRE(klib::tests::waitForPort(port, 4000));
+                                {"VORK_HTTP_TOKEN=" + token}, env.tmp("vork-http.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
 
     // Default limit and clamp
     auto res = httpRequest(port, "GET", "/v1/kv/data", {bearer(token)});
@@ -568,21 +568,21 @@ KLIB_TEST("security/http_limit_parser_and_validation") {
     env.daemon.stop();
 }
 
-KLIB_TEST("security/redis_parser_limits_and_auth") {
+VORK_TEST("security/redis_parser_limits_and_auth") {
     SecurityEnv env("sec_redis");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
     const std::string token(40, 'r');
-    const uint16_t port = klib::tests::freePort();
+    const uint16_t port = vork::tests::freePort();
     REQUIRE(port != 0);
-    auto redis = Process::launch({KLIB_BIN_KREDIS,
+    auto redis = Process::launch({VORK_BIN_VORK_REDIS,
                                   "--host", "127.0.0.1",
                                   "--port", std::to_string(port),
                                   "--socket", env.socket.string(),
                                   "--vault", "redis_sec"},
-                                 {"KLIB_REDIS_TOKEN=" + token}, env.tmp("klib-redis.log").string());
-    REQUIRE(klib::tests::waitForPort(port, 4000));
+                                 {"VORK_REDIS_TOKEN=" + token}, env.tmp("vork-redis.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
 
     auto command = [&](std::string_view payload) {
         RawSocket s;
@@ -625,7 +625,7 @@ KLIB_TEST("security/redis_parser_limits_and_auth") {
     env.daemon.stop();
 }
 
-KLIB_TEST("security/ipc_validation_and_shutdown_with_clients") {
+VORK_TEST("security/ipc_validation_and_shutdown_with_clients") {
     SecurityEnv env("sec_ipc");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);

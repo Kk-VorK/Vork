@@ -43,7 +43,7 @@ endif()
 
 find_package(Threads REQUIRED)
 if(VORK_ENABLE_MATH)
-    find_package(Eigen3 3.4 REQUIRED NO_MODULE)
+    find_package(Eigen3 3.4...<6.0 REQUIRED NO_MODULE)
 endif()
 find_package(Python3 3.13 COMPONENTS Interpreter Development REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)

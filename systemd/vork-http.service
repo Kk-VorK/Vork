@@ -8,8 +8,15 @@ Requires=vorkd.service
 Type=simple
 User=kvrvkhvn
 Group=vork
-EnvironmentFile=/etc/vorkd/http.token
+# Legacy single-token mode: optional so ACL-only deployments can start without it.
+EnvironmentFile=-/etc/vorkd/http.token
+# Preferred per-token/per-vault mode uses a sealed VORCFG01 (--kind acl) file:
+#Environment=VORK_ACL_FILE=/etc/vorkd/acl.x
+# Or pass it explicitly on the command line (--acl-file takes precedence):
+#ExecStart=/usr/local/bin/vork-http --host 172.20.0.1 --port 8085 --socket /run/vorkd/vortex.sock --acl-file /etc/vorkd/acl.x
 ExecStart=/usr/local/bin/vork-http --host 172.20.0.1 --port 8085 --socket /run/vorkd/vortex.sock
+# Reload acl.x (and rotate tokens) without restarting the process.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 

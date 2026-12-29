@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "dev-ai/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC)
+            os: ubuntu-latest
+          - name: macOS (AppleClang)
+            os: macos-latest
+          - name: Windows (MSVC)
+            os: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libeigen3-dev pybind11-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja eigen pybind11
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install eigen3:x64-windows pybind11:x64-windows
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          else
+            PYTHON_EXE="$(python3 -c 'import sys; print(sys.executable)')"
+          fi
+
+          cmake_args=(
+            -S . -B build
+            -DCMAKE_BUILD_TYPE=Release
+            -DVORK_ENABLE_NATIVE_OPT=OFF
+            -DPython3_EXECUTABLE="$PYTHON_EXE"
+          )
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cmake_args+=(
+              -G "Visual Studio 17 2022" -A x64
+              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+              -DVCPKG_TARGET_TRIPLET=x64-windows
+            )
+          else
+            cmake_args+=(
+              -G Ninja
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            )
+          fi
+          cmake "${cmake_args[@]}"
+
+      - name: Build C++ binaries and tests
+        run: |
+          cmake --build build --config Release --parallel \
+            --target vorkd vork-cli vork-http vork-redis vork_tests
+
+      - name: Build Python module last
+        run: cmake --build build --config Release --parallel --target vork
+
+      - name: Run test suite
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify Python module (POSIX)
+        if: runner.os != 'Windows'
+        run: PYTHONPATH=build python3 -c "import vork"
+
+      - name: Verify Python module (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = (Resolve-Path build/Release).Path
+          python -c "import vork"

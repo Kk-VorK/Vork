@@ -24,7 +24,7 @@
 #include <signal.h>
 #include <unistd.h>
 
-namespace klib::tests {
+namespace vork::tests {
 
 struct CommandOutput {
     int code{-1};
@@ -278,6 +278,6 @@ inline bool waitForPort(uint16_t port, int timeout_ms = 4000) {
     return false;
 }
 
-} // namespace klib::tests
+} // namespace vork::tests
 
 #endif // !_WIN32

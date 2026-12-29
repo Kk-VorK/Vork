@@ -8,14 +8,14 @@
 #include <string>
 #include <system_error>
 
-namespace klib::tests {
+namespace vork::tests {
 
 struct TempDir {
     std::filesystem::path path;
 
     explicit TempDir(const char* suffix)
         : path(std::filesystem::temp_directory_path() /
-               ("klib_test_" +
+               ("vork_test_" +
                 std::to_string(static_cast<std::uint64_t>(
                     std::chrono::steady_clock::now().time_since_epoch().count())) +
                 "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "_" + suffix)) {
@@ -35,4 +35,4 @@ struct TempDir {
     std::filesystem::path operator()(const char* name) const { return path / name; }
 };
 
-} // namespace klib::tests
+} // namespace vork::tests

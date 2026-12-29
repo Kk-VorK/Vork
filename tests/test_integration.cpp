@@ -4,7 +4,7 @@
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
-#include "klib/ipc/client.hpp"
+#include "vork/ipc/client.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -20,20 +20,20 @@
 
 #include <unistd.h>
 
-#ifndef KLIB_BIN_KLIBD
-#define KLIB_BIN_KLIBD "klibd"
+#ifndef VORK_BIN_VORKD
+#define VORK_BIN_VORKD "vorkd"
 #endif
-#ifndef KLIB_BIN_KCLI
-#define KLIB_BIN_KCLI "k-cli"
+#ifndef VORK_BIN_VORK_CLI
+#define VORK_BIN_VORK_CLI "vork-cli"
 #endif
-#ifndef KLIB_BIN_KHTTP
-#define KLIB_BIN_KHTTP "klib-http"
+#ifndef VORK_BIN_VORK_HTTP
+#define VORK_BIN_VORK_HTTP "vork-http"
 #endif
 
-using namespace klib;
-using namespace klib::ipc;
-using klib::tests::Process;
-using klib::tests::TempDir;
+using namespace vork;
+using namespace vork::ipc;
+using vork::tests::Process;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -49,12 +49,12 @@ struct IntegrationEnv {
           data(tmp("data")) {}
 
     Process startDaemon() {
-        auto p = Process::launch({KLIB_BIN_KLIBD,
+        auto p = Process::launch({VORK_BIN_VORKD,
                                   "--socket", socket.string(),
                                   "--data-dir", data.string(),
                                   "--save-interval", "1"},
-                                 {}, tmp("klibd.log").string());
-        if (!klib::tests::waitForSocket(socket, 4000)) {
+                                 {}, tmp("vorkd.log").string());
+        if (!vork::tests::waitForSocket(socket, 4000)) {
             p.stop();
         }
         return p;
@@ -136,7 +136,7 @@ HttpResponse httpRequest(uint16_t port,
 
 } // namespace
 
-KLIB_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
+VORK_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
     IntegrationEnv env("ipc_vorclient");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -153,7 +153,7 @@ KLIB_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
     CHECK(client.hasTable("table_a"));
     REQUIRE(client.telemetry(tm));
     CHECK(tm.active_vaults >= 1);
-    REQUIRE(client.put("table_a", "greeting", std::string("hello klib")));
+    REQUIRE(client.put("table_a", "greeting", std::string("hello vork")));
     REQUIRE(client.put("table_a", "integer", int64_t{42}));
     REQUIRE(client.put("table_a", "real", 3.5));
     REQUIRE(client.put("table_a", "flag", true));
@@ -165,7 +165,7 @@ KLIB_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
     VorCell cell;
     REQUIRE(client.get("table_a", "greeting", cell));
     CHECK(std::holds_alternative<std::string>(cell));
-    CHECK(std::get<std::string>(cell) == "hello klib");
+    CHECK(std::get<std::string>(cell) == "hello vork");
     REQUIRE(client.get("table_a", "integer", cell));
     CHECK(std::get<int64_t>(cell) == 42);
     REQUIRE(client.get("table_a", "real", cell));
@@ -197,7 +197,7 @@ KLIB_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
     // Same VorClient: closed socket triggers automatic reconnection
     REQUIRE(client.ping());
     REQUIRE(client.get("table_a", "greeting", cell));
-    CHECK(std::get<std::string>(cell) == "hello klib");
+    CHECK(std::get<std::string>(cell) == "hello vork");
     REQUIRE(client.get("table_a", "integer", cell));
     CHECK(std::get<int64_t>(cell) == 42);
     CHECK(!client.contains("flag", "table_a"));
@@ -207,14 +207,14 @@ KLIB_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
     env.daemon.stop();
 }
 
-KLIB_TEST("ipc/k_cli_commands") {
+VORK_TEST("ipc/k_cli_commands") {
     IntegrationEnv env("ipc_cli");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
-    const std::string bin = KLIB_BIN_KCLI;
-    const std::vector<std::string> env_vars = {"KLIB_SOCKET=" + env.socket.string(),
-                                              "KLIB_VAULT="};
+    const std::string bin = VORK_BIN_VORK_CLI;
+    const std::vector<std::string> env_vars = {"VORK_SOCKET=" + env.socket.string(),
+                                              "VORK_VAULT="};
 
     auto res = Process::run({bin, "ping"}, env_vars);
     CHECK(res.code == 0);
@@ -274,14 +274,14 @@ KLIB_TEST("ipc/k_cli_commands") {
     env.daemon.stop();
 }
 
-KLIB_TEST("http/health_auth_kv_and_save") {
+VORK_TEST("http/health_auth_kv_and_save") {
     IntegrationEnv env("http_bridge");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
-    const uint16_t port = klib::tests::freePort();
+    const uint16_t port = vork::tests::freePort();
     REQUIRE(port != 0);
-    const std::string token = "klib_integration_bearer_token_0123456789abcdef";
+    const std::string token = "vork_integration_bearer_token_0123456789abcdef";
     const auto token_file = env.tmp("http.token");
     {
         std::ofstream f(token_file);
@@ -289,14 +289,14 @@ KLIB_TEST("http/health_auth_kv_and_save") {
         f << token << "\n";
     }
 
-    Process http = Process::launch({KLIB_BIN_KHTTP,
+    Process http = Process::launch({VORK_BIN_VORK_HTTP,
                                     "--host", "127.0.0.1",
                                     "--port", std::to_string(port),
                                     "--socket", env.socket.string(),
                                     "--token-file", token_file.string()},
-                                   {"KLIB_HTTP_TOKEN="},
-                                   env.tmp("klib-http.log").string());
-    REQUIRE(klib::tests::waitForPort(port, 4000));
+                                   {"VORK_HTTP_TOKEN="},
+                                   env.tmp("vork-http.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
     REQUIRE(http.pid > 0);
 
     // All /v1/* routes reject requests without a valid Bearer token
@@ -316,7 +316,7 @@ KLIB_TEST("http/health_auth_kv_and_save") {
     r = httpRequest(port, "GET", "/v1/health", token);
     CHECK(r.status == 200);
     CHECK(r.body.find("\"ok\":true") != std::string::npos);
-    CHECK(r.body.find("\"service\":\"klib-http\"") != std::string::npos);
+    CHECK(r.body.find("\"service\":\"vork-http\"") != std::string::npos);
 
     // /v1/kv/{table}/{key}: PUT, GET and listing
     r = httpRequest(port, "PUT", "/v1/kv/http_table/http_key", token,

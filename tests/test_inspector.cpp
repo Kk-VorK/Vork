@@ -1,11 +1,11 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
-#include "klib/db/vordb.hpp"
-#include "klib/db/wal.hpp"
-#include "klib/fs/inspector.hpp"
-#include "klib/fs/vault.hpp"
-#include "klib/ipc/protocol.hpp"
+#include "vork/db/vordb.hpp"
+#include "vork/db/wal.hpp"
+#include "vork/fs/inspector.hpp"
+#include "vork/fs/vault.hpp"
+#include "vork/ipc/protocol.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -17,13 +17,13 @@
 #include "test_process.hpp"
 #endif
 
-#ifndef KLIB_BIN_KCLI
-#define KLIB_BIN_KCLI "k-cli"
+#ifndef VORK_BIN_VORK_CLI
+#define VORK_BIN_VORK_CLI "vork-cli"
 #endif
 
-using namespace klib;
-using namespace klib::fs;
-using klib::tests::TempDir;
+using namespace vork;
+using namespace vork::fs;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -63,12 +63,12 @@ std::vector<uint8_t> buildV1WithOneRecord(std::string_view key, std::string_view
 
 } // namespace
 
-KLIB_TEST("inspector/vault_v2_summary_lookup_and_json") {
+VORK_TEST("inspector/vault_v2_summary_lookup_and_json") {
     TempDir tmp("inspect_v2");
     VorDB db;
     REQUIRE(db.createTable("main"));
     REQUIRE(db.createTable("other"));
-    REQUIRE(db.put("main", "greeting", std::string("hello klib")));
+    REQUIRE(db.put("main", "greeting", std::string("hello vork")));
     REQUIRE(db.put("main", "integer", int64_t{42}));
     REQUIRE(db.put("other", "flag", true));
 
@@ -110,7 +110,7 @@ KLIB_TEST("inspector/vault_v2_summary_lookup_and_json") {
                     found_greeting = true;
                     CHECK(rec.type_id == 3);
                     CHECK(rec.value_valid);
-                    CHECK(std::get<std::string>(rec.value) == "hello klib");
+                    CHECK(std::get<std::string>(rec.value) == "hello vork");
                 }
             }
             CHECK(found_greeting);
@@ -125,14 +125,14 @@ KLIB_TEST("inspector/vault_v2_summary_lookup_and_json") {
     const std::string text = Inspector::renderText(result, options);
     CHECK(text.find("VORDB002") != std::string::npos);
     CHECK(text.find("greeting") != std::string::npos);
-    CHECK(text.find("hello klib") != std::string::npos);
+    CHECK(text.find("hello vork") != std::string::npos);
     CHECK(text.find("other") == std::string::npos);
 
     const std::string json = Inspector::renderJson(result, options);
     CHECK(json.find("\"kind\": \"vault\"") != std::string::npos);
     CHECK(json.find("\"ok\": true") != std::string::npos);
     CHECK(json.find("\"found\": true") != std::string::npos);
-    CHECK(json.find("\"value\": \"hello klib\"") != std::string::npos);
+    CHECK(json.find("\"value\": \"hello vork\"") != std::string::npos);
     CHECK(json.find("\"name\": \"other\"") == std::string::npos);
 
     options.key = "missing";
@@ -140,7 +140,7 @@ KLIB_TEST("inspector/vault_v2_summary_lookup_and_json") {
     CHECK(Inspector::renderText(result, options).find("not found") != std::string::npos);
 }
 
-KLIB_TEST("inspector/vault_v1_and_corruption") {
+VORK_TEST("inspector/vault_v1_and_corruption") {
     const auto raw = buildV1WithOneRecord("k", "v1value");
     InspectedVault vault;
     REQUIRE(Inspector::inspectVault(raw, vault));
@@ -184,7 +184,7 @@ KLIB_TEST("inspector/vault_v1_and_corruption") {
     CHECK(!vault.ok);
 }
 
-KLIB_TEST("inspector/wal_frames_truncation_and_empty") {
+VORK_TEST("inspector/wal_frames_truncation_and_empty") {
     TempDir tmp("inspect_wal");
     const auto path = tmp("vault.w");
     {
@@ -249,7 +249,7 @@ KLIB_TEST("inspector/wal_frames_truncation_and_empty") {
 }
 
 #if !defined(_WIN32)
-KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
+VORK_TEST("inspector/cli_json_exit_codes_and_busybox") {
     TempDir tmp("inspect_cli");
     VorDB db;
     REQUIRE(db.createTable("main"));
@@ -260,12 +260,12 @@ KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
     REQUIRE(fs::KFileVault::saveDB(db, base));
     const auto vault_path = tmp("vault.k");
 
-    auto res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", vault_path.string(), "--json"});
+    auto res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", vault_path.string(), "--json"});
     CHECK(res.code == 0);
     CHECK(res.text.find("\"kind\": \"vault\"") != std::string::npos);
     CHECK(res.text.find("\"ok\": true") != std::string::npos);
 
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", vault_path.string(),
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", vault_path.string(),
                                      "--table", "main", "--key", "greeting", "--json"});
     CHECK(res.code == 0);
     CHECK(res.text.find("\"found\": true") != std::string::npos);
@@ -277,7 +277,7 @@ KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
         std::ofstream out(empty_wal, std::ios::binary);
         out.write(db::MAGIC_WAL.data(), static_cast<std::streamsize>(db::MAGIC_WAL.size()));
     }
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", empty_wal.string(), "--json"});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", empty_wal.string(), "--json"});
     CHECK(res.code == 0);
     CHECK(res.text.find("\"valid_frames\": 0") != std::string::npos);
 
@@ -292,7 +292,7 @@ KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
     std::vector<uint8_t> truncated(wal_bytes.begin(), wal_bytes.end() - 3);
     const auto truncated_wal = tmp("truncated.w");
     writeBytes(truncated_wal, truncated);
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", truncated_wal.string()});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", truncated_wal.string()});
     CHECK(res.code == 1);
 
     // Corrupt vault checksum exits 1.
@@ -300,23 +300,23 @@ KLIB_TEST("inspector/cli_json_exit_codes_and_busybox") {
     auto bad_bytes = readBytes(vault_path);
     bad_bytes.back() ^= 0xFF;
     writeBytes(bad_vault, bad_bytes);
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", bad_vault.string()});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", bad_vault.string()});
     CHECK(res.code == 1);
 
     const auto garbage = tmp("garbage.k");
     writeBytes(garbage, std::vector<uint8_t>{1, 2, 3, 4});
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "inspect", garbage.string()});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", garbage.string()});
     CHECK(res.code == 1);
 
     const auto symlink = tmp("k-inspect");
-    std::filesystem::create_symlink(std::filesystem::path(KLIB_BIN_KCLI), symlink);
-    res = klib::tests::Process::run({symlink.string(), vault_path.string(), "--json"});
+    std::filesystem::create_symlink(std::filesystem::path(VORK_BIN_VORK_CLI), symlink);
+    res = vork::tests::Process::run({symlink.string(), vault_path.string(), "--json"});
     CHECK(res.code == 0);
     CHECK(res.text.find("\"kind\": \"vault\"") != std::string::npos);
 }
 #endif
 
-KLIB_TEST("inspector/vordb003_tombstones_and_overlay_wal_ops") {
+VORK_TEST("inspector/vordb003_tombstones_and_overlay_wal_ops") {
     VorDB db;
     REQUIRE(db.put("t", "visible", std::string("ok")));
     REQUIRE(db.put("t", "deleted", int64_t{7}));

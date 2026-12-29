@@ -1,17 +1,17 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
-#include "klib/db/vordb.hpp"
-#include "klib/db/wal.hpp"
-#include "klib/fs/vault.hpp"
+#include "vork/db/vordb.hpp"
+#include "vork/db/wal.hpp"
+#include "vork/fs/vault.hpp"
 
 #include <filesystem>
 #include <string>
 
-using namespace klib;
-using klib::tests::TempDir;
+using namespace vork;
+using vork::tests::TempDir;
 
-KLIB_TEST("vault/atomic_save_and_permissions") {
+VORK_TEST("vault/atomic_save_and_permissions") {
     TempDir tmp("vault_atomic");
     const std::string path = tmp("state").string(); // No extension -> state.k
 
@@ -52,7 +52,7 @@ KLIB_TEST("vault/atomic_save_and_permissions") {
     CHECK(!fs::KFileVault::loadDB(empty, tmp("missing").string()));
 }
 
-KLIB_TEST("vault/persistence_after_wal_recovery") {
+VORK_TEST("vault/persistence_after_wal_recovery") {
     TempDir tmp("vault_wal");
     const auto path_k = tmp("vault.k").string();
     const auto path_w = tmp("vault.w");

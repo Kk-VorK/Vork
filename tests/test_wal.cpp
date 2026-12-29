@@ -1,9 +1,9 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
-#include "klib/db/vordb.hpp"
-#include "klib/db/wal.hpp"
-#include "klib/ipc/protocol.hpp"
+#include "vork/db/vordb.hpp"
+#include "vork/db/wal.hpp"
+#include "vork/ipc/protocol.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-using namespace klib;
-using klib::tests::TempDir;
+using namespace vork;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -39,7 +39,7 @@ void appendBytes(const std::filesystem::path& path, const std::vector<uint8_t>& 
 
 } // namespace
 
-KLIB_TEST("wal/record_and_replay") {
+VORK_TEST("wal/record_and_replay") {
     TempDir tmp("wal_basic");
     const auto path = tmp("vault.w");
 
@@ -67,7 +67,7 @@ KLIB_TEST("wal/record_and_replay") {
     CHECK(empty_db.totalRecords() == 0);
 }
 
-KLIB_TEST("wal/truncation_and_checksum_recovery") {
+VORK_TEST("wal/truncation_and_checksum_recovery") {
     TempDir tmp("wal_truncated");
     const auto path = tmp("vault.w");
 
@@ -111,7 +111,7 @@ KLIB_TEST("wal/truncation_and_checksum_recovery") {
     CHECK(std::get<int64_t>(cell) == 10);
 }
 
-KLIB_TEST("wal/drop_table_and_clear") {
+VORK_TEST("wal/drop_table_and_clear") {
     TempDir tmp("wal_ops");
     const auto path = tmp("vault.w");
     {
@@ -127,7 +127,7 @@ KLIB_TEST("wal/drop_table_and_clear") {
     CHECK(db.tables().empty());
 }
 
-KLIB_TEST("wal/overlay_tombstone_ops_and_clear_overlay") {
+VORK_TEST("wal/overlay_tombstone_ops_and_clear_overlay") {
     TempDir tmp("wal_overlay");
     const auto path = tmp("overlay.w");
     {

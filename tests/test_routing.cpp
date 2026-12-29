@@ -1,6 +1,6 @@
 #include "runner.hpp"
 
-#include "klib/ipc/protocol.hpp"
+#include "vork/ipc/protocol.hpp"
 
 #include <array>
 #include <cstdint>
@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-using namespace klib;
-using namespace klib::ipc;
+using namespace vork;
+using namespace vork::ipc;
 
 namespace {
 
@@ -38,7 +38,7 @@ static_assert(routes::MergeOverlay.raw == 0x168);
 
 } // namespace
 
-KLIB_TEST("routing/bit_layout_and_roundtrip") {
+VORK_TEST("routing/bit_layout_and_roundtrip") {
     for (uint16_t d = 0; d < 8; ++d) {
         for (uint16_t v = 0; v < 8; ++v) {
             for (uint16_t m = 0; m < 8; ++m) {
@@ -96,7 +96,7 @@ KLIB_TEST("routing/bit_layout_and_roundtrip") {
     CHECK(!RouteCode::invalid().toOpCode().has_value());
 }
 
-KLIB_TEST("routing/kipc0002_wire_frames") {
+VORK_TEST("routing/kipc0002_wire_frames") {
     const RouteCode get_route = routes::Get;
     const uint32_t payload_len = 1234;
     const uint32_t seq = 77;
@@ -193,7 +193,7 @@ KLIB_TEST("routing/kipc0002_wire_frames") {
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
-#include "klib/ipc/client.hpp"
+#include "vork/ipc/client.hpp"
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -203,12 +203,12 @@ KLIB_TEST("routing/kipc0002_wire_frames") {
 #include <filesystem>
 #include <fstream>
 
-#ifndef KLIB_BIN_KLIBD
-#define KLIB_BIN_KLIBD "klibd"
+#ifndef VORK_BIN_VORKD
+#define VORK_BIN_VORKD "vorkd"
 #endif
 
-using klib::tests::Process;
-using klib::tests::TempDir;
+using vork::tests::Process;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -216,19 +216,19 @@ struct RoutingEnv {
     TempDir tmp;
     std::filesystem::path socket;
     std::filesystem::path data;
-    klib::tests::Process daemon;
+    vork::tests::Process daemon;
 
     explicit RoutingEnv(const char* suffix)
         : tmp(suffix), socket(tmp("vortex.sock")), data(tmp("data")) {}
 
-    klib::tests::Process startDaemon(const std::vector<std::string>& extra = {}) {
-        std::vector<std::string> args{KLIB_BIN_KLIBD,
+    vork::tests::Process startDaemon(const std::vector<std::string>& extra = {}) {
+        std::vector<std::string> args{VORK_BIN_VORKD,
                                       "--socket", socket.string(),
                                       "--data-dir", data.string(),
                                       "--save-interval", "60"};
         args.insert(args.end(), extra.begin(), extra.end());
-        auto p = klib::tests::Process::launch(args, {}, tmp("klibd.log").string());
-        if (!klib::tests::waitForSocket(socket, 4000)) p.stop();
+        auto p = vork::tests::Process::launch(args, {}, tmp("vorkd.log").string());
+        if (!vork::tests::waitForSocket(socket, 4000)) p.stop();
         return p;
     }
 };
@@ -313,7 +313,7 @@ std::vector<uint8_t> putPayload(std::string_view vault, std::string_view table,
 
 } // namespace
 
-KLIB_TEST("routing/kipc0002_daemon_and_legacy_compat") {
+VORK_TEST("routing/kipc0002_daemon_and_legacy_compat") {
     RoutingEnv env("routing_wire");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -396,7 +396,7 @@ KLIB_TEST("routing/kipc0002_daemon_and_legacy_compat") {
     env.daemon.stop();
 }
 
-KLIB_TEST("routing/dispatch_table_coverage") {
+VORK_TEST("routing/dispatch_table_coverage") {
     RoutingEnv env("routing_dispatch");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -443,7 +443,7 @@ KLIB_TEST("routing/dispatch_table_coverage") {
         REQUIRE(base.put("t", "base_key", std::string("base_val")));
         REQUIRE(base.saveNow());
     }
-    // Base must not be an active vault in klibd when an overlay mounts over it.
+    // Base must not be an active vault in vorkd when an overlay mounts over it.
     env.daemon.stop();
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
@@ -465,7 +465,7 @@ KLIB_TEST("routing/dispatch_table_coverage") {
     env.daemon.stop();
 }
 
-KLIB_TEST("routing/bitmask_acl_write_enforcement") {
+VORK_TEST("routing/bitmask_acl_write_enforcement") {
     RoutingEnv env("routing_acl");
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);

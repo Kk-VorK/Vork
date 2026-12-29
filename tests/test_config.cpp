@@ -1,7 +1,7 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
-#include "klib/fs/config.hpp"
+#include "vork/fs/config.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -13,13 +13,13 @@
 #include "test_process.hpp"
 #endif
 
-#ifndef KLIB_BIN_KCLI
-#define KLIB_BIN_KCLI "k-cli"
+#ifndef VORK_BIN_VORK_CLI
+#define VORK_BIN_VORK_CLI "vork-cli"
 #endif
 
-using namespace klib;
-using namespace klib::fs;
-using klib::tests::TempDir;
+using namespace vork;
+using namespace vork::fs;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -30,7 +30,7 @@ void writeText(const std::filesystem::path& path, std::string_view text) {
 
 } // namespace
 
-KLIB_TEST("config/seal_roundtrip_header_and_permissions") {
+VORK_TEST("config/seal_roundtrip_header_and_permissions") {
     TempDir tmp("config_roundtrip");
     ConfigDocument doc;
     doc.kind = ConfigKind::Acl;
@@ -81,10 +81,10 @@ KLIB_TEST("config/seal_roundtrip_header_and_permissions") {
     CHECK(from_file.text == doc.text);
 }
 
-KLIB_TEST("config/rejects_corruption_and_invalid_header") {
+VORK_TEST("config/rejects_corruption_and_invalid_header") {
     ConfigDocument doc;
     doc.kind = ConfigKind::Token;
-    doc.text = "KLIB_HTTP_TOKEN=0123456789abcdef0123456789abcdef\n";
+    doc.text = "VORK_HTTP_TOKEN=0123456789abcdef0123456789abcdef\n";
 
     std::vector<uint8_t> raw;
     REQUIRE(ConfigFile::seal(doc, raw));
@@ -126,10 +126,10 @@ KLIB_TEST("config/rejects_corruption_and_invalid_header") {
     CHECK(out.text == doc.text);
 }
 
-KLIB_TEST("config/load_text_auto_plain_and_sealed") {
+VORK_TEST("config/load_text_auto_plain_and_sealed") {
     TempDir tmp("config_auto");
     const auto plain_path = tmp("token.conf");
-    const std::string plain_text = "KLIB_REDIS_TOKEN=0123456789abcdef0123456789abcdef\n";
+    const std::string plain_text = "VORK_REDIS_TOKEN=0123456789abcdef0123456789abcdef\n";
     writeText(plain_path, plain_text);
 
     std::string loaded;
@@ -161,13 +161,13 @@ KLIB_TEST("config/load_text_auto_plain_and_sealed") {
 }
 
 #if !defined(_WIN32)
-KLIB_TEST("config/cli_compile_show_and_busybox") {
+VORK_TEST("config/cli_compile_show_and_busybox") {
     TempDir tmp("config_cli");
     const std::string text = "# acl\n1000 = prod:rw\n";
     const auto input = tmp("acl.conf");
     writeText(input, text);
 
-    auto res = klib::tests::Process::run({KLIB_BIN_KCLI, "config", "compile", input.string()});
+    auto res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "config", "compile", input.string()});
     CHECK(res.code == 0);
     const auto default_out = tmp("acl.x"); // .conf replaced with .x
     REQUIRE(std::filesystem::exists(default_out));
@@ -177,12 +177,12 @@ KLIB_TEST("config/cli_compile_show_and_busybox") {
         return bytes;
     }()));
 
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "config", "show", default_out.string()});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "config", "show", default_out.string()});
     CHECK(res.code == 0);
     CHECK(res.text == text);
 
     const auto explicit_out = tmp("custom.x");
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "config", "compile", input.string(),
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "config", "compile", input.string(),
                                      "-o", explicit_out.string(), "--kind", "acl"});
     CHECK(res.code == 0);
     REQUIRE(std::filesystem::exists(explicit_out));
@@ -193,12 +193,12 @@ KLIB_TEST("config/cli_compile_show_and_busybox") {
     CHECK(doc.text == text);
 
     const auto symlink = tmp("k-config");
-    std::filesystem::create_symlink(std::filesystem::path(KLIB_BIN_KCLI), symlink);
-    res = klib::tests::Process::run({symlink.string(), "show", explicit_out.string()});
+    std::filesystem::create_symlink(std::filesystem::path(VORK_BIN_VORK_CLI), symlink);
+    res = vork::tests::Process::run({symlink.string(), "show", explicit_out.string()});
     CHECK(res.code == 0);
     CHECK(res.text == text);
 
-    res = klib::tests::Process::run({KLIB_BIN_KCLI, "config", "show", tmp("missing.x").string()});
+    res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "config", "show", tmp("missing.x").string()});
     CHECK(res.code == 1);
 }
 #endif

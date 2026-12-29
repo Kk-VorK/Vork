@@ -14,9 +14,9 @@
 #include <thread>
 #include <vector>
 
-#include "klib/core/platform.hpp"
-#include "klib/fs/config.hpp"
-#include "klib/ipc/client.hpp"
+#include "vork/core/platform.hpp"
+#include "vork/fs/config.hpp"
+#include "vork/ipc/client.hpp"
 
 namespace {
 
@@ -29,15 +29,15 @@ constexpr uint32_t DEFAULT_SCAN_LIMIT = 100;
 constexpr uint32_t MAX_SCAN_LIMIT = 1000;
 
 std::atomic<bool> g_running{true};
-std::atomic<klib::platform::SocketHandle> g_server_fd{klib::platform::kInvalidSocket};
+std::atomic<vork::platform::SocketHandle> g_server_fd{vork::platform::kInvalidSocket};
 std::atomic<std::size_t> g_active_clients{0};
 
 void handleSignal() noexcept {
     g_running.store(false);
-    const auto fd = g_server_fd.exchange(klib::platform::kInvalidSocket);
-    if (fd != klib::platform::kInvalidSocket) {
-        klib::platform::shutdown_socket(fd);
-        klib::platform::close_socket(fd);
+    const auto fd = g_server_fd.exchange(vork::platform::kInvalidSocket);
+    if (fd != vork::platform::kInvalidSocket) {
+        vork::platform::shutdown_socket(fd);
+        vork::platform::close_socket(fd);
     }
 }
 
@@ -64,26 +64,27 @@ std::string_view trim(std::string_view sv) noexcept {
 }
 
 std::string loadToken(const std::string& token_file) {
-    if (const char* env_tok = std::getenv("KLIB_REDIS_TOKEN"); env_tok && *env_tok) {
+    if (const char* env_tok = vork::platform::env_value("VORK_REDIS_TOKEN", "KLIB_REDIS_TOKEN")) {
         return std::string(trim(env_tok));
     }
     if (token_file.empty()) return {};
     std::string loaded;
-    if (!klib::fs::ConfigFile::loadTextAuto(token_file, loaded, nullptr, nullptr)) return {};
+    if (!vork::fs::ConfigFile::loadTextAuto(token_file, loaded, nullptr, nullptr)) return {};
     std::istringstream ifs(loaded);
     std::string line;
     std::string token;
     while (std::getline(ifs, line)) {
         line = std::string(trim(line));
         if (line.empty() || line[0] == '#') continue;
-        if (line.rfind("KLIB_REDIS_TOKEN=", 0) == 0) {
+        if (line.rfind("VORK_REDIS_TOKEN=", 0) == 0 ||
+            line.rfind("KLIB_REDIS_TOKEN=", 0) == 0) {
             token = std::string(trim(std::string_view(line).substr(17)));
         } else {
             token = line;
         }
         break;
     }
-    klib::security::secureZeroRAM(loaded.data(), loaded.size());
+    vork::security::secureZeroRAM(loaded.data(), loaded.size());
     return token;
 }
 
@@ -136,14 +137,14 @@ std::string respArray(const std::vector<std::string>& items) {
 // ----------------------------------------------------------------------------
 class RespReader {
 private:
-    klib::platform::SocketHandle fd_;
+    vork::platform::SocketHandle fd_;
     std::string buf_;
 
     bool fill() {
         if (buf_.size() >= MAX_BULK + MAX_LINE) return false;
         std::uint8_t tmp[4096];
         const std::size_t available = std::min(sizeof(tmp), MAX_BULK + MAX_LINE - buf_.size());
-        const auto n = klib::platform::recv_some(fd_, std::span<std::uint8_t>(tmp, available));
+        const auto n = vork::platform::recv_some(fd_, std::span<std::uint8_t>(tmp, available));
         if (!n) return false;
         buf_.append(reinterpret_cast<const char*>(tmp), *n);
         return true;
@@ -174,7 +175,7 @@ private:
     }
 
 public:
-    explicit RespReader(klib::platform::SocketHandle fd) : fd_(fd) {}
+    explicit RespReader(vork::platform::SocketHandle fd) : fd_(fd) {}
 
     bool nextCommand(std::vector<std::string>& args) {
         args.clear();
@@ -224,11 +225,11 @@ public:
 
 constexpr std::string_view PREFIX_TTL = "__ttl__:";
 
-bool isExpiredAndCleanup(klib::ipc::VorClient& client,
+bool isExpiredAndCleanup(vork::ipc::VorClient& client,
                          const std::string& table,
                          const std::string& key) {
     std::string ttl_key = std::string(PREFIX_TTL) + key;
-    klib::VorCell ttl_cell;
+    vork::VorCell ttl_cell;
     if (!client.get(table, ttl_key, ttl_cell)) return false;
 
     if (const auto* exp_ts = std::get_if<int64_t>(&ttl_cell)) {
@@ -241,7 +242,7 @@ bool isExpiredAndCleanup(klib::ipc::VorClient& client,
     return false;
 }
 
-std::string cellToString(const klib::VorCell& cell) {
+std::string cellToString(const vork::VorCell& cell) {
     return std::visit([](const auto& v) -> std::string {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, std::string>) {
@@ -260,24 +261,24 @@ std::string cellToString(const klib::VorCell& cell) {
     }, cell);
 }
 
-void handleRedisClient(klib::platform::SocketHandle client_fd,
-                       const std::string& klibd_socket,
+void handleRedisClient(vork::platform::SocketHandle client_fd,
+                       const std::string& vorkd_socket,
                        const std::string& vault,
                        std::string token) {
     struct ClientGuard {
         ~ClientGuard() { g_active_clients.fetch_sub(1, std::memory_order_relaxed); }
     } guard;
 
-    (void)klib::platform::set_socket_timeouts(client_fd, CLIENT_TIMEOUT, CLIENT_TIMEOUT);
+    (void)vork::platform::set_socket_timeouts(client_fd, CLIENT_TIMEOUT, CLIENT_TIMEOUT);
 
-    klib::ipc::VorClient client(vault, klibd_socket);
+    vork::ipc::VorClient client(vault, vorkd_socket);
     std::string current_table = "db0";
     RespReader reader(client_fd);
     std::vector<std::string> args;
     bool authenticated = token.empty();
 
     auto send = [&](const std::string& resp) -> bool {
-        return klib::platform::send_all(
+        return vork::platform::send_all(
             client_fd, std::span<const uint8_t>(
                            reinterpret_cast<const uint8_t*>(resp.data()), resp.size()));
     };
@@ -316,7 +317,7 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
         } else if (cmd == "SET" && args.size() >= 3) {
             const std::string& key = args[1];
             const std::string& value = args[2];
-            if (!klib::ipc::isValidKey(key) || key.size() + PREFIX_TTL.size() > klib::ipc::MAX_KEY_NAME_LEN) {
+            if (!vork::ipc::isValidKey(key) || key.size() + PREFIX_TTL.size() > vork::ipc::MAX_KEY_NAME_LEN) {
                 response = respError("invalid key");
             } else {
                 int64_t ttl_sec = 0;
@@ -348,15 +349,15 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
                     }
                     response = respSimple("OK");
                 } else {
-                    response = respError("failed to write to klibd");
+                    response = respError("failed to write to vorkd");
                 }
             }
         } else if (cmd == "GET" && args.size() >= 2) {
             const std::string& key = args[1];
-            if (!klib::ipc::isValidKey(key)) {
+            if (!vork::ipc::isValidKey(key)) {
                 response = respError("invalid key");
             } else {
-                klib::VorCell output;
+                vork::VorCell output;
                 if (isExpiredAndCleanup(client, current_table, key) ||
                     !client.get(current_table, key, output)) {
                     response = respNull();
@@ -367,7 +368,7 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
         } else if (cmd == "DEL" && args.size() >= 2) {
             bool invalid_key = false;
             for (std::size_t i = 1; i < args.size(); ++i) {
-                if (!klib::ipc::isValidKey(args[i])) { invalid_key = true; break; }
+                if (!vork::ipc::isValidKey(args[i])) { invalid_key = true; break; }
             }
             if (invalid_key) {
                 response = respError("invalid key");
@@ -384,13 +385,13 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
         } else if (cmd == "EXISTS" && args.size() >= 2) {
             bool invalid_key = false;
             for (std::size_t i = 1; i < args.size(); ++i) {
-                if (!klib::ipc::isValidKey(args[i])) { invalid_key = true; break; }
+                if (!vork::ipc::isValidKey(args[i])) { invalid_key = true; break; }
             }
             if (invalid_key) {
                 response = respError("invalid key");
             } else {
                 int64_t existing = 0;
-                klib::VorCell output;
+                vork::VorCell output;
                 for (std::size_t i = 1; i < args.size(); ++i) {
                     if (!isExpiredAndCleanup(client, current_table, args[i]) &&
                         client.get(current_table, args[i], output)) {
@@ -402,11 +403,11 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
         } else if (cmd == "EXPIRE" && args.size() >= 3) {
             const std::string& key = args[1];
             int64_t seconds = 0;
-            if (!klib::ipc::isValidKey(key) || !parseI64(args[2], seconds) ||
+            if (!vork::ipc::isValidKey(key) || !parseI64(args[2], seconds) ||
                 seconds <= 0 || seconds > 365 * 24 * 3600) {
                 response = respError("invalid key or TTL");
             } else {
-                klib::VorCell output;
+                vork::VorCell output;
                 if (client.get(current_table, key, output)) {
                     client.put(current_table, std::string(PREFIX_TTL) + key, nowSeconds() + seconds);
                     response = respInt(1);
@@ -420,7 +421,7 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
             if (!prefix.empty() && prefix.back() == '*') {
                 prefix.pop_back();
             }
-            if (!klib::ipc::isValidKeyText(prefix, true)) {
+            if (!vork::ipc::isValidKeyText(prefix, true)) {
                 response = respError("invalid pattern");
             } else {
                 auto list = client.scanPrefix(current_table, prefix, MAX_SCAN_LIMIT);
@@ -444,26 +445,26 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
         } else if (cmd == "SAVE" || cmd == "BGSAVE") {
             response = client.saveNow() ? respSimple("OK") : respError("could not save");
         } else if (cmd == "INFO") {
-            klib::ipc::RemoteTelemetry tm{};
+            vork::ipc::RemoteTelemetry tm{};
             std::ostringstream info;
             info << "# Server\r\n"
-                 << "redis_version:7.0.0-klib-bridge\r\n";
+                 << "redis_version:7.0.0-vork-bridge\r\n";
             if (client.telemetry(tm)) {
-                info << "klibd_active_vaults:" << tm.active_vaults << "\r\n"
-                     << "klibd_page_bytes:" << tm.page_size_bytes << "\r\n"
-                     << "klibd_mlock_blocks:" << tm.mlock_locked_blocks << "\r\n";
+                info << "vorkd_active_vaults:" << tm.active_vaults << "\r\n"
+                     << "vorkd_page_bytes:" << tm.page_size_bytes << "\r\n"
+                     << "vorkd_mlock_blocks:" << tm.mlock_locked_blocks << "\r\n";
             }
             response = respBulk(info.str());
         } else if (cmd == "COMMAND" || cmd == "CLIENT") {
             response = respSimple("OK");
         } else {
-            response = respError("command not supported in klib-redis: '" + cmd + "'");
+            response = respError("command not supported in vork-redis: '" + cmd + "'");
         }
 
         if (!send(response)) break;
     }
 
-    klib::platform::close_socket(client_fd);
+    vork::platform::close_socket(client_fd);
 }
 
 } // namespace
@@ -471,7 +472,7 @@ void handleRedisClient(klib::platform::SocketHandle client_fd,
 int main(int argc, char* argv[]) {
     std::string host = "127.0.0.1";
     int port = 6379;
-    std::string klibd_socket = klib::platform::default_paths().socket.string();
+    std::string vorkd_socket = vork::platform::default_paths().socket.string();
     std::string vault = "redis";
     std::string token_file;
 
@@ -481,13 +482,13 @@ int main(int argc, char* argv[]) {
             const std::string_view sv(argv[++i]);
             const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), port);
             if (ec != std::errc{} || end != sv.data() + sv.size() || port < 1 || port > 65535) {
-                std::cerr << "[klib-redis] invalid --port: " << sv << "\n";
+                std::cerr << "[vork-redis] invalid --port: " << sv << "\n";
                 return 1;
             }
         } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--socket" && i + 1 < argc) {
-            klibd_socket = argv[++i];
+            vorkd_socket = argv[++i];
         } else if (arg == "--vault" && i + 1 < argc) {
             vault = argv[++i];
         } else if (arg == "--token-file" && i + 1 < argc) {
@@ -497,58 +498,58 @@ int main(int argc, char* argv[]) {
 
     std::string token = loadToken(token_file);
     if (!token.empty() && token.size() < 32) {
-        std::cerr << "[klib-redis] AUTH token too short (<32 chars)\n";
+        std::cerr << "[vork-redis] AUTH token too short (<32 chars)\n";
         return 1;
     }
     if (!token_file.empty() && token.empty()) {
-        std::cerr << "[klib-redis] Could not read token from " << token_file << "\n";
+        std::cerr << "[vork-redis] Could not read token from " << token_file << "\n";
         return 1;
     }
 
-    klib::platform::install_shutdown_handler(handleSignal);
-    klib::platform::suppress_sigpipe();
+    vork::platform::install_shutdown_handler(handleSignal);
+    vork::platform::suppress_sigpipe();
 
     std::error_code ec;
-    auto server = klib::platform::listen_tcp(host, static_cast<uint16_t>(port), 64, &ec);
+    auto server = vork::platform::listen_tcp(host, static_cast<uint16_t>(port), 64, &ec);
     if (!server) {
         if (ec == std::errc::invalid_argument) {
-            std::cerr << "[klib-redis] Invalid IP: " << host << "\n";
+            std::cerr << "[vork-redis] Invalid IP: " << host << "\n";
         } else {
-            std::cerr << "[klib-redis] Error opening TCP " << host << ":" << port
+            std::cerr << "[vork-redis] Error opening TCP " << host << ":" << port
                       << ": " << ec.message() << "\n";
         }
         return 1;
     }
-    const klib::platform::SocketHandle fd = *server;
+    const vork::platform::SocketHandle fd = *server;
     g_server_fd.store(fd);
 
-    std::cout << "[klib-redis] RESP bridge active on " << host << ":" << port
-              << " -> klibd (" << klibd_socket << ", vault='" << vault << "'"
+    std::cout << "[vork-redis] RESP bridge active on " << host << ":" << port
+              << " -> vorkd (" << vorkd_socket << ", vault='" << vault << "'"
               << (token.empty() ? ", no AUTH" : ", AUTH active") << ")\n";
 
     while (g_running.load()) {
-        if (!klib::platform::wait_readable(fd, std::chrono::milliseconds(500))) continue;
-        auto cfd = klib::platform::accept_socket(fd);
+        if (!vork::platform::wait_readable(fd, std::chrono::milliseconds(500))) continue;
+        auto cfd = vork::platform::accept_socket(fd);
         if (!cfd) {
             if (!g_running.load()) break;
             continue;
         }
         if (g_active_clients.load(std::memory_order_relaxed) >= MAX_CLIENTS) {
             const std::string err = respError("too many connections");
-            (void)klib::platform::send_all(
+            (void)vork::platform::send_all(
                 *cfd, std::span<const uint8_t>(
                           reinterpret_cast<const uint8_t*>(err.data()), err.size()));
-            klib::platform::close_socket(*cfd);
+            vork::platform::close_socket(*cfd);
             continue;
         }
         g_active_clients.fetch_add(1, std::memory_order_relaxed);
-        std::thread(handleRedisClient, *cfd, klibd_socket, vault, token).detach();
+        std::thread(handleRedisClient, *cfd, vorkd_socket, vault, token).detach();
     }
 
-    const auto current_fd = g_server_fd.exchange(klib::platform::kInvalidSocket);
-    if (current_fd != klib::platform::kInvalidSocket) {
-        klib::platform::close_socket(current_fd);
+    const auto current_fd = g_server_fd.exchange(vork::platform::kInvalidSocket);
+    if (current_fd != vork::platform::kInvalidSocket) {
+        vork::platform::close_socket(current_fd);
     }
-    std::cout << "[klib-redis] Bridge stopped cleanly.\n";
+    std::cout << "[vork-redis] Bridge stopped cleanly.\n";
     return 0;
 }

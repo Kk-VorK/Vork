@@ -1,5 +1,5 @@
 """
-klib_sdk - Zero-dependency Python SDK and migration tools for klib.
+vork_sdk - Zero-dependency Python SDK and migration tools for vork.
 
 Exports the HTTP client, high-level store helpers and portable migration
 functions (JSON/NDJSON snapshots and Redis RESP import).
@@ -7,16 +7,16 @@ functions (JSON/NDJSON snapshots and Redis RESP import).
 
 from __future__ import annotations
 
-from .klib_client import (
+from .vork_client import (
     HardwareSnapshot,
-    KlibAuthError,
-    KlibClient,
-    KlibError,
-    KlibNotFoundError,
+    VorkAuthError,
+    VorkClient,
+    VorkError,
+    VorkNotFoundError,
     MemoryTelemetry,
     QueryRecord,
 )
-from .klib_migrate import (
+from .vork_migrate import (
     MigrationError,
     RedisError,
     SnapshotRecord,
@@ -26,15 +26,15 @@ from .klib_migrate import (
     iter_snapshot,
     iter_table_records,
 )
-from .klib_store import KlibStore
+from .vork_store import VorkStore
 
 __all__ = [
     "HardwareSnapshot",
-    "KlibAuthError",
-    "KlibClient",
-    "KlibError",
-    "KlibNotFoundError",
-    "KlibStore",
+    "VorkAuthError",
+    "VorkClient",
+    "VorkError",
+    "VorkNotFoundError",
+    "VorkStore",
     "MemoryTelemetry",
     "MigrationError",
     "QueryRecord",

@@ -4,11 +4,11 @@
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
-#include "klib/db/overlay.hpp"
-#include "klib/db/wal.hpp"
-#include "klib/fs/inspector.hpp"
-#include "klib/fs/vault.hpp"
-#include "klib/ipc/client.hpp"
+#include "vork/db/overlay.hpp"
+#include "vork/db/wal.hpp"
+#include "vork/fs/inspector.hpp"
+#include "vork/fs/vault.hpp"
+#include "vork/ipc/client.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -25,20 +25,20 @@
 
 #include <unistd.h>
 
-#ifndef KLIB_BIN_KLIBD
-#define KLIB_BIN_KLIBD "klibd"
+#ifndef VORK_BIN_VORKD
+#define VORK_BIN_VORKD "vorkd"
 #endif
-#ifndef KLIB_BIN_KCLI
-#define KLIB_BIN_KCLI "k-cli"
+#ifndef VORK_BIN_VORK_CLI
+#define VORK_BIN_VORK_CLI "vork-cli"
 #endif
-#ifndef KLIB_BIN_KHTTP
-#define KLIB_BIN_KHTTP "klib-http"
+#ifndef VORK_BIN_VORK_HTTP
+#define VORK_BIN_VORK_HTTP "vork-http"
 #endif
 
-using namespace klib;
-using namespace klib::ipc;
-using klib::tests::Process;
-using klib::tests::TempDir;
+using namespace vork;
+using namespace vork::ipc;
+using vork::tests::Process;
+using vork::tests::TempDir;
 
 namespace {
 
@@ -80,13 +80,13 @@ struct OverlayEnv {
     }
 
     Process startDaemon(const std::vector<std::string>& extra = {}) {
-        std::vector<std::string> args{KLIB_BIN_KLIBD,
+        std::vector<std::string> args{VORK_BIN_VORKD,
                                       "--socket", socket.string(),
                                       "--data-dir", data.string(),
                                       "--save-interval", "1"};
         args.insert(args.end(), extra.begin(), extra.end());
-        auto p = Process::launch(args, {}, tmp("klibd.log").string());
-        if (!klib::tests::waitForSocket(socket, 4000)) p.stop();
+        auto p = Process::launch(args, {}, tmp("vorkd.log").string());
+        if (!vork::tests::waitForSocket(socket, 4000)) p.stop();
         return p;
     }
 };
@@ -166,7 +166,7 @@ HttpResponse httpRequest(uint16_t port,
 
 } // namespace
 
-KLIB_TEST("overlay/engine_layered_reads_shadowing_and_queries") {
+VORK_TEST("overlay/engine_layered_reads_shadowing_and_queries") {
     VorDB base;
     seedBase(base);
 
@@ -220,7 +220,7 @@ KLIB_TEST("overlay/engine_layered_reads_shadowing_and_queries") {
     CHECK(recent[2].timestamp_ns == 150);
 }
 
-KLIB_TEST("overlay/engine_key_table_tombstones_clear_and_materialize") {
+VORK_TEST("overlay/engine_key_table_tombstones_clear_and_materialize") {
     VorDB base;
     seedBase(base);
 
@@ -308,7 +308,7 @@ KLIB_TEST("overlay/engine_key_table_tombstones_clear_and_materialize") {
     CHECK(merged.hasTable("empty"));
 }
 
-KLIB_TEST("overlay/vordb003_and_overlay_wal_roundtrip") {
+VORK_TEST("overlay/vordb003_and_overlay_wal_roundtrip") {
     VorDB base;
     seedBase(base);
 
@@ -379,7 +379,7 @@ KLIB_TEST("overlay/vordb003_and_overlay_wal_roundtrip") {
     CHECK(wal_view.get("t", "c", cell));
 }
 
-KLIB_TEST("overlay/daemon_persistence_and_readonly_base") {
+VORK_TEST("overlay/daemon_persistence_and_readonly_base") {
     OverlayEnv env("overlay_daemon");
     VorDB base;
     seedBase(base);
@@ -465,7 +465,7 @@ KLIB_TEST("overlay/daemon_persistence_and_readonly_base") {
     env.daemon.stop();
 }
 
-KLIB_TEST("overlay/daemon_merge_modes_and_snapshots") {
+VORK_TEST("overlay/daemon_merge_modes_and_snapshots") {
     OverlayEnv env("overlay_merge");
     VorDB base;
     seedBase(base);
@@ -548,7 +548,7 @@ KLIB_TEST("overlay/daemon_merge_modes_and_snapshots") {
     env.daemon.stop();
 }
 
-KLIB_TEST("overlay/cli_and_http_overlay_routes") {
+VORK_TEST("overlay/cli_and_http_overlay_routes") {
     OverlayEnv env("overlay_cli_http");
     VorDB base;
     seedBase(base);
@@ -561,9 +561,9 @@ KLIB_TEST("overlay/cli_and_http_overlay_routes") {
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
-    const std::string bin = KLIB_BIN_KCLI;
-    const std::vector<std::string> env_vars = {"KLIB_SOCKET=" + env.socket.string(),
-                                               "KLIB_VAULT="};
+    const std::string bin = VORK_BIN_VORK_CLI;
+    const std::vector<std::string> env_vars = {"VORK_SOCKET=" + env.socket.string(),
+                                               "VORK_VAULT="};
 
     auto res = Process::run({bin, "overlay", "mount", "view", "up", "base"}, env_vars);
     CHECK(res.code == 0);
@@ -603,23 +603,23 @@ KLIB_TEST("overlay/cli_and_http_overlay_routes") {
     CHECK(res.text.find("UNMOUNTED") != std::string::npos);
 
     // HTTP overlay routes use Bearer auth and the existing IPC daemon.
-    const uint16_t port = klib::tests::freePort();
+    const uint16_t port = vork::tests::freePort();
     REQUIRE(port != 0);
-    const std::string token = "klib_overlay_http_bearer_token_0123456789abcdef";
+    const std::string token = "vork_overlay_http_bearer_token_0123456789abcdef";
     const auto token_file = env.tmp("http.token");
     {
         std::ofstream f(token_file);
         REQUIRE(f.is_open());
         f << token << "\n";
     }
-    Process http = Process::launch({KLIB_BIN_KHTTP,
+    Process http = Process::launch({VORK_BIN_VORK_HTTP,
                                     "--host", "127.0.0.1",
                                     "--port", std::to_string(port),
                                     "--socket", env.socket.string(),
                                     "--token-file", token_file.string()},
-                                   {"KLIB_HTTP_TOKEN="},
-                                   env.tmp("klib-http.log").string());
-    REQUIRE(klib::tests::waitForPort(port, 4000));
+                                   {"VORK_HTTP_TOKEN="},
+                                   env.tmp("vork-http.log").string());
+    REQUIRE(vork::tests::waitForPort(port, 4000));
     REQUIRE(http.pid > 0);
 
     auto r = httpRequest(port, "GET", "/v1/overlay/hview", token);

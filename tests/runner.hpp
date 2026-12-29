@@ -1,7 +1,7 @@
 #pragma once
 
 // Minimal dependency-free C++23 runner: registers cases per suite
-// via KLIB_TEST("suite/name") and allows prefix filtering with argv[1].
+// via VORK_TEST("suite/name") and allows prefix filtering with argv[1].
 
 #include <atomic>
 #include <exception>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace klib::tests {
+namespace vork::tests {
 
 struct TestCase {
     std::string name;
@@ -90,25 +90,25 @@ inline int run(int argc, char* argv[]) {
     return new_failures == 0 ? 0 : 1;
 }
 
-} // namespace klib::tests
+} // namespace vork::tests
 
-#define KLIB_CONCAT_IMPL(a, b) a##b
-#define KLIB_CONCAT(a, b) KLIB_CONCAT_IMPL(a, b)
+#define VORK_CONCAT_IMPL(a, b) a##b
+#define VORK_CONCAT(a, b) VORK_CONCAT_IMPL(a, b)
 
-#define KLIB_TEST(name)                                                         \
-    static void KLIB_CONCAT(klib_case_, __LINE__)();                            \
-    static ::klib::tests::Registrar KLIB_CONCAT(klib_reg_, __LINE__)(           \
-        name, &KLIB_CONCAT(klib_case_, __LINE__));                              \
-    static void KLIB_CONCAT(klib_case_, __LINE__)()
+#define VORK_TEST(name)                                                         \
+    static void VORK_CONCAT(vork_case_, __LINE__)();                            \
+    static ::vork::tests::Registrar VORK_CONCAT(vork_reg_, __LINE__)(           \
+        name, &VORK_CONCAT(vork_case_, __LINE__));                              \
+    static void VORK_CONCAT(vork_case_, __LINE__)()
 
 #define CHECK(expr)                                                             \
     do {                                                                        \
-        ++::klib::tests::checks();                                              \
-        if (!(expr)) ::klib::tests::fail(#expr, __FILE__, __LINE__, false);     \
+        ++::vork::tests::checks();                                              \
+        if (!(expr)) ::vork::tests::fail(#expr, __FILE__, __LINE__, false);     \
     } while (false)
 
 #define REQUIRE(expr)                                                           \
     do {                                                                        \
-        ++::klib::tests::checks();                                              \
-        if (!(expr)) ::klib::tests::fail(#expr, __FILE__, __LINE__, true);      \
+        ++::vork::tests::checks();                                              \
+        if (!(expr)) ::vork::tests::fail(#expr, __FILE__, __LINE__, true);      \
     } while (false)

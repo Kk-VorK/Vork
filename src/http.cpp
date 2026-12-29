@@ -8,13 +8,16 @@
 #include <charconv>
 #include <cctype>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -29,6 +32,7 @@
 #include <vector>
 
 #include "vork/core/platform.hpp"
+#include "vork/fs/acl.hpp"
 #include "vork/fs/config.hpp"
 #include "vork/ipc/client.hpp"
 #include "vork/ipc/protocol.hpp"
@@ -55,6 +59,13 @@ inline constexpr std::string_view CSP_HEADER =
 std::atomic<bool> g_running{true};
 std::atomic<vork::platform::SocketHandle> g_server_fd{vork::platform::kInvalidSocket};
 std::atomic<std::size_t> g_active_clients{0};
+volatile std::sig_atomic_t g_reload_acl_flag = 0;
+
+#if !defined(_WIN32)
+void reload_acl_signal_handler(int) noexcept {
+    g_reload_acl_flag = 1;
+}
+#endif
 
 void signal_handler() noexcept {
     g_running.store(false, std::memory_order_release);
@@ -810,11 +821,27 @@ std::string load_token(const std::string& token_file) {
 
 class HttpBridgeServer {
 public:
-    HttpBridgeServer(std::string host, uint16_t port, std::string socket_path, std::string token)
+    HttpBridgeServer(std::string host, uint16_t port, std::string socket_path,
+                     std::string token, std::string acl_path = {},
+                     std::shared_ptr<const vork::fs::TokenAcl> acl = {})
         : host_(std::move(host)),
           port_(port),
           socket_path_(std::move(socket_path)),
-          token_(std::move(token)) {}
+          token_(std::move(token)),
+          acl_path_(std::move(acl_path)),
+          acl_(std::move(acl)) {
+        if (acl_ && !acl_path_.empty()) {
+            std::error_code ec;
+            const auto mtime = std::filesystem::last_write_time(acl_path_, ec);
+            if (!ec) {
+                acl_mtime_ = mtime;
+                std::error_code size_ec;
+                const auto size = std::filesystem::file_size(acl_path_, size_ec);
+                acl_size_ = size_ec ? 0 : size;
+                acl_stamp_valid_ = true;
+            }
+        }
+    }
 
     ~HttpBridgeServer() {
         secureZeroMemory(token_);
@@ -839,6 +866,10 @@ public:
                   << host_ << ":" << port_ << " -> IPC(" << socket_path_ << ")\n";
 
         while (g_running.load(std::memory_order_acquire)) {
+            if (g_reload_acl_flag != 0) {
+                g_reload_acl_flag = 0;
+                reloadAcl(true);
+            }
             if (!platform::wait_readable(fd, std::chrono::milliseconds(500))) continue;
             auto client_fd = platform::accept_socket(fd);
             if (!client_fd) {
@@ -872,6 +903,12 @@ private:
     uint16_t port_;
     std::string socket_path_;
     std::string token_;
+    std::string acl_path_;
+    mutable std::mutex mtx_acl_;
+    std::shared_ptr<const vork::fs::TokenAcl> acl_;
+    std::filesystem::file_time_type acl_mtime_{};
+    std::uintmax_t acl_size_{0};
+    bool acl_stamp_valid_{false};
     mutable std::mutex mtx_sessions_;
     std::unordered_map<std::string, Session> sessions_;
 
@@ -892,23 +929,25 @@ private:
         return id;
     }
 
-    [[nodiscard]] std::string createSession() {
+    [[nodiscard]] std::string createSession(std::string_view auth_token) {
         const auto now = std::chrono::steady_clock::now();
         std::lock_guard lock(mtx_sessions_);
         for (auto it = sessions_.begin(); it != sessions_.end();) {
             it = (it->second.expires <= now) ? sessions_.erase(it) : std::next(it);
         }
         const std::string id = generateSessionId();
-        if (!id.empty()) sessions_[id] = {token_, now + SESSION_TTL};
+        if (!id.empty()) sessions_[id] = {std::string(auth_token), now + SESSION_TTL};
         return id;
     }
 
-    [[nodiscard]] bool validateSession(std::string_view id) const {
-        if (id.empty()) return false;
+    [[nodiscard]] std::optional<std::string> sessionToken(std::string_view id) const {
+        if (id.empty()) return std::nullopt;
         std::lock_guard lock(mtx_sessions_);
         const auto it = sessions_.find(std::string(id));
-        if (it == sessions_.end() || it->second.expires <= std::chrono::steady_clock::now()) return false;
-        return constantTimeEquals(it->second.token, token_);
+        if (it == sessions_.end() || it->second.expires <= std::chrono::steady_clock::now()) {
+            return std::nullopt;
+        }
+        return it->second.token;
     }
 
     void invalidateSession(std::string_view id) {
@@ -933,14 +972,87 @@ private:
         return {};
     }
 
-    [[nodiscard]] bool hasValidBearer(const HttpRequest& req) const {
+    [[nodiscard]] static std::optional<std::string> extractBearer(const HttpRequest& req) {
         const auto it = req.headers.find("authorization");
-        if (it == req.headers.end()) return false;
-        std::string_view auth = it->second;
+        if (it == req.headers.end()) return std::nullopt;
+        const std::string_view auth = it->second;
         constexpr std::string_view prefix = "Bearer ";
-        if (auth.size() <= prefix.size()) return false;
-        if (to_lower(auth.substr(0, prefix.size())) != "bearer ") return false;
-        return constantTimeEquals(auth.substr(prefix.size()), token_);
+        if (auth.size() <= prefix.size()) return std::nullopt;
+        if (to_lower(auth.substr(0, prefix.size())) != "bearer ") return std::nullopt;
+        const std::string token = trim(auth.substr(prefix.size()));
+        if (token.empty()) return std::nullopt;
+        return token;
+    }
+
+    void refreshAclLocked(bool force) {
+        if (acl_path_.empty()) return;
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(acl_path_, ec);
+        if (ec) {
+            if (force) {
+                std::cerr << "[vork-http] ACL reload failed (" << acl_path_
+                          << "): cannot read modification time (keeping previous rules)\n";
+            }
+            return;
+        }
+        std::error_code size_ec;
+        const auto size = std::filesystem::file_size(acl_path_, size_ec);
+        const auto observed_size = size_ec ? 0 : size;
+        const bool changed = force || !acl_stamp_valid_ || mtime != acl_mtime_ ||
+                             (!size_ec && observed_size != acl_size_);
+        if (!changed) return;
+
+        acl_mtime_ = mtime;
+        acl_size_ = observed_size;
+        acl_stamp_valid_ = true;
+        std::string error;
+        std::size_t skipped = 0;
+        auto loaded = vork::fs::TokenAcl::loadFile(acl_path_, &error, &skipped);
+        if (!loaded) {
+            std::cerr << "[vork-http] ACL reload failed (" << acl_path_ << "): "
+                      << (error.empty() ? std::string("invalid file") : error)
+                      << " (keeping previous rules)\n";
+            return;
+        }
+        acl_ = std::make_shared<vork::fs::TokenAcl>(std::move(*loaded));
+        std::cerr << "[vork-http] ACL reloaded (" << acl_path_ << "): "
+                  << acl_->entryCount() << " token rule(s)\n";
+    }
+
+    [[nodiscard]] std::shared_ptr<const vork::fs::TokenAcl> currentAcl() {
+        if (acl_path_.empty()) return acl_;
+        std::lock_guard lock(mtx_acl_);
+        refreshAclLocked(false);
+        return acl_;
+    }
+
+    void reloadAcl(bool force) {
+        if (acl_path_.empty()) return;
+        std::lock_guard lock(mtx_acl_);
+        refreshAclLocked(force);
+    }
+
+    [[nodiscard]] bool tokenIsValid(std::string_view token,
+                                    const std::shared_ptr<const vork::fs::TokenAcl>& acl) const {
+        if (acl) return acl->tokenValid(token);
+        return token_.size() >= 32 && constantTimeEquals(token, token_);
+    }
+
+    [[nodiscard]] std::optional<std::string> authenticatedToken(
+        const HttpRequest& req,
+        const std::shared_ptr<const vork::fs::TokenAcl>& acl) const {
+        if (const auto bearer = extractBearer(req); bearer && tokenIsValid(*bearer, acl)) {
+            return bearer;
+        }
+        if (const auto tok = sessionToken(cookieValue(req, SESSION_COOKIE));
+            tok && tokenIsValid(*tok, acl)) {
+            return tok;
+        }
+        if (const auto tok = sessionToken(cookieValue(req, LEGACY_SESSION_COOKIE));
+            tok && tokenIsValid(*tok, acl)) {
+            return tok;
+        }
+        return std::nullopt;
     }
 
     void handle_client(platform::SocketHandle client_fd) {
@@ -1024,6 +1136,7 @@ private:
         }
 
         HttpResponse res = route_request(req);
+        if (req.method == "HEAD") res.body.clear();
         send_response(client_fd, res);
         platform::close_socket(client_fd);
     }
@@ -1077,11 +1190,39 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool is_authorized(const HttpRequest& req) const {
-        if (hasValidBearer(req)) return true;
-        const std::string current = cookieValue(req, SESSION_COOKIE);
-        if (validateSession(current)) return true;
-        return validateSession(cookieValue(req, LEGACY_SESSION_COOKIE));
+    [[nodiscard]] bool is_authorized(const HttpRequest& req) {
+        const auto acl = currentAcl();
+        return authenticatedToken(req, acl).has_value();
+    }
+
+    [[nodiscard]] static bool isMutatingCommand(std::string_view command) {
+        std::string cmd = to_lower(trim(command));
+        if (cmd.empty()) return false;
+        static constexpr std::array<std::string_view, 25> kMutating = {
+            "put", "set", "del", "delete", "erase", "remove", "drop", "drop_table",
+            "create", "create_table", "clear", "purge", "save", "write", "update",
+            "patch", "rename", "truncate", "append", "incr", "decr", "mount",
+            "unmount", "merge", "math"
+        };
+        return std::find(kMutating.begin(), kMutating.end(), cmd) != kMutating.end();
+    }
+
+    [[nodiscard]] static bool requestRequiresWrite(const HttpRequest& req) {
+        const std::string method = to_lower(req.method);
+        if (method != "get" && method != "head" && method != "options") return true;
+        for (const char* key : {"command", "cmd", "op", "action"}) {
+            if (auto it = req.query.find(key); it != req.query.end() &&
+                isMutatingCommand(it->second)) {
+                return true;
+            }
+        }
+        const auto parts = split_path(req.path);
+        if (parts.size() >= 3 && parts[0] == "v1" &&
+            (parts[1] == "command" || parts[1] == "cmd") &&
+            isMutatingCommand(parts[2])) {
+            return true;
+        }
+        return false;
     }
 
     [[nodiscard]] static std::string cookieSession(std::string_view id, int max_age) {
@@ -1094,20 +1235,23 @@ private:
     }
 
     HttpResponse route_request(const HttpRequest& req) {
+        const std::string method = (req.method == "HEAD") ? "GET" : req.method;
         // Static login shell assets (no endpoint or configuration information)
-        if (req.method == "GET" && req.path == "/ui/style.css") {
+        if (method == "GET" && req.path == "/ui/style.css") {
             return {200, "OK", "text/css; charset=utf-8", std::string(DASHBOARD_CSS)};
         }
-        if (req.method == "GET" && req.path == "/ui/login.js") {
+        if (method == "GET" && req.path == "/ui/login.js") {
             return {200, "OK", "application/javascript; charset=utf-8", std::string(LOGIN_JS)};
         }
 
         // Login: validates Bearer and issues an HttpOnly session cookie (used by the API and panel)
-        if (req.method == "POST" && req.path == "/ui/login") {
-            if (!hasValidBearer(req)) {
+        if (method == "POST" && req.path == "/ui/login") {
+            const auto acl = currentAcl();
+            const auto bearer = extractBearer(req);
+            if (!bearer || !tokenIsValid(*bearer, acl)) {
                 return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
             }
-            const std::string id = createSession();
+            const std::string id = createSession(*bearer);
             if (id.empty()) {
                 return {503, "Service Unavailable", "application/json", R"({"ok":false,"error":"session_unavailable"})"};
             }
@@ -1115,7 +1259,7 @@ private:
             res.set_cookie = cookieSession(id, static_cast<int>(SESSION_TTL.count()));
             return res;
         }
-        if (req.method == "POST" && req.path == "/ui/logout") {
+        if (method == "POST" && req.path == "/ui/logout") {
             invalidateSession(cookieValue(req, SESSION_COOKIE));
             invalidateSession(cookieValue(req, LEGACY_SESSION_COOKIE));
             HttpResponse res{200, "OK", "application/json", R"({"ok":true})"};
@@ -1124,20 +1268,22 @@ private:
         }
 
         // Web panel: minimal unauthenticated shell; full HTML/JS only with a valid session
-        if (req.method == "GET" && (req.path == "/" || req.path == "/ui")) {
+        if (method == "GET" && (req.path == "/" || req.path == "/ui")) {
             if (!is_authorized(req)) {
                 return {200, "OK", "text/html; charset=utf-8", std::string(LOGIN_HTML)};
             }
             return {200, "OK", "text/html; charset=utf-8", std::string(DASHBOARD_HTML)};
         }
-        if (req.method == "GET" && req.path == "/ui/app.js") {
+        if (method == "GET" && req.path == "/ui/app.js") {
             if (!is_authorized(req)) {
                 return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
             }
             return {200, "OK", "application/javascript; charset=utf-8", std::string(DASHBOARD_JS)};
         }
 
-        if (!is_authorized(req)) {
+        const auto acl = currentAcl();
+        const auto auth_token = authenticatedToken(req, acl);
+        if (!auth_token) {
             return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
         }
 
@@ -1154,11 +1300,24 @@ private:
             return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
         }
 
+        if (acl) {
+            const auto decision = acl->authorize(*auth_token, vault);
+            if (!decision.token_valid) {
+                return {401, "Unauthorized", "application/json", R"({"ok":false,"error":"unauthorized"})"};
+            }
+            if (!decision.vault_allowed) {
+                return {403, "Forbidden", "application/json", R"({"ok":false,"error":"forbidden_vault"})"};
+            }
+            if (requestRequiresWrite(req) && !decision.can_write) {
+                return {403, "Forbidden", "application/json", R"({"ok":false,"error":"read_only"})"};
+            }
+        }
+
         vork::ipc::VorClient client(vault, socket_path_);
         auto parts = split_path(req.path);
 
         // GET /v1/health
-        if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "health") {
+        if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "health") {
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
@@ -1166,7 +1325,7 @@ private:
         }
 
         // GET /v1/stats
-        if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "stats") {
+        if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "stats") {
             vork::ipc::RemoteTelemetry tel{};
             if (!client.telemetry(tel)) {
                 return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"ipc_telemetry_failed"})"};
@@ -1183,7 +1342,7 @@ private:
         }
 
         // GET /v1/hardware -> live Moment snapshot from the Raspberry Pi 5
-        if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "hardware") {
+        if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "hardware") {
             vork::Moment snap = vork::Moment::capture("live_telemetry");
             vork::VorCell cell{snap};
             return {200, "OK", "application/json",
@@ -1191,7 +1350,7 @@ private:
         }
 
         // POST /v1/save
-        if (req.method == "POST" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "save") {
+        if (method == "POST" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "save") {
             if (!client.saveNow()) {
                 return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"save_failed"})"};
             }
@@ -1204,7 +1363,7 @@ private:
             if (!vork::ipc::isValidVaultName(view)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_vault_name"})"};
             }
-            if (req.method == "GET") {
+            if (method == "GET") {
                 vork::ipc::OverlayInfo info;
                 if (!client.overlayInfo(view, info)) {
                     return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"overlay_status_failed"})"};
@@ -1216,7 +1375,7 @@ private:
                         "\",\"upper\":\"" + json_escape(info.upper) +
                         "\",\"base\":\"" + json_escape(info.base) + "\"}"};
             }
-            if (req.method == "POST") {
+            if (method == "POST") {
                 auto upper = extract_json_value_raw(req.body, "upper");
                 auto base = extract_json_value_raw(req.body, "base");
                 if (!upper || !base || !vork::ipc::isValidVaultName(*upper) ||
@@ -1231,7 +1390,7 @@ private:
                         "\",\"upper\":\"" + json_escape(*upper) +
                         "\",\"base\":\"" + json_escape(*base) + "\"}"};
             }
-            if (req.method == "DELETE") {
+            if (method == "DELETE") {
                 if (!client.unmountOverlay(view)) {
                     return {404, "Not Found", "application/json", R"({"ok":false,"error":"overlay_not_mounted"})"};
                 }
@@ -1241,7 +1400,7 @@ private:
         }
 
         // POST /v1/overlay/{view}/merge -> materialize overlay view
-        if (req.method == "POST" && parts.size() == 4 && parts[0] == "v1" &&
+        if (method == "POST" && parts.size() == 4 && parts[0] == "v1" &&
             parts[1] == "overlay" && parts[3] == "merge") {
             const std::string& view = parts[2];
             if (!vork::ipc::isValidVaultName(view)) {
@@ -1265,7 +1424,7 @@ private:
         }
 
         // GET /v1/tables
-        if (req.method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "tables") {
+        if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "tables") {
             auto tbls = client.tables();
             std::ostringstream oss;
             oss << "{\"ok\":true,\"vault\":\"" << json_escape(vault) << "\",\"tables\":[";
@@ -1283,13 +1442,13 @@ private:
             if (!vork::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
             }
-            if (req.method == "POST") {
+            if (method == "POST") {
                 bool ok = client.createTable(table);
                 return {ok ? 201 : 400, ok ? "Created" : "Bad Request", "application/json",
                         std::string("{\"ok\":") + (ok ? "true" : "false") +
                         ",\"table\":\"" + json_escape(table) + "\"}"};
             }
-            if (req.method == "DELETE") {
+            if (method == "DELETE") {
                 bool ok = client.dropTable(table);
                 return {ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                         std::string("{\"ok\":") + (ok ? "true" : "false") +
@@ -1298,7 +1457,7 @@ private:
         }
 
         // POST /v1/kv/{table}/purge
-        if (req.method == "POST" && parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv" && parts[3] == "purge") {
+        if (method == "POST" && parts.size() == 4 && parts[0] == "v1" && parts[1] == "kv" && parts[3] == "purge") {
             const std::string& table = parts[2];
             if (!vork::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
@@ -1314,7 +1473,7 @@ private:
         }
 
         // GET /v1/kv/{table}
-        if (req.method == "GET" && parts.size() == 3 && parts[0] == "v1" && parts[1] == "kv") {
+        if (method == "GET" && parts.size() == 3 && parts[0] == "v1" && parts[1] == "kv") {
             const std::string& table = parts[2];
             if (!vork::ipc::isValidTableName(table)) {
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_name"})"};
@@ -1376,7 +1535,7 @@ private:
                 return {400, "Bad Request", "application/json", R"({"ok":false,"error":"invalid_table_or_key"})"};
             }
 
-            if (req.method == "GET") {
+            if (method == "GET") {
                 vork::VorCell output{};
                 if (!client.get(table, key, output)) {
                     return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
@@ -1388,7 +1547,7 @@ private:
                         "\",\"value\":" + cellToJsonValue(output) + "}"};
             }
 
-            if (req.method == "PUT" || req.method == "POST") {
+            if (method == "PUT" || method == "POST") {
                 std::string type_hint = extract_json_value_raw(req.body, "type").value_or("string");
                 auto val = extract_json_value_raw(req.body, "value");
 
@@ -1417,7 +1576,7 @@ private:
                         "\",\"value\":" + cellToJsonValue(*cell) + "}"};
             }
 
-            if (req.method == "DELETE") {
+            if (method == "DELETE") {
                 if (!client.erase(table, key)) {
                     return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
                 }
@@ -1433,16 +1592,52 @@ private:
 
 } // namespace
 
+void print_help() {
+    std::cout << R"(vork-http - REST/JSON Plasma Membrane and Web UI over vorkd
+
+Usage:
+  vork-http [--host IP] [--port PORT] [--socket PATH]
+            [--acl-file PATH | --token-file PATH] [--help]
+
+Options:
+  --host <ip>          Bind address (default: 127.0.0.1)
+  --port <port>        TCP port (default: 8085)
+  --socket <path>      vorkd Unix socket path
+  --acl-file <path>    Load per-token/per-vault ACL rules from a VORCFG01
+                       (kind=acl) or plain-text file. Each line is:
+                         <bearer-token>:<vault-pattern>:<rw|r|ro>
+                       Supports hot reload on SIGHUP or file mtime change.
+  --token-file <path>  Legacy single-token file (default: system http.token)
+  --help, -h           Show this help and exit
+
+Environment:
+  VORK_ACL_FILE        ACL file path (legacy alias: KLIB_ACL_FILE)
+  VORK_HTTP_TOKEN      Legacy shared Bearer token (legacy alias: KLIB_HTTP_TOKEN)
+  VORK_SOCKET          Default vorkd socket path (legacy: KLIB_SOCKET)
+  VORK_TOKEN_FILE      Legacy token file path (legacy: KLIB_TOKEN_FILE)
+
+Precedence:
+  --acl-file takes precedence over VORK_ACL_FILE, which takes precedence over
+  VORK_HTTP_TOKEN/--token-file. In ACL mode VORK_HTTP_TOKEN is not required and
+  is ignored when both are configured; without an ACL file the legacy single
+  token mode is used unchanged (tokens must be at least 32 characters).
+)";
+}
+
 int main(int argc, char* argv[]) {
     const auto paths = vork::platform::default_paths();
     std::string host = "127.0.0.1";
     uint16_t port = 8085;
     std::string socket_path = paths.socket.string();
     std::string token_file = paths.token_file.string();
+    std::string acl_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
-        if (arg == "--host" && i + 1 < argc) {
+        if (arg == "--help" || arg == "-h") {
+            print_help();
+            return 0;
+        } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             int value = 0;
@@ -1457,19 +1652,57 @@ int main(int argc, char* argv[]) {
             socket_path = argv[++i];
         } else if (arg == "--token-file" && i + 1 < argc) {
             token_file = argv[++i];
+        } else if (arg == "--acl-file" && i + 1 < argc) {
+            acl_path = argv[++i];
+        } else if (arg == "--acl-file" || arg == "--token-file" ||
+                   arg == "--host" || arg == "--port" || arg == "--socket") {
+            std::cerr << "[vork-http] missing value for " << arg << "\n";
+            return 1;
+        } else {
+            std::cerr << "[vork-http] unknown option: " << arg << "\n";
+            print_help();
+            return 1;
         }
     }
 
-    std::string token = load_token(token_file);
-    if (token.size() < 32) {
-        std::cerr << "[vork-http] Fatal error: missing or too-short token (<32 chars). "
-                  << "Configure VORK_HTTP_TOKEN or " << token_file << "\n";
-        return 1;
+    if (acl_path.empty()) {
+        if (const char* env_acl = vork::platform::env_value("VORK_ACL_FILE", "KLIB_ACL_FILE")) {
+            acl_path = trim(env_acl);
+        }
+    }
+
+    std::string token;
+    std::shared_ptr<const vork::fs::TokenAcl> acl;
+    if (!acl_path.empty()) {
+        std::string error;
+        std::size_t skipped = 0;
+        auto loaded = vork::fs::TokenAcl::loadFile(acl_path, &error, &skipped);
+        if (!loaded) {
+            std::cerr << "[vork-http] Fatal error: could not load --acl-file "
+                      << acl_path << ": " << error << "\n";
+            return 1;
+        }
+        acl = std::make_shared<vork::fs::TokenAcl>(std::move(*loaded));
+        std::cout << "[vork-http] ACL active (" << acl_path << "): "
+                  << acl->entryCount() << " token rule(s)";
+        if (skipped != 0) std::cout << ", " << skipped << " ignored line(s)";
+        std::cout << "\n";
+    } else {
+        token = load_token(token_file);
+        if (token.size() < 32) {
+            std::cerr << "[vork-http] Fatal error: missing or too-short token (<32 chars). "
+                      << "Configure VORK_HTTP_TOKEN, " << token_file << ", or --acl-file/VORK_ACL_FILE\n";
+            return 1;
+        }
     }
 
     vork::platform::install_shutdown_handler(signal_handler);
     vork::platform::suppress_sigpipe();
+#if !defined(_WIN32) && defined(SIGHUP)
+    (void)std::signal(SIGHUP, reload_acl_signal_handler);
+#endif
 
-    HttpBridgeServer server(host, port, socket_path, std::move(token));
+    HttpBridgeServer server(host, port, socket_path, std::move(token),
+                            std::move(acl_path), std::move(acl));
     return server.run();
 }

@@ -1,6 +1,7 @@
 #include "runner.hpp"
 #include "test_temp.hpp"
 
+#include "vork/fs/acl.hpp"
 #include "vork/fs/config.hpp"
 
 #include <cstring>
@@ -158,6 +159,69 @@ VORK_TEST("config/load_text_auto_plain_and_sealed") {
     CHECK(!ConfigFile::loadTextAuto(tmp("bad.x"), loaded, &was_sealed));
 
     CHECK(!ConfigFile::loadTextAuto(tmp("missing.x"), loaded));
+}
+
+VORK_TEST("config/token_acl_parse_authorize_and_load") {
+    const std::string rw_tok(40, 'a');
+    const std::string ro_tok(40, 'b');
+    const std::string wild_tok(40, 'c');
+    const std::string text =
+        "# token rules\n"
+        + rw_tok + ":prod:rw\n"
+        + ro_tok + ":prod:ro\n"
+        + wild_tok + ":*:r\n"
+        + "not-a-token-rule\n";
+    std::size_t skipped = 0;
+    auto acl = TokenAcl::parseText(text, "unit", &skipped);
+    REQUIRE(acl.has_value());
+    CHECK(skipped == 1);
+    CHECK(acl->entryCount() == 3);
+
+    auto d = acl->authorize(rw_tok, "prod");
+    CHECK(d.token_valid);
+    CHECK(d.vault_allowed);
+    CHECK(d.can_write);
+    CHECK(!acl->authorize(rw_tok, "other").vault_allowed);
+
+    d = acl->authorize(ro_tok, "prod");
+    CHECK(d.token_valid);
+    CHECK(d.vault_allowed);
+    CHECK(!d.can_write);
+
+    d = acl->authorize(wild_tok, "any_vault");
+    CHECK(d.token_valid);
+    CHECK(d.vault_allowed);
+    CHECK(!d.can_write);
+
+    d = acl->authorize(std::string(40, 'z'), "prod");
+    CHECK(!d.token_valid);
+    CHECK(!d.vault_allowed);
+
+    TempDir tmp("token_acl");
+    ConfigDocument doc;
+    doc.kind = ConfigKind::Acl;
+    doc.text = rw_tok + ":prod:rw\n";
+    const auto acl_path = tmp("acl.x");
+    REQUIRE(ConfigFile::writeFile(acl_path, doc));
+    std::string error;
+    auto loaded = TokenAcl::loadFile(acl_path.string(), &error);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->authorize(rw_tok, "prod").can_write);
+
+    // A sealed document with the wrong kind is rejected.
+    ConfigDocument token_doc;
+    token_doc.kind = ConfigKind::Token;
+    token_doc.text = rw_tok + ":prod:rw\n";
+    const auto wrong_kind = tmp("wrong.x");
+    REQUIRE(ConfigFile::writeFile(wrong_kind, token_doc));
+    CHECK(!TokenAcl::loadFile(wrong_kind.string(), &error));
+
+    // Corrupted VORCFG01 fails closed.
+    std::vector<uint8_t> raw;
+    REQUIRE(ConfigFile::seal(doc, raw));
+    raw.back() ^= 0xFF;
+    writeText(tmp("bad.x"), std::string(reinterpret_cast<const char*>(raw.data()), raw.size()));
+    CHECK(!TokenAcl::loadFile(tmp("bad.x").string(), &error));
 }
 
 #if !defined(_WIN32)

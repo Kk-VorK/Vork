@@ -91,8 +91,7 @@ jobs:
             )
             if [ "${{ matrix.math }}" = "ON" ]; then
               cmake_args+=(
-                -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-                -DVCPKG_TARGET_TRIPLET=x64-windows
+                -DEigen3_DIR="$VCPKG_ROOT/installed/x64-windows/share/eigen3"
               )
             fi
           else

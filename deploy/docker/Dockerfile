@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-stage build for klibd, k-cli, klib-http and klib-redis.
+# Multi-stage build for vorkd, vork-cli, vork-http and vork-redis.
 # The runtime image is portable across linux/amd64 and linux/arm64 by keeping
 # native CPU tuning disabled.
 
@@ -29,9 +29,9 @@ COPY sdk ./sdk
 
 RUN cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DKLIB_ENABLE_NATIVE_OPT=OFF \
+      -DVORK_ENABLE_NATIVE_OPT=OFF \
  && cmake --build build \
-      --target klibd k-cli klib-http klib-redis \
+      --target vorkd vork-cli vork-http vork-redis \
       -j"$(nproc)"
 
 FROM debian:trixie-slim AS runtime
@@ -44,32 +44,36 @@ RUN apt-get update \
       curl \
       passwd \
  && rm -rf /var/lib/apt/lists/* \
- && groupadd --system --gid 10001 klib \
- && useradd --system --uid 10001 --gid klib \
-      --home-dir /var/lib/klibd --shell /usr/sbin/nologin klib \
- && mkdir -p /var/lib/klibd /run/klibd /etc/klibd \
- && chown -R 10001:10001 /var/lib/klibd /run/klibd /etc/klibd \
- && chmod 0750 /var/lib/klibd /run/klibd /etc/klibd
+ && groupadd --system --gid 10001 vork \
+ && useradd --system --uid 10001 --gid vork \
+      --home-dir /var/lib/vorkd --shell /usr/sbin/nologin vork \
+ && mkdir -p /var/lib/vorkd /run/vorkd /etc/vorkd \
+ && chown -R 10001:10001 /var/lib/vorkd /run/vorkd /etc/vorkd \
+ && chmod 0750 /var/lib/vorkd /run/vorkd /etc/vorkd
 
-COPY --from=build /src/build/klibd /src/build/k-cli /src/build/klib-http /src/build/klib-redis /usr/local/bin/
-COPY deploy/docker/klib-entrypoint.sh /usr/local/bin/klib-entrypoint
-COPY deploy/docker/klib-healthcheck.sh /usr/local/bin/klib-healthcheck
+COPY --from=build /src/build/vorkd /src/build/vork-cli /src/build/vork-http /src/build/vork-redis /usr/local/bin/
+COPY deploy/docker/vork-entrypoint.sh /usr/local/bin/vork-entrypoint
+COPY deploy/docker/vork-healthcheck.sh /usr/local/bin/vork-healthcheck
 
-RUN chmod 0755 /usr/local/bin/klib-entrypoint /usr/local/bin/klib-healthcheck
+# BusyBox aliases and the legacy k-cli name point at vork-cli.
+RUN chmod 0755 /usr/local/bin/vork-entrypoint /usr/local/bin/vork-healthcheck \
+ && for alias in k-get k-put k-del k-scan k-keys k-tables k-stats k-ping k-save k-config k-inspect k-overlay k-last k-cli; do \
+      ln -sf vork-cli "/usr/local/bin/$alias"; \
+    done
 
-LABEL org.opencontainers.image.title="klib" \
+LABEL org.opencontainers.image.title="vork" \
       org.opencontainers.image.version="2.8.0" \
-      org.opencontainers.image.description="klibd, klib-http, klib-redis and k-cli"
+      org.opencontainers.image.description="vorkd, vork-http, vork-redis and vork-cli"
 
-WORKDIR /var/lib/klibd
+WORKDIR /var/lib/vorkd
 USER 10001:10001
 
-VOLUME ["/var/lib/klibd", "/run/klibd"]
+VOLUME ["/var/lib/vorkd", "/run/vorkd"]
 EXPOSE 8085 6379
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD ["/usr/local/bin/klib-healthcheck"]
+  CMD ["/usr/local/bin/vork-healthcheck"]
 
-ENTRYPOINT ["/usr/local/bin/klib-entrypoint"]
-CMD ["klibd"]
+ENTRYPOINT ["/usr/local/bin/vork-entrypoint"]
+CMD ["vorkd"]

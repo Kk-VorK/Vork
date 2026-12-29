@@ -1,8 +1,8 @@
-# Lightweight single-node / edge Kubernetes (or k3s) deployment for klib.
+# Lightweight single-node / edge Kubernetes (or k3s) deployment for vork.
 #
-# Optional sealed configuration is mounted from the Secret `klib-config`
+# Optional sealed configuration is mounted from the Secret `vork-config`
 # (keys: acl.x, http.token.x, redis.token.x):
-#   kubectl create secret generic klib-config \
+#   kubectl create secret generic vork-config \
 #     --from-file=acl.x=acl.x \
 #     --from-file=http.token.x=http.token.x \
 #     --from-file=redis.token.x=redis.token.x
@@ -10,10 +10,10 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: klibd-data
+  name: vorkd-data
   labels:
-    app.kubernetes.io/name: klib
-    app.kubernetes.io/part-of: klib
+    app.kubernetes.io/name: vork
+    app.kubernetes.io/part-of: vork
 spec:
   accessModes:
     - ReadWriteOnce
@@ -24,14 +24,14 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: klibd
+  name: vorkd
   labels:
-    app.kubernetes.io/name: klib
-    app.kubernetes.io/part-of: klib
+    app.kubernetes.io/name: vork
+    app.kubernetes.io/part-of: vork
 spec:
   clusterIP: None
   selector:
-    app.kubernetes.io/name: klib
+    app.kubernetes.io/name: vork
   ports:
     - name: http
       port: 8085
@@ -43,21 +43,21 @@ spec:
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: klibd
+  name: vorkd
   labels:
-    app.kubernetes.io/name: klib
-    app.kubernetes.io/part-of: klib
+    app.kubernetes.io/name: vork
+    app.kubernetes.io/part-of: vork
 spec:
-  serviceName: klibd
+  serviceName: vorkd
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: klib
+      app.kubernetes.io/name: vork
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: klib
-        app.kubernetes.io/part-of: klib
+        app.kubernetes.io/name: vork
+        app.kubernetes.io/part-of: vork
     spec:
       securityContext:
         runAsNonRoot: true
@@ -69,33 +69,33 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: klibd-data
+            claimName: vorkd-data
         - name: run
           emptyDir: {}
         - name: config
           secret:
-            secretName: klib-config
+            secretName: vork-config
             optional: true
             defaultMode: 0440
       containers:
-        - name: klibd
-          image: klib:2.8.0
+        - name: vorkd
+          image: vork:2.8.0
           imagePullPolicy: IfNotPresent
-          command: ["klibd"]
+          command: ["vorkd"]
           env:
-            - name: KLIB_SOCKET
-              value: /run/klibd/vortex.sock
-            - name: KLIB_DATA_DIR
-              value: /var/lib/klibd
-            - name: KLIB_SAVE_INTERVAL
+            - name: VORK_SOCKET
+              value: /run/vorkd/vortex.sock
+            - name: VORK_DATA_DIR
+              value: /var/lib/vorkd
+            - name: VORK_SAVE_INTERVAL
               value: "15"
           volumeMounts:
             - name: data
-              mountPath: /var/lib/klibd
+              mountPath: /var/lib/vorkd
             - name: run
-              mountPath: /run/klibd
+              mountPath: /run/vorkd
             - name: config
-              mountPath: /etc/klibd
+              mountPath: /etc/vorkd
               readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
@@ -105,14 +105,14 @@ spec:
               add: ["IPC_LOCK"]
           livenessProbe:
             exec:
-              command: ["/usr/local/bin/k-cli", "ping"]
+              command: ["/usr/local/bin/vork-cli", "ping"]
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 3
             failureThreshold: 5
           readinessProbe:
             exec:
-              command: ["/usr/local/bin/k-cli", "ping"]
+              command: ["/usr/local/bin/vork-cli", "ping"]
             initialDelaySeconds: 2
             periodSeconds: 10
             timeoutSeconds: 3
@@ -124,25 +124,25 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
-        - name: klib-http
-          image: klib:2.8.0
+        - name: vork-http
+          image: vork:2.8.0
           imagePullPolicy: IfNotPresent
-          command: ["klib-http"]
+          command: ["vork-http"]
           env:
-            - name: KLIB_SOCKET
-              value: /run/klibd/vortex.sock
-            - name: KLIB_HTTP_HOST
+            - name: VORK_SOCKET
+              value: /run/vorkd/vortex.sock
+            - name: VORK_HTTP_HOST
               value: 0.0.0.0
-            - name: KLIB_HTTP_PORT
+            - name: VORK_HTTP_PORT
               value: "8085"
           ports:
             - name: http
               containerPort: 8085
           volumeMounts:
             - name: run
-              mountPath: /run/klibd
+              mountPath: /run/vorkd
             - name: config
-              mountPath: /etc/klibd
+              mountPath: /etc/vorkd
               readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
@@ -151,14 +151,14 @@ spec:
               drop: ["ALL"]
           livenessProbe:
             exec:
-              command: ["/usr/local/bin/klib-healthcheck"]
+              command: ["/usr/local/bin/vork-healthcheck"]
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 4
             failureThreshold: 5
           readinessProbe:
             exec:
-              command: ["/usr/local/bin/klib-healthcheck"]
+              command: ["/usr/local/bin/vork-healthcheck"]
             initialDelaySeconds: 2
             periodSeconds: 10
             timeoutSeconds: 4
@@ -170,27 +170,27 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
-        - name: klib-redis
-          image: klib:2.8.0
+        - name: vork-redis
+          image: vork:2.8.0
           imagePullPolicy: IfNotPresent
-          command: ["klib-redis"]
+          command: ["vork-redis"]
           env:
-            - name: KLIB_SOCKET
-              value: /run/klibd/vortex.sock
-            - name: KLIB_REDIS_HOST
+            - name: VORK_SOCKET
+              value: /run/vorkd/vortex.sock
+            - name: VORK_REDIS_HOST
               value: 0.0.0.0
-            - name: KLIB_REDIS_PORT
+            - name: VORK_REDIS_PORT
               value: "6379"
-            - name: KLIB_VAULT
+            - name: VORK_VAULT
               value: redis
           ports:
             - name: redis
               containerPort: 6379
           volumeMounts:
             - name: run
-              mountPath: /run/klibd
+              mountPath: /run/vorkd
             - name: config
-              mountPath: /etc/klibd
+              mountPath: /etc/vorkd
               readOnly: true
           securityContext:
             allowPrivilegeEscalation: false

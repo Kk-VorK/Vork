@@ -1,0 +1,18 @@
+[Unit]
+Description=vork-redis - RESP/Redis Bridge to vorkd (Layer 3)
+After=vorkd.service
+Requires=vorkd.service
+
+[Service]
+Type=simple
+User=kvrvkhvn
+Group=vork
+ExecStart=/usr/local/bin/vork-redis --host 127.0.0.1 --port 6379 --socket /run/vorkd/vortex.sock --vault redis
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

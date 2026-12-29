@@ -1,14 +1,14 @@
 #!/bin/sh
-# Native Docker healthcheck against klib-http /v1/health (authenticated).
+# Native Docker healthcheck against vork-http /v1/health (authenticated).
 set -eu
 
-url="${KLIB_HEALTHCHECK_URL:-http://127.0.0.1:${KLIB_HTTP_PORT:-8085}/v1/health}"
-token="${KLIB_HTTP_TOKEN:-}"
+url="${VORK_HEALTHCHECK_URL:-${KLIB_HEALTHCHECK_URL:-http://127.0.0.1:${VORK_HTTP_PORT:-${KLIB_HTTP_PORT:-8085}}/v1/health}}"
+token="${VORK_HTTP_TOKEN:-${KLIB_HTTP_TOKEN:-}}"
 
 read_token_file() {
   file="$1"
   if [ "${file##*.}" = "x" ]; then
-    content="$(k-cli config show "$file" 2>/dev/null || true)"
+    content="$(vork-cli config show "$file" 2>/dev/null || true)"
   else
     content="$(cat "$file" 2>/dev/null || true)"
   fi
@@ -17,6 +17,7 @@ read_token_file() {
     line="$(printf '%s' "$line" | tr -d '[:space:]')"
     case "$line" in
       ''|'#'*) continue ;;
+      VORK_HTTP_TOKEN=*) token="${line#VORK_HTTP_TOKEN=}" ;;
       KLIB_HTTP_TOKEN=*) token="${line#KLIB_HTTP_TOKEN=}" ;;
       *) token="$line" ;;
     esac
@@ -27,7 +28,7 @@ EOF
 }
 
 if [ -z "$token" ]; then
-  for candidate in /etc/klibd/http.token /etc/klibd/http.token.x; do
+  for candidate in /etc/vorkd/http.token /etc/vorkd/http.token.x; do
     [ -f "$candidate" ] || continue
     read_token_file "$candidate"
     [ -n "$token" ] && break
@@ -35,7 +36,7 @@ if [ -z "$token" ]; then
 fi
 
 if [ -z "$token" ]; then
-  echo "klib healthcheck: no HTTP token available" >&2
+  echo "vork healthcheck: no HTTP token available" >&2
   exit 1
 fi
 

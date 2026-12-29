@@ -51,6 +51,7 @@ find_package(pybind11 CONFIG REQUIRED)
 # Full header-only math layout. Explicit entries are supplemented by a
 # recursive scan so new math headers are registered automatically.
 set(VORK_MATH_HEADERS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/analysis.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/fields.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/space.hpp"

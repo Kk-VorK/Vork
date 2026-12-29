@@ -73,6 +73,7 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+            PYTHON_ROOT="$(python -c 'import sys; print(sys.prefix)')"
           else
             PYTHON_EXE="$(python3 -c 'import sys; print(sys.executable)')"
           fi
@@ -89,6 +90,8 @@ jobs:
             cmake_args+=(
               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
               -DVCPKG_TARGET_TRIPLET=x64-windows
+              -DPython3_ROOT_DIR="$PYTHON_ROOT"
+              -DPython3_FIND_STRATEGY=LOCATION
             )
           else
             cmake_args+=(

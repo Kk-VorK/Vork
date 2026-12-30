@@ -73,6 +73,11 @@ public:
         const ClusterKey& cluster_key,
         std::error_code* ec = nullptr) noexcept;
 
+    // Accepts a TCP connection without running the handshake. The caller owns
+    // the returned socket and is responsible for its timeouts/handshake.
+    [[nodiscard]] platform::SocketHandle acceptRaw(
+        std::error_code* ec = nullptr) noexcept;
+
     void close() noexcept;
 
 private:

@@ -1341,6 +1341,45 @@ private:
             return {200, "OK", "application/json", oss.str()};
         }
 
+        // GET /v1/cluster/status -> authenticated cluster membership view
+        if (method == "GET" && parts.size() == 3 && parts[0] == "v1" &&
+            parts[1] == "cluster" && parts[2] == "status") {
+            vork::cluster::ClusterStatusInfo info{};
+            if (!client.clusterStatus(info)) {
+                return {502, "Bad Gateway", "application/json",
+                        R"({"ok":false,"error":"cluster_status_failed"})"};
+            }
+            std::ostringstream oss;
+            oss << "{\"ok\":true,\"enabled\":"
+                << (info.enabled ? "true" : "false")
+                << ",\"node_id\":\"" << json_escape(info.node_id) << "\""
+                << ",\"bind_address\":\"" << json_escape(info.bind_address) << "\""
+                << ",\"advertise_address\":\"" << json_escape(info.advertise_address) << "\""
+                << ",\"heartbeat_ms\":" << info.heartbeat_ms
+                << ",\"suspect_timeout_ms\":" << info.suspect_timeout_ms
+                << ",\"dead_timeout_ms\":" << info.dead_timeout_ms
+                << ",\"alive_peers\":" << info.alive_peers
+                << ",\"suspect_peers\":" << info.suspect_peers
+                << ",\"dead_peers\":" << info.dead_peers
+                << ",\"queued_messages\":" << info.queued_messages
+                << ",\"dropped_messages\":" << info.dropped_messages
+                << ",\"applied_mutations\":" << info.applied_mutations
+                << ",\"ignored_mutations\":" << info.ignored_mutations
+                << ",\"peers\":[";
+            for (std::size_t i = 0; i < info.peers.size(); ++i) {
+                const auto& peer = info.peers[i];
+                if (i > 0) oss << ",";
+                oss << "{\"node_id\":\"" << json_escape(peer.node_id)
+                    << "\",\"address\":\"" << json_escape(peer.address)
+                    << "\",\"state\":\""
+                    << vork::cluster::peerStateName(peer.state)
+                    << "\",\"incarnation\":" << peer.incarnation
+                    << ",\"last_seen_ms_ago\":" << peer.last_seen_ms_ago << "}";
+            }
+            oss << "]}";
+            return {200, "OK", "application/json", oss.str()};
+        }
+
         // GET /v1/hardware -> live Moment snapshot from the Raspberry Pi 5
         if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "hardware") {
             vork::Moment snap = vork::Moment::capture("live_telemetry");

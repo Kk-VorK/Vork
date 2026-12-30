@@ -1,4 +1,6 @@
 #include "vork/core/platform.hpp"
+#include "vork/cluster/membership.hpp"
+#include "vork/cluster/replicator.hpp"
 #include "vork/db/overlay.hpp"
 #include "vork/db/vordb.hpp"
 #include "vork/db/wal.hpp"
@@ -366,6 +368,131 @@ public:
     }
 };
 
+class ClusterService {
+public:
+    ClusterService(cluster::ClusterConfig config, VaultManager& manager)
+        : config_(std::move(config)), manager_(manager) {}
+
+    ~ClusterService() { stop(); }
+
+    ClusterService(const ClusterService&) = delete;
+    ClusterService& operator=(const ClusterService&) = delete;
+
+    bool start(std::string* error) {
+        if (!config_.enabled) {
+            enabled_.store(false, std::memory_order_release);
+            return true;
+        }
+        auto node = std::make_unique<cluster::ClusterNode>(config_);
+        auto replicator = std::make_unique<cluster::Replicator>(
+            config_.node_id,
+            [this](const cluster::ReplicaMutation& mutation) { return applyRemote(mutation); },
+            [this]() -> std::vector<std::string> {
+                return node_ ? node_->alivePeerIds() : std::vector<std::string>{};
+            },
+            [this](std::string_view peer, std::span<const std::uint8_t> payload) {
+                return node_ && node_->sendToPeer(peer, payload);
+            });
+        node->setFrameHandler(
+            [this](std::string_view from_peer, std::span<const std::uint8_t> frame) {
+                if (replicator_) (void)replicator_->handleFrame(from_peer, frame);
+            });
+        node->setPeerAliveHandler([this](std::string_view peer_id) {
+            if (replicator_) replicator_->onPeerAlive(peer_id);
+        });
+        node_ = std::move(node);
+        replicator_ = std::move(replicator);
+        if (!node_->start(error)) {
+            replicator_.reset();
+            node_.reset();
+            return false;
+        }
+        enabled_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void stop() {
+        enabled_.store(false, std::memory_order_release);
+        if (node_) node_->stop();
+        replicator_.reset();
+        node_.reset();
+    }
+
+    [[nodiscard]] bool enabled() const noexcept {
+        return enabled_.load(std::memory_order_acquire);
+    }
+
+    void recordLocalPut(std::string_view vault, std::string_view table,
+                        std::string_view key, const VorCell& value) {
+        if (!enabled()) return;
+        if (replicator_) replicator_->recordLocalPut(vault, table, key, value);
+    }
+
+    void recordLocalErase(std::string_view vault, std::string_view table,
+                          std::string_view key) {
+        if (!enabled()) return;
+        if (replicator_) replicator_->recordLocalErase(vault, table, key);
+    }
+
+    [[nodiscard]] cluster::ClusterStatusInfo status() const {
+        cluster::ClusterStatusInfo info{};
+        if (!enabled() || !node_) return info;
+        info = node_->status();
+        if (replicator_) {
+            const auto stats = replicator_->stats();
+            info.applied_mutations = stats.applied;
+            info.ignored_mutations = stats.ignored;
+        }
+        return info;
+    }
+
+private:
+    bool applyRemote(const cluster::ReplicaMutation& mutation) {
+        auto vault = manager_.getOrCreate("", mutation.vault);
+        if (!vault) return false;
+        std::lock_guard guard(vault->op_mtx);
+        if (replicator_ &&
+            !replicator_->isCurrentVersion(mutation.vault, mutation.table,
+                                           mutation.key, mutation.version)) {
+            return false;
+        }
+        if (mutation.op == cluster::ReplicaOp::Put) {
+            const auto ts = static_cast<int64_t>(mutation.version.physical_ns);
+            const bool ok = vault->db.putWithTimestamp(
+                mutation.table, mutation.key, mutation.value, ts,
+                InputPort::IngestBinary);
+            if (!ok) return false;
+            vault->wal.recordPut(mutation.table, mutation.key, mutation.value);
+            vault->dirty.store(true, std::memory_order_release);
+            return true;
+        }
+        bool erased = false;
+        if (vault->isOverlay()) {
+            erased = vault->overlay->erase(mutation.table, mutation.key);
+            if (erased) {
+                VorCell ignored;
+                const bool tombstone =
+                    vault->db.lookup(mutation.table, mutation.key, ignored,
+                                     OutputPort::AuditExport) ==
+                    VorDB::LookupState::Tombstone;
+                if (tombstone) vault->wal.recordTombstoneKey(mutation.table, mutation.key);
+                else vault->wal.recordErase(mutation.table, mutation.key);
+            }
+        } else {
+            erased = vault->db.erase(mutation.table, mutation.key);
+            if (erased) vault->wal.recordErase(mutation.table, mutation.key);
+        }
+        if (erased) vault->dirty.store(true, std::memory_order_release);
+        return true;
+    }
+
+    cluster::ClusterConfig config_;
+    VaultManager& manager_;
+    std::unique_ptr<cluster::ClusterNode> node_;
+    std::unique_ptr<cluster::Replicator> replicator_;
+    std::atomic<bool> enabled_{false};
+};
+
 // Optional ACL by peer identity (PeerIdentity::subject).
 // POSIX: uid:<n> (historical numeric lines <n> are also accepted).
 // Windows: sid:S-1-5-... (numeric lines are rejected).
@@ -578,6 +705,7 @@ struct RequestContext {
     BufferReader& reader;
     BufferWriter& writer;
     std::shared_ptr<ManagedVault> vault;
+    ClusterService* cluster{nullptr};
 
     void reply(OpCode status, std::vector<uint8_t> payload = {}) const {
         sendResponse(fd, version, status, sequence_id, payload);
@@ -705,6 +833,9 @@ void handleKvPut(RequestContext& ctx) {
         if (ok) {
             ctx.vault->wal.recordPut(table, key, value);
             ctx.vault->dirty.store(true, std::memory_order_release);
+            if (ctx.cluster && !ctx.vault->isOverlay()) {
+                ctx.cluster->recordLocalPut(ctx.vault->view_name, table, key, value);
+            }
         }
     }
     ctx.reply(ok ? OpCode::OK : OpCode::ERR_INVALID);
@@ -743,6 +874,9 @@ void handleKvErase(RequestContext& ctx) {
                 ctx.vault->wal.recordErase(table, key);
             }
             ctx.vault->dirty.store(true, std::memory_order_release);
+            if (ctx.cluster && !ctx.vault->isOverlay()) {
+                ctx.cluster->recordLocalErase(ctx.vault->view_name, table, key);
+            }
         }
     }
     ctx.reply(ok ? OpCode::OK : OpCode::NOT_FOUND);
@@ -899,7 +1033,17 @@ void handlePurgeTtl(RequestContext& ctx) {
                 purged++;
             }
         } else {
-            purged = ctx.vault->db.purgeBefore(table, limit_ns);
+            auto rows = ctx.vault->db.scanRange(table, "", "", 0,
+                                                OutputPort::AuditExport);
+            for (const auto& row : rows) {
+                if (row.timestamp_ns >= limit_ns) continue;
+                if (!ctx.vault->db.erase(table, row.key)) continue;
+                ctx.vault->wal.recordErase(table, row.key);
+                if (ctx.cluster && !ctx.vault->isOverlay()) {
+                    ctx.cluster->recordLocalErase(ctx.vault->view_name, table, row.key);
+                }
+                purged++;
+            }
         }
         if (purged > 0) ctx.vault->dirty.store(true, std::memory_order_release);
     }
@@ -1060,6 +1204,35 @@ void handleOverlayStatus(RequestContext& ctx) {
     ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
 }
 
+void handleClusterStatus(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    const cluster::ClusterStatusInfo info =
+        ctx.cluster ? ctx.cluster->status() : cluster::ClusterStatusInfo{};
+    ctx.writer.writeU8(info.enabled ? 1 : 0);
+    ctx.writer.writeString(info.node_id);
+    ctx.writer.writeString(info.bind_address);
+    ctx.writer.writeString(info.advertise_address);
+    ctx.writer.writeU64(info.heartbeat_ms);
+    ctx.writer.writeU64(info.suspect_timeout_ms);
+    ctx.writer.writeU64(info.dead_timeout_ms);
+    ctx.writer.writeU32(static_cast<uint32_t>(info.peers.size()));
+    for (const auto& peer : info.peers) {
+        ctx.writer.writeString(peer.node_id);
+        ctx.writer.writeString(peer.address);
+        ctx.writer.writeU8(static_cast<uint8_t>(peer.state));
+        ctx.writer.writeU64(peer.incarnation);
+        ctx.writer.writeI64(peer.last_seen_ms_ago);
+    }
+    ctx.writer.writeU64(info.queued_messages);
+    ctx.writer.writeU64(info.dropped_messages);
+    ctx.writer.writeU64(info.applied_mutations);
+    ctx.writer.writeU64(info.ignored_mutations);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
 void handleClearVault(RequestContext& ctx) {
     if (ctx.route.mode() != RouteMode::Auto) {
         ctx.reply(OpCode::ERR_INVALID);
@@ -1132,10 +1305,12 @@ const DispatchMatrix kDispatchTable = []() {
 
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Write)] = &handleSaveNow;
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Delete)] = &handleClearVault;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Stats)] = &handleClusterStatus;
     return matrix;
 }();
 
-void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const VaultAcl& acl) {
+void handleClient(platform::SocketHandle client_fd, VaultManager& manager,
+                  const VaultAcl& acl, ClusterService& cluster) {
     (void)platform::set_socket_timeouts(client_fd, CLIENT_TIMEOUT, CLIENT_TIMEOUT);
 
     // 1. Obtain the client process's real credentials through the platform layer
@@ -1171,7 +1346,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager, const
         BufferReader reader(payload_in);
         BufferWriter writer;
         RequestContext ctx{client_fd, header.version, header.sequence_id, client_subject,
-                           acl, manager, header.route, reader, writer, nullptr};
+                           acl, manager, header.route, reader, writer, nullptr, &cluster};
         const auto fields = header.route.fields();
         kDispatchTable[routeIndex(fields.domain)][routeIndex(fields.verb)](ctx);
     }
@@ -1192,11 +1367,11 @@ private:
 
 public:
     [[nodiscard]] bool registerClient(platform::SocketHandle client_fd, VaultManager& manager,
-                                      const VaultAcl& acl) {
+                                      const VaultAcl& acl, ClusterService& cluster) {
         std::lock_guard lock(mtx_);
         if (entries_.size() >= MAX_ACTIVE_CLIENTS) return false;
-        entries_.push_back({client_fd, std::thread([this, client_fd, &manager, &acl] {
-            handleClient(client_fd, manager, acl);
+        entries_.push_back({client_fd, std::thread([this, client_fd, &manager, &acl, &cluster] {
+            handleClient(client_fd, manager, acl, cluster);
             std::lock_guard exit_lock(mtx_);
             auto it = std::find_if(entries_.begin(), entries_.end(),
                                    [client_fd](const Entry& e) { return e.fd == client_fd; });
@@ -1253,6 +1428,15 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             save_interval_sec = value;
+        }
+    }
+
+    cluster::ClusterConfig cluster_config;
+    {
+        std::string cluster_error;
+        if (!cluster::ClusterConfig::fromEnvironment(cluster_config, &cluster_error)) {
+            std::cerr << "[vorkd] invalid cluster configuration: " << cluster_error << "\n";
+            return 1;
         }
     }
 
@@ -1323,6 +1507,25 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    ClusterService cluster(cluster_config, manager);
+    {
+        std::string cluster_error;
+        if (!cluster.start(&cluster_error)) {
+            std::cerr << "[vorkd] failed to start cluster: " << cluster_error << "\n";
+            platform::close_socket(server_fd);
+            if (!named_pipe) {
+                std::error_code rm_ec;
+                fs_std::remove(socket_path, rm_ec);
+            }
+            return 1;
+        }
+    }
+    if (cluster.enabled()) {
+        std::cout << "[vorkd] Cluster enabled: node_id=" << cluster_config.node_id
+                  << " bind=" << cluster_config.bind_host << ":" << cluster_config.bind_port
+                  << " seeds=" << cluster_config.seeds.size() << "\n";
+    }
+
     ClientPool pool;
     std::cout << "[vorkd] Daemon active at " << socket_path
               << " | Vaults in " << data_dir
@@ -1350,7 +1553,7 @@ int main(int argc, char* argv[]) {
 
         auto client_fd = platform::accept_socket(server_fd);
         if (!client_fd) continue;
-        if (!pool.registerClient(*client_fd, manager, acl)) {
+        if (!pool.registerClient(*client_fd, manager, acl, cluster)) {
             sendResponse(*client_fd, PROTOCOL_VERSION, OpCode::ERR_INTERNAL, 0);
             platform::close_socket(*client_fd);
         }
@@ -1358,6 +1561,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\n[vorkd] Shutdown signal received. Closing clients and saving vaults...\n";
     pool.closeAll();
+    cluster.stop();
     if (autosave_thread.joinable()) autosave_thread.join();
     manager.saveDirty(false);
 

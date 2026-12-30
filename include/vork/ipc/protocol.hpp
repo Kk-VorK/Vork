@@ -57,6 +57,7 @@ enum class OpCode : uint8_t {
     UNMOUNT_OVERLAY = 0x33,
     MERGE_OVERLAY   = 0x34,
     OVERLAY_STATUS  = 0x35,
+    CLUSTER_STATUS  = 0x36,
 
     // Responses (Daemon -> Client)
     OK           = 0x80,
@@ -184,6 +185,7 @@ struct RouteCode {
             case OpCode::UNMOUNT_OVERLAY:  return RouteCode{encodeRoute(RouteDomain::Overlay, RouteVerb::Delete, RouteMode::Auto)};
             case OpCode::MERGE_OVERLAY:    return RouteCode{encodeRoute(RouteDomain::Overlay, RouteVerb::Merge, RouteMode::Auto)};
             case OpCode::OVERLAY_STATUS:   return RouteCode{encodeRoute(RouteDomain::Overlay, RouteVerb::Stats, RouteMode::Auto)};
+            case OpCode::CLUSTER_STATUS:   return RouteCode{encodeRoute(RouteDomain::Admin, RouteVerb::Stats, RouteMode::Auto)};
             case OpCode::OK:               return RouteCode{encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Auto)};
             case OpCode::NOT_FOUND:        return RouteCode{encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Int64)};
             case OpCode::ERR_INVALID:      return RouteCode{encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Double)};
@@ -217,6 +219,7 @@ struct RouteCode {
             case encodeRoute(RouteDomain::Overlay, RouteVerb::Delete, RouteMode::Auto):      return OpCode::UNMOUNT_OVERLAY;
             case encodeRoute(RouteDomain::Overlay, RouteVerb::Merge, RouteMode::Auto):       return OpCode::MERGE_OVERLAY;
             case encodeRoute(RouteDomain::Overlay, RouteVerb::Stats, RouteMode::Auto):       return OpCode::OVERLAY_STATUS;
+            case encodeRoute(RouteDomain::Admin, RouteVerb::Stats, RouteMode::Auto):         return OpCode::CLUSTER_STATUS;
             case encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Auto):       return OpCode::OK;
             case encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Int64):      return OpCode::NOT_FOUND;
             case encodeRoute(RouteDomain::Admin, RouteVerb::Control, RouteMode::Double):     return OpCode::ERR_INVALID;
@@ -250,6 +253,7 @@ inline constexpr RouteCode MountOverlay    = RouteCode::fromOpCode(OpCode::MOUNT
 inline constexpr RouteCode UnmountOverlay  = RouteCode::fromOpCode(OpCode::UNMOUNT_OVERLAY);
 inline constexpr RouteCode MergeOverlay    = RouteCode::fromOpCode(OpCode::MERGE_OVERLAY);
 inline constexpr RouteCode OverlayStatus   = RouteCode::fromOpCode(OpCode::OVERLAY_STATUS);
+inline constexpr RouteCode ClusterStatus   = RouteCode::fromOpCode(OpCode::CLUSTER_STATUS);
 inline constexpr RouteCode Ok              = RouteCode::fromOpCode(OpCode::OK);
 inline constexpr RouteCode NotFound        = RouteCode::fromOpCode(OpCode::NOT_FOUND);
 inline constexpr RouteCode ErrInvalid      = RouteCode::fromOpCode(OpCode::ERR_INVALID);
@@ -260,13 +264,14 @@ inline constexpr RouteCode ErrInternal     = RouteCode::fromOpCode(OpCode::ERR_I
 inline constexpr std::array<uint16_t, 256> makeLegacyRouteTable() noexcept {
     std::array<uint16_t, 256> table{};
     table.fill(INVALID_ROUTE);
-    const std::array<OpCode, 27> opcodes = {
+    const std::array<OpCode, 28> opcodes = {
         OpCode::PING, OpCode::PUT, OpCode::GET, OpCode::ERASE, OpCode::CONTAINS,
         OpCode::KEYS, OpCode::SIZE, OpCode::SCAN_PREFIX, OpCode::SCAN_RANGE,
         OpCode::LAST_N, OpCode::PURGE_TTL, OpCode::CREATE_TABLE, OpCode::DROP_TABLE,
         OpCode::HAS_TABLE, OpCode::TABLES, OpCode::CLEAR_VAULT, OpCode::SAVE_NOW,
         OpCode::TELEMETRY, OpCode::MOUNT_OVERLAY, OpCode::UNMOUNT_OVERLAY,
-        OpCode::MERGE_OVERLAY, OpCode::OVERLAY_STATUS, OpCode::OK, OpCode::NOT_FOUND,
+        OpCode::MERGE_OVERLAY, OpCode::OVERLAY_STATUS, OpCode::CLUSTER_STATUS,
+        OpCode::OK, OpCode::NOT_FOUND,
         OpCode::ERR_INVALID, OpCode::ERR_ACCESS, OpCode::ERR_INTERNAL};
     for (OpCode op : opcodes) {
         table[static_cast<uint8_t>(op)] = RouteCode::fromOpCode(op).raw;

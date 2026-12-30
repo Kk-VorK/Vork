@@ -1402,58 +1402,6 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 #endif
 }
 
-[[nodiscard]] inline std::optional<SocketHandle> connect_tcp(
-    std::string_view host,
-    std::uint16_t port,
-    std::error_code* ec = nullptr) noexcept {
-    ensure_socket_runtime();
-    const std::string host_str(host);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, host_str.c_str(), &addr.sin_addr) != 1) {
-        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
-        return std::nullopt;
-    }
-#if defined(_WIN32)
-    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == INVALID_SOCKET) {
-        detail::assign_error(ec, detail::error_wsa());
-        return std::nullopt;
-    }
-    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        const std::error_code err = detail::error_wsa();
-        (void)::closesocket(fd);
-        detail::assign_error(ec, err);
-        return std::nullopt;
-    }
-    return static_cast<SocketHandle>(fd);
-#else
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        detail::assign_error(ec, detail::error_errno(errno));
-        return std::nullopt;
-    }
-    if (!detail::configure_socket_common(fd)) {
-        const int saved = errno;
-        ::close(fd);
-        detail::assign_error(ec, detail::error_errno(saved));
-        return std::nullopt;
-    }
-    int rc = -1;
-    do {
-        rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-    } while (rc < 0 && errno == EINTR);
-    if (rc != 0) {
-        const int saved = errno;
-        ::close(fd);
-        detail::assign_error(ec, detail::error_errno(saved));
-        return std::nullopt;
-    }
-    return fd;
-#endif
-}
-
 [[nodiscard]] inline std::optional<SocketHandle> listen_tcp(
     std::string_view host,
     std::uint16_t port,

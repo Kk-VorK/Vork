@@ -84,6 +84,26 @@ void NodeListener::close() noexcept {
     }
 }
 
+platform::SocketHandle NodeListener::acceptRaw(std::error_code* ec) noexcept {
+    if (socket_ == platform::kInvalidSocket) {
+        if (ec) *ec = make_error_code(NetErrc::invalid_state);
+        return platform::kInvalidSocket;
+    }
+    std::error_code platform_ec;
+    auto accepted = platform::accept_socket(socket_, &platform_ec);
+    if (!accepted) {
+        if (ec) *ec = platform_ec;
+        return platform::kInvalidSocket;
+    }
+    const platform::SocketHandle fd = *accepted;
+    if (config_.tcp_nodelay && !platform::set_tcp_nodelay(fd, true)) {
+        platform::close_socket(fd);
+        if (ec) *ec = make_error_code(NetErrc::io_error);
+        return platform::kInvalidSocket;
+    }
+    return fd;
+}
+
 std::unique_ptr<SecureChannel> NodeListener::accept(
     const ClusterKey& cluster_key,
     std::error_code* ec) noexcept {

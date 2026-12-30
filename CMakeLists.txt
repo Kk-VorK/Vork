@@ -107,16 +107,25 @@ target_link_libraries(vork_net PUBLIC vork_headers Threads::Threads)
 target_compile_definitions(vork_net PUBLIC ${VORK_NET_CRYPTO_DEFINITIONS})
 
 # ==============================================================================
+# LAYER 1.6: Encrypted cluster membership and WAL replication (vork::cluster)
+# ==============================================================================
+add_library(vork_cluster STATIC
+    src/cluster/membership.cpp
+    src/cluster/replicator.cpp
+)
+target_link_libraries(vork_cluster PUBLIC vork_net Threads::Threads)
+
+# ==============================================================================
 # LAYER 2: Nuclear Membrane (IPC daemon and multicall CLI)
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vorkd.cpp")
     add_executable(vorkd src/vorkd.cpp)
-    target_link_libraries(vorkd PRIVATE vork_net Threads::Threads)
+    target_link_libraries(vorkd PRIVATE vork_net vork_cluster Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vork_cli.cpp")
     add_executable(vork-cli src/vork_cli.cpp)
-    target_link_libraries(vork-cli PRIVATE vork_net Threads::Threads)
+    target_link_libraries(vork-cli PRIVATE vork_net vork_cluster Threads::Threads)
 endif()
 
 # ==============================================================================
@@ -124,12 +133,12 @@ endif()
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/redis.cpp")
     add_executable(vork-redis src/redis.cpp)
-    target_link_libraries(vork-redis PRIVATE vork_net Threads::Threads)
+    target_link_libraries(vork-redis PRIVATE vork_net vork_cluster Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http.cpp")
     add_executable(vork-http src/http.cpp)
-    target_link_libraries(vork-http PRIVATE vork_net Threads::Threads)
+    target_link_libraries(vork-http PRIVATE vork_net vork_cluster Threads::Threads)
 endif()
 
 # ==============================================================================
@@ -141,7 +150,7 @@ pybind11_add_module(vork MODULE
     py/math.cpp
     py/sys.cpp
 )
-target_link_libraries(vork PRIVATE vork_net Threads::Threads)
+target_link_libraries(vork PRIVATE vork_net vork_cluster Threads::Threads)
 if(VORK_ENABLE_MATH)
     target_compile_definitions(vork PRIVATE VORK_ENABLE_MATH=1)
 endif()
@@ -204,8 +213,9 @@ add_executable(vork_tests
     tests/test_security.cpp
     tests/test_platform.cpp
     tests/test_net.cpp
+    tests/test_cluster.cpp
 )
-target_link_libraries(vork_tests PRIVATE vork_net Threads::Threads)
+target_link_libraries(vork_tests PRIVATE vork_net vork_cluster Threads::Threads)
 target_compile_definitions(vork_tests PRIVATE
     VORK_BIN_VORKD="$<TARGET_FILE:vorkd>"
     VORK_BIN_VORK_CLI="$<TARGET_FILE:vork-cli>"
@@ -225,6 +235,8 @@ add_test(NAME vork_http     COMMAND vork_tests http)
 add_test(NAME vork_security COMMAND vork_tests security)
 add_test(NAME vork_platform COMMAND vork_tests platform)
 add_test(NAME vork_net      COMMAND vork_tests net)
+add_test(NAME vork_cluster  COMMAND vork_tests cluster)
+set_tests_properties(vork_cluster PROPERTIES TIMEOUT 120)
 add_test(NAME vork_migrate
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vork_migrate.py

@@ -38,6 +38,7 @@ Usage:
   k-overlay status <view> [--sock PATH]
   k-overlay unmount <view> [--sock PATH]
   k-overlay merge <view> [target] [--sock PATH]
+  k-cluster status [--sock PATH]
   k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
   k-config show <file.x>
   k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
@@ -94,6 +95,9 @@ std::optional<RouteCode> resolveIpcRoute(std::string_view command,
         if (sub == "status") return routes::OverlayStatus;
         if (sub == "unmount") return routes::UnmountOverlay;
         if (sub == "merge") return routes::MergeOverlay;
+    }
+    if (command == "cluster") {
+        if (!positional.empty() && positional[0] == "status") return routes::ClusterStatus;
     }
     return std::nullopt;
 }
@@ -306,6 +310,8 @@ int main(int argc, char* argv[]) {
             } else {
                 std::cerr << "Unknown overlay subcommand: " << positional[0] << "\n";
             }
+        } else if (command == "cluster") {
+            std::cerr << "Usage: k-cluster status\n";
         } else {
             std::cerr << "Unknown command: " << command << "\n";
             printHelp();
@@ -478,6 +484,39 @@ int main(int argc, char* argv[]) {
             }
             std::cerr << "Error: overlay '" << positional[1] << "' is not mounted\n";
             return 1;
+        }
+
+        case routes::ClusterStatus.raw: {
+            vork::cluster::ClusterStatusInfo info;
+            if (!client.clusterStatus(info)) {
+                std::cerr << "Error: could not query cluster status from " << socket_path << "\n";
+                return 1;
+            }
+            if (!info.enabled) {
+                std::cout << "Cluster: disabled\n";
+                return 0;
+            }
+            std::cout << "Cluster: enabled\n"
+                      << "Node ID:           " << info.node_id << "\n"
+                      << "Bind:              " << info.bind_address << "\n"
+                      << "Advertise:         " << info.advertise_address << "\n"
+                      << "Heartbeat:         " << info.heartbeat_ms << " ms\n"
+                      << "Suspect timeout:   " << info.suspect_timeout_ms << " ms\n"
+                      << "Dead timeout:      " << info.dead_timeout_ms << " ms\n"
+                      << "Peers:             alive=" << info.alive_peers
+                      << " suspect=" << info.suspect_peers
+                      << " dead=" << info.dead_peers << "\n";
+            for (const auto& peer : info.peers) {
+                std::cout << "  " << peer.node_id << " " << peer.address << " "
+                          << vork::cluster::peerStateName(peer.state)
+                          << " incarnation=" << peer.incarnation
+                          << " last_seen_ms_ago=" << peer.last_seen_ms_ago << "\n";
+            }
+            std::cout << "Queued messages:   " << info.queued_messages << "\n"
+                      << "Dropped messages:  " << info.dropped_messages << "\n"
+                      << "Applied mutations: " << info.applied_mutations << "\n"
+                      << "Ignored mutations: " << info.ignored_mutations << "\n";
+            return 0;
         }
 
         case routes::MergeOverlay.raw: {

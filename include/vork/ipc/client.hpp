@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../cluster/types.hpp"
 #include "../db/vordb.hpp"
 #include "protocol.hpp"
 
@@ -249,6 +250,55 @@ public:
             return false;
         }
         out.mounted = (mounted == 1);
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // Cluster status (authenticated daemon query)
+    // ------------------------------------------------------------------------
+    [[nodiscard]] bool clusterStatus(vork::cluster::ClusterStatusInfo& out) {
+        BufferWriter w;
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        if (!transact(routes::ClusterStatus, {}, resp_op, resp) ||
+            resp_op != OpCode::OK) {
+            return false;
+        }
+        BufferReader r(resp);
+        uint8_t enabled = 0;
+        uint32_t peer_count = 0;
+        if (!r.readU8(enabled) || !r.readString(out.node_id) ||
+            !r.readString(out.bind_address) || !r.readString(out.advertise_address) ||
+            !r.readU64(out.heartbeat_ms) || !r.readU64(out.suspect_timeout_ms) ||
+            !r.readU64(out.dead_timeout_ms) || !r.readU32(peer_count)) {
+            return false;
+        }
+        out.enabled = (enabled != 0);
+        out.peers.clear();
+        out.peers.reserve(std::min<uint32_t>(peer_count, 4096));
+        for (uint32_t i = 0; i < peer_count; ++i) {
+            vork::cluster::ClusterPeerInfo p;
+            uint8_t state = 0;
+            if (!r.readString(p.node_id) || !r.readString(p.address) ||
+                !r.readU8(state) || state > 2 ||
+                !r.readU64(p.incarnation) || !r.readI64(p.last_seen_ms_ago)) {
+                return false;
+            }
+            p.state = static_cast<vork::cluster::PeerState>(state);
+            out.peers.push_back(std::move(p));
+        }
+        if (!r.readU64(out.queued_messages) || !r.readU64(out.dropped_messages) ||
+            !r.readU64(out.applied_mutations) || !r.readU64(out.ignored_mutations)) {
+            return false;
+        }
+        out.alive_peers = 0;
+        out.suspect_peers = 0;
+        out.dead_peers = 0;
+        for (const auto& p : out.peers) {
+            if (p.state == vork::cluster::PeerState::Alive) ++out.alive_peers;
+            else if (p.state == vork::cluster::PeerState::Suspect) ++out.suspect_peers;
+            else ++out.dead_peers;
+        }
         return true;
     }
 

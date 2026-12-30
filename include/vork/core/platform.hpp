@@ -159,8 +159,9 @@ inline constexpr bool kHasDumpExclusion = false;
 
 #if defined(_WIN32)
 using FileHandle = void*;
-inline constexpr FileHandle kInvalidFileHandle =
-    reinterpret_cast<FileHandle>(static_cast<std::intptr_t>(-1));
+// CreateFileW reports failure with INVALID_HANDLE_VALUE (converted to
+// std::nullopt by open_file), so nullptr is a valid constexpr sentinel.
+inline constexpr FileHandle kInvalidFileHandle = nullptr;
 #else
 using FileHandle = int;
 inline constexpr FileHandle kInvalidFileHandle = -1;
@@ -1103,12 +1104,23 @@ inline std::optional<std::filesystem::path> env_path(
 // Returns the first non-empty environment value, preferring the new VORK_*
 // variable and falling back to the legacy KLIB_* name.
 [[nodiscard]] inline const char* env_value(const char* primary, const char* legacy) noexcept {
-    if (primary) {
-        if (const char* v = std::getenv(primary); v && *v) return v;
-    }
-    if (legacy) {
-        if (const char* v = std::getenv(legacy); v && *v) return v;
-    }
+    auto lookup = [](const char* name) noexcept -> const char* {
+        if (!name) return nullptr;
+#if defined(_WIN32)
+        char* value = nullptr;
+        std::size_t length = 0;
+        if (_dupenv_s(&value, &length, name) != 0 || !value) return nullptr;
+        thread_local std::string buffer;
+        buffer.assign(value);
+        std::free(value);
+        return buffer.empty() ? nullptr : buffer.c_str();
+#else
+        const char* v = std::getenv(name);
+        return (v && *v) ? v : nullptr;
+#endif
+    };
+    if (const char* v = lookup(primary)) return v;
+    if (const char* v = lookup(legacy)) return v;
     return nullptr;
 }
 

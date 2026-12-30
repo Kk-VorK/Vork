@@ -380,17 +380,17 @@ std::optional<std::string> extract_json_value_raw(std::string_view json, std::st
     if (json[pos] == '[' || json[pos] == '{') {
         char open_ch = json[pos];
         char close_ch = (open_ch == '[') ? ']' : '}';
-        int depth = 0;
-        bool in_str = false;
+        int container_depth = 0;
+        bool container_in_str = false;
         for (size_t i = pos; i < json.size(); ++i) {
-            if (json[i] == '\\' && in_str) { ++i; continue; }
+            if (json[i] == '\\' && container_in_str) { ++i; continue; }
             if (json[i] == '"') {
-                in_str = !in_str;
-            } else if (!in_str) {
-                if (json[i] == open_ch) ++depth;
+                container_in_str = !container_in_str;
+            } else if (!container_in_str) {
+                if (json[i] == open_ch) ++container_depth;
                 else if (json[i] == close_ch) {
-                    --depth;
-                    if (depth == 0) {
+                    --container_depth;
+                    if (container_depth == 0) {
                         return std::string(json.substr(pos, i - pos + 1));
                     }
                 }
@@ -1292,8 +1292,8 @@ private:
             vault = it->second;
         } else if (auto hit = req.headers.find("x-vork-vault"); hit != req.headers.end() && !hit->second.empty()) {
             vault = hit->second;
-        } else if (auto hit = req.headers.find("x-klib-vault"); hit != req.headers.end() && !hit->second.empty()) {
-            vault = hit->second;
+        } else if (auto legacy_hit = req.headers.find("x-klib-vault"); legacy_hit != req.headers.end() && !legacy_hit->second.empty()) {
+            vault = legacy_hit->second;
         }
 
         if (!vork::ipc::isValidVaultName(vault)) {

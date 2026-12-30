@@ -85,16 +85,38 @@ if(WIN32)
 endif()
 
 # ==============================================================================
+# LAYER 1.5: Inter-node encrypted transport (vork::net)
+# ==============================================================================
+set(VORK_CRYPTO_BACKEND "BUILTIN" CACHE STRING "Crypto backend (BUILTIN)")
+set_property(CACHE VORK_CRYPTO_BACKEND PROPERTY STRINGS BUILTIN)
+
+if(VORK_CRYPTO_BACKEND STREQUAL "BUILTIN")
+    set(VORK_NET_CRYPTO_SOURCES src/net/crypto_primitives.cpp)
+    set(VORK_NET_CRYPTO_DEFINITIONS VORK_CRYPTO_BACKEND_BUILTIN=1)
+else()
+    message(FATAL_ERROR
+        "Unsupported VORK_CRYPTO_BACKEND='${VORK_CRYPTO_BACKEND}' (available: BUILTIN)")
+endif()
+
+add_library(vork_net STATIC
+    ${VORK_NET_CRYPTO_SOURCES}
+    src/net/secure_channel.cpp
+    src/net/node_transport.cpp
+)
+target_link_libraries(vork_net PUBLIC vork_headers Threads::Threads)
+target_compile_definitions(vork_net PUBLIC ${VORK_NET_CRYPTO_DEFINITIONS})
+
+# ==============================================================================
 # LAYER 2: Nuclear Membrane (IPC daemon and multicall CLI)
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vorkd.cpp")
     add_executable(vorkd src/vorkd.cpp)
-    target_link_libraries(vorkd PRIVATE vork_headers Threads::Threads)
+    target_link_libraries(vorkd PRIVATE vork_net Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vork_cli.cpp")
     add_executable(vork-cli src/vork_cli.cpp)
-    target_link_libraries(vork-cli PRIVATE vork_headers Threads::Threads)
+    target_link_libraries(vork-cli PRIVATE vork_net Threads::Threads)
 endif()
 
 # ==============================================================================
@@ -102,12 +124,12 @@ endif()
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/redis.cpp")
     add_executable(vork-redis src/redis.cpp)
-    target_link_libraries(vork-redis PRIVATE vork_headers Threads::Threads)
+    target_link_libraries(vork-redis PRIVATE vork_net Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http.cpp")
     add_executable(vork-http src/http.cpp)
-    target_link_libraries(vork-http PRIVATE vork_headers Threads::Threads)
+    target_link_libraries(vork-http PRIVATE vork_net Threads::Threads)
 endif()
 
 # ==============================================================================
@@ -119,7 +141,7 @@ pybind11_add_module(vork MODULE
     py/math.cpp
     py/sys.cpp
 )
-target_link_libraries(vork PRIVATE vork_headers Threads::Threads)
+target_link_libraries(vork PRIVATE vork_net Threads::Threads)
 if(VORK_ENABLE_MATH)
     target_compile_definitions(vork PRIVATE VORK_ENABLE_MATH=1)
 endif()
@@ -181,8 +203,9 @@ add_executable(vork_tests
     tests/test_overlay.cpp
     tests/test_security.cpp
     tests/test_platform.cpp
+    tests/test_net.cpp
 )
-target_link_libraries(vork_tests PRIVATE vork_headers Threads::Threads)
+target_link_libraries(vork_tests PRIVATE vork_net Threads::Threads)
 target_compile_definitions(vork_tests PRIVATE
     VORK_BIN_VORKD="$<TARGET_FILE:vorkd>"
     VORK_BIN_VORK_CLI="$<TARGET_FILE:vork-cli>"
@@ -201,6 +224,7 @@ add_test(NAME vork_overlay  COMMAND vork_tests overlay)
 add_test(NAME vork_http     COMMAND vork_tests http)
 add_test(NAME vork_security COMMAND vork_tests security)
 add_test(NAME vork_platform COMMAND vork_tests platform)
+add_test(NAME vork_net      COMMAND vork_tests net)
 add_test(NAME vork_migrate
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vork_migrate.py

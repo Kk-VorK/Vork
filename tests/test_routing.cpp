@@ -188,16 +188,11 @@ VORK_TEST("routing/kipc0002_wire_frames") {
     }
 }
 
-#ifndef _WIN32
-
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
+#include "vork/core/platform.hpp"
 #include "vork/ipc/client.hpp"
-
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -219,7 +214,7 @@ struct RoutingEnv {
     vork::tests::Process daemon;
 
     explicit RoutingEnv(const char* suffix)
-        : tmp(suffix), socket(tmp("vortex.sock")), data(tmp("data")) {}
+        : tmp(suffix), socket(vork::tests::ipcEndpoint(tmp)), data(tmp("data")) {}
 
     vork::tests::Process startDaemon(const std::vector<std::string>& extra = {}) {
         std::vector<std::string> args{VORK_BIN_VORKD,
@@ -233,45 +228,23 @@ struct RoutingEnv {
     }
 };
 
-int connectUnix(const std::filesystem::path& path) {
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    timeval tv{3, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    const std::string s = path.string();
-    if (s.size() >= sizeof(addr.sun_path)) {
-        ::close(fd);
-        return -1;
-    }
-    std::strncpy(addr.sun_path, s.c_str(), sizeof(addr.sun_path) - 1);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
+vork::platform::SocketHandle connectIpc(const std::filesystem::path& path) {
+    std::error_code ec;
+    auto handle = vork::platform::connect_unix(path, &ec);
+    if (!handle) return vork::platform::kInvalidSocket;
+    (void)vork::platform::set_socket_timeouts(
+        *handle, std::chrono::milliseconds(3000), std::chrono::milliseconds(3000));
+    return *handle;
 }
 
-bool sendAllFd(int fd, const uint8_t* data, std::size_t len) {
-    std::size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
-        sent += static_cast<std::size_t>(n);
-    }
-    return true;
+bool sendAllFd(vork::platform::SocketHandle fd, const uint8_t* data, std::size_t len) {
+    return vork::platform::send_all(
+        fd, std::span<const uint8_t>(data, len));
 }
 
-bool recvAllFd(int fd, uint8_t* data, std::size_t len) {
-    std::size_t got = 0;
-    while (got < len) {
-        const ssize_t n = ::recv(fd, data + got, len - got, 0);
-        if (n <= 0) return false;
-        got += static_cast<std::size_t>(n);
-    }
-    return true;
+bool recvAllFd(vork::platform::SocketHandle fd, uint8_t* data, std::size_t len) {
+    return vork::platform::recv_all(
+        fd, std::span<uint8_t>(data, len));
 }
 
 struct RawReply {
@@ -280,7 +253,7 @@ struct RawReply {
     std::vector<uint8_t> payload;
 };
 
-RawReply rawTransact(int fd, const std::array<uint8_t, HEADER_SIZE>& frame_header,
+RawReply rawTransact(vork::platform::SocketHandle fd, const std::array<uint8_t, HEADER_SIZE>& frame_header,
                      const std::vector<uint8_t>& payload) {
     RawReply reply;
     if (!sendAllFd(fd, frame_header.data(), frame_header.size())) return reply;
@@ -297,7 +270,7 @@ RawReply rawTransact(int fd, const std::array<uint8_t, HEADER_SIZE>& frame_heade
     return reply;
 }
 
-RawReply rawTransact(int fd, const KIPCHeader& header, const std::vector<uint8_t>& payload = {}) {
+RawReply rawTransact(vork::platform::SocketHandle fd, const KIPCHeader& header, const std::vector<uint8_t>& payload = {}) {
     return rawTransact(fd, header.serialize(), payload);
 }
 
@@ -318,8 +291,8 @@ VORK_TEST("routing/kipc0002_daemon_and_legacy_compat") {
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
-    const int fd = connectUnix(env.socket);
-    REQUIRE(fd >= 0);
+    const auto fd = connectIpc(env.socket);
+    REQUIRE(fd != platform::kInvalidSocket);
 
     // KIPC0002 PING
     auto reply = rawTransact(fd, KIPCHeader::forRoute(routes::Ping, 0, 11));
@@ -392,7 +365,7 @@ VORK_TEST("routing/kipc0002_daemon_and_legacy_compat") {
     CHECK(reply.header.route == routes::ErrInvalid);
     CHECK(reply.header.sequence_id == 55);
 
-    ::close(fd);
+    platform::close_socket(fd);
     env.daemon.stop();
 }
 
@@ -480,12 +453,12 @@ VORK_TEST("routing/bitmask_acl_write_enforcement") {
     }
     env.daemon.stop();
 
-    const std::string uid = std::to_string(::getuid());
+    const std::string subject = platform::current_process_identity().subject;
     const auto acl_path = env.tmp("acl.txt");
     {
         std::ofstream acl(acl_path);
         REQUIRE(acl.is_open());
-        acl << uid << " = acl_ro:ro, acl_rw:rw\n";
+        acl << subject << " = acl_ro:ro, acl_rw:rw\n";
     }
     env.daemon = env.startDaemon({"--acl-file", acl_path.string()});
     REQUIRE(env.daemon.pid > 0);
@@ -521,5 +494,3 @@ VORK_TEST("routing/bitmask_acl_write_enforcement") {
 
     env.daemon.stop();
 }
-
-#endif // !_WIN32

@@ -19,8 +19,32 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
+
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _create_file_w = _kernel32.CreateFileW
+    _create_file_w.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _create_file_w.restype = wintypes.HANDLE
+    _close_handle = _kernel32.CloseHandle
+    _close_handle.argtypes = [wintypes.HANDLE]
+    _close_handle.restype = wintypes.BOOL
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -47,14 +71,41 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def wait_for_socket(path: Path, timeout: float = 5.0) -> None:
+def _is_named_pipe(path: str) -> bool:
+    normalized = path.replace("/", "\\").lower()
+    return normalized.startswith("\\\\.\\pipe\\")
+
+
+def _windows_pipe_connectable(path: str) -> bool:
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    handle = _create_file_w(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if not handle or handle in (-1, _INVALID_HANDLE_VALUE):
+        return False
+    _close_handle(handle)
+    return True
+
+
+def wait_for_socket(path: str, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if path.exists():
+        if IS_WINDOWS and _is_named_pipe(path):
+            if _windows_pipe_connectable(path):
+                return
+        elif path and Path(path).exists() and hasattr(socket, "AF_UNIX"):
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                     sock.settimeout(0.5)
-                    sock.connect(str(path))
+                    sock.connect(path)
                     return
             except OSError:
                 pass
@@ -79,7 +130,12 @@ class VorkServices:
     def __init__(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="vork_migrate_test_")
         self.tmp = Path(self._tmp.name)
-        self.socket_path = self.tmp / "vortex.sock"
+        if IS_WINDOWS:
+            self.socket_path = (
+                f"\\\\.\\pipe\\vork-migrate-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            )
+        else:
+            self.socket_path = str(self.tmp / "vortex.sock")
         self.data_dir = self.tmp / "data"
         self.token = "vork_migrate_integration_token_0123456789abcdef"
         self.port = free_port()
@@ -87,17 +143,39 @@ class VorkServices:
         self._daemon: subprocess.Popen[bytes] | None = None
         self._http: subprocess.Popen[bytes] | None = None
 
+    @staticmethod
+    def _clean_env() -> dict[str, str]:
+        env = os.environ.copy()
+        if not IS_WINDOWS:
+            env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+        for key in (
+            "VORK_HTTP_TOKEN",
+            "KLIB_HTTP_TOKEN",
+            "VORK_SOCKET",
+            "KLIB_SOCKET",
+            "VORK_ACL_FILE",
+            "KLIB_ACL_FILE",
+            "VORK_VAULT",
+            "KLIB_VAULT",
+            "VORK_DATA_DIR",
+            "KLIB_DATA_DIR",
+        ):
+            env.pop(key, None)
+        return env
+
     def __enter__(self) -> "VorkServices":
+        env = self._clean_env()
         self._daemon = subprocess.Popen(
             [
                 VORKD_BIN,
                 "--socket",
-                str(self.socket_path),
+                self.socket_path,
                 "--data-dir",
                 str(self.data_dir),
                 "--save-interval",
                 "1",
             ],
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -105,10 +183,6 @@ class VorkServices:
 
         token_file = self.tmp / "http.token"
         token_file.write_text(self.token + "\n", encoding="utf-8")
-        env = os.environ.copy()
-        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
-        env.pop("VORK_HTTP_TOKEN", None)
-        env.pop("VORK_SOCKET", None)
         self._http = subprocess.Popen(
             [
                 VORK_HTTP_BIN,
@@ -117,7 +191,7 @@ class VorkServices:
                 "--port",
                 str(self.port),
                 "--socket",
-                str(self.socket_path),
+                self.socket_path,
                 "--token-file",
                 str(token_file),
             ],

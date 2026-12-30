@@ -13,9 +13,7 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
 #include "test_process.hpp"
-#endif
 
 #ifndef VORK_BIN_VORK_CLI
 #define VORK_BIN_VORK_CLI "vork-cli"
@@ -248,7 +246,6 @@ VORK_TEST("inspector/wal_frames_truncation_and_empty") {
     CHECK(wal.trailing_status == "checksum_mismatch");
 }
 
-#if !defined(_WIN32)
 VORK_TEST("inspector/cli_json_exit_codes_and_busybox") {
     TempDir tmp("inspect_cli");
     VorDB db;
@@ -308,13 +305,12 @@ VORK_TEST("inspector/cli_json_exit_codes_and_busybox") {
     res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "inspect", garbage.string()});
     CHECK(res.code == 1);
 
-    const auto symlink = tmp("k-inspect");
-    std::filesystem::create_symlink(std::filesystem::path(VORK_BIN_VORK_CLI), symlink);
-    res = vork::tests::Process::run({symlink.string(), vault_path.string(), "--json"});
+    const auto alias = vork::tests::makeCommandAlias(VORK_BIN_VORK_CLI, tmp("k-inspect"));
+    REQUIRE(std::filesystem::exists(alias));
+    res = vork::tests::Process::run({alias.string(), vault_path.string(), "--json"});
     CHECK(res.code == 0);
     CHECK(res.text.find("\"kind\": \"vault\"") != std::string::npos);
 }
-#endif
 
 VORK_TEST("inspector/vordb003_tombstones_and_overlay_wal_ops") {
     VorDB db;

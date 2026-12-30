@@ -10,9 +10,7 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
 #include "test_process.hpp"
-#endif
 
 #ifndef VORK_BIN_VORK_CLI
 #define VORK_BIN_VORK_CLI "vork-cli"
@@ -224,7 +222,6 @@ VORK_TEST("config/token_acl_parse_authorize_and_load") {
     CHECK(!TokenAcl::loadFile(tmp("bad.x").string(), &error));
 }
 
-#if !defined(_WIN32)
 VORK_TEST("config/cli_compile_show_and_busybox") {
     TempDir tmp("config_cli");
     const std::string text = "# acl\n1000 = prod:rw\n";
@@ -256,13 +253,12 @@ VORK_TEST("config/cli_compile_show_and_busybox") {
     CHECK(doc.kind == ConfigKind::Acl);
     CHECK(doc.text == text);
 
-    const auto symlink = tmp("k-config");
-    std::filesystem::create_symlink(std::filesystem::path(VORK_BIN_VORK_CLI), symlink);
-    res = vork::tests::Process::run({symlink.string(), "show", explicit_out.string()});
+    const auto alias = vork::tests::makeCommandAlias(VORK_BIN_VORK_CLI, tmp("k-config"));
+    REQUIRE(std::filesystem::exists(alias));
+    res = vork::tests::Process::run({alias.string(), "show", explicit_out.string()});
     CHECK(res.code == 0);
     CHECK(res.text == text);
 
     res = vork::tests::Process::run({VORK_BIN_VORK_CLI, "config", "show", tmp("missing.x").string()});
     CHECK(res.code == 1);
 }
-#endif

@@ -1,17 +1,11 @@
-#ifndef _WIN32
-
 #include "runner.hpp"
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
+#include "vork/core/platform.hpp"
 #include "vork/fs/config.hpp"
 #include "vork/ipc/client.hpp"
 #include "vork/ipc/protocol.hpp"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -49,7 +43,7 @@ struct SecurityEnv {
     Process daemon;
 
     explicit SecurityEnv(const char* suffix)
-        : tmp(suffix), socket(tmp("vortex.sock")), data(tmp("data")) {}
+        : tmp(suffix), socket(vork::tests::ipcEndpoint(tmp)), data(tmp("data")) {}
 
     Process startDaemon(const std::vector<std::string>& extra = {}) {
         std::vector<std::string> args{VORK_BIN_VORKD,
@@ -75,21 +69,12 @@ HttpResponse httpRequest(uint16_t port,
                          const std::vector<std::string>& extra_headers = {},
                          std::string_view body = {}) {
     HttpResponse res;
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return res;
-
-    timeval tv{3, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return res;
-    }
+    std::error_code ec;
+    auto handle = platform::connect_tcp("127.0.0.1", port, &ec);
+    if (!handle) return res;
+    const platform::SocketHandle fd = *handle;
+    (void)platform::set_socket_timeouts(fd, std::chrono::milliseconds(3000),
+                                        std::chrono::milliseconds(3000));
 
     std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n"
                       + "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
@@ -102,21 +87,22 @@ HttpResponse httpRequest(uint16_t port,
     req += "\r\n";
     req.append(body);
 
-    std::size_t sent = 0;
-    while (sent < req.size()) {
-        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) { ::close(fd); return res; }
-        sent += static_cast<std::size_t>(n);
+    const auto send_span = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(req.data()), req.size());
+    if (!platform::send_all(fd, send_span)) {
+        platform::close_socket(fd);
+        return res;
     }
 
     std::string raw;
     char buf[4096];
     for (;;) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) raw.append(buf, static_cast<std::size_t>(n));
-        else if (n == 0 || (n < 0 && errno != EINTR)) break;
+        auto n = platform::recv_some(
+            fd, std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(buf), sizeof(buf)));
+        if (!n || *n == 0) break;
+        raw.append(buf, *n);
     }
-    ::close(fd);
+    platform::close_socket(fd);
 
     const std::size_t start = raw.find("HTTP/1.1 ");
     if (start != std::string::npos) res.status = std::atoi(raw.c_str() + start + 9);
@@ -130,73 +116,78 @@ HttpResponse httpRequest(uint16_t port,
 
 // Generic TCP client for RESP2 and raw IPC frames
 struct RawSocket {
-    int fd{-1};
+    platform::SocketHandle fd{platform::kInvalidSocket};
 
     RawSocket() = default;
-    ~RawSocket() { if (fd >= 0) ::close(fd); }
+    ~RawSocket() { close(); }
     RawSocket(const RawSocket&) = delete;
     RawSocket& operator=(const RawSocket&) = delete;
-    RawSocket(RawSocket&& other) noexcept : fd(other.fd) { other.fd = -1; }
+    RawSocket(RawSocket&& other) noexcept : fd(other.fd) { other.fd = platform::kInvalidSocket; }
     RawSocket& operator=(RawSocket&& other) noexcept {
         if (this != &other) {
-            if (fd >= 0) ::close(fd);
+            close();
             fd = other.fd;
-            other.fd = -1;
+            other.fd = platform::kInvalidSocket;
         }
         return *this;
     }
 
+    void close() {
+        if (fd != platform::kInvalidSocket) {
+            platform::close_socket(fd);
+            fd = platform::kInvalidSocket;
+        }
+    }
+
     bool connectTcp(uint16_t port) {
-        fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return false;
-        timeval tv{3, 0};
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        return ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+        close();
+        std::error_code ec;
+        auto handle = platform::connect_tcp("127.0.0.1", port, &ec);
+        if (!handle) return false;
+        fd = *handle;
+        (void)platform::set_socket_timeouts(fd, std::chrono::milliseconds(3000),
+                                            std::chrono::milliseconds(3000));
+        return true;
     }
 
     bool connectIpc(const std::filesystem::path& path) {
-        fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return false;
-        timeval tv{3, 0};
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        const std::string s = path.string();
-        if (s.size() >= sizeof(addr.sun_path)) return false;
-        std::strncpy(addr.sun_path, s.c_str(), sizeof(addr.sun_path) - 1);
-        return ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+        close();
+        std::error_code ec;
+        auto handle = platform::connect_unix(path, &ec);
+        if (!handle) return false;
+        fd = *handle;
+        (void)platform::set_socket_timeouts(fd, std::chrono::milliseconds(3000),
+                                            std::chrono::milliseconds(3000));
+        return true;
     }
 
     bool send(std::string_view data) const {
-        std::size_t total = 0;
-        while (total < data.size()) {
-            const ssize_t n = ::send(fd, data.data() + total, data.size() - total, MSG_NOSIGNAL);
-            if (n <= 0) return false;
-            total += static_cast<std::size_t>(n);
-        }
-        return true;
+        if (fd == platform::kInvalidSocket) return false;
+        return platform::send_all(
+            fd, std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
     }
 
     std::string receive(std::size_t max_bytes = 64 * 1024) const {
         std::string out;
         char buf[4096];
-        while (out.size() < max_bytes) {
-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            out.append(buf, static_cast<std::size_t>(n));
-            if (out.front() == '+' || out.front() == '-' || out.front() == ':') {
+        while (out.size() < max_bytes && fd != platform::kInvalidSocket) {
+            auto n = platform::recv_some(
+                fd, std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(buf), sizeof(buf)));
+            if (!n || *n == 0) break;
+            out.append(buf, *n);
+            if (out.empty()) continue;
+            const char first = out.front();
+            if (first == '+' || first == '-' || first == ':') {
                 if (out.find("\r\n") != std::string::npos) break;
-            } else if (out.front() == '$') {
+            } else if (first == '$') {
                 const auto eol = out.find("\r\n");
                 if (eol != std::string::npos) {
                     const long long len = std::strtoll(out.c_str() + 1, nullptr, 10);
-                    if (len < 0 || out.size() >= eol + 2 + static_cast<std::size_t>(len) + 2) break;
+                    if (len < 0 ||
+                        out.size() >= eol + 2 + static_cast<std::size_t>(len) + 2) {
+                        break;
+                    }
                 }
             }
         }
@@ -204,21 +195,23 @@ struct RawSocket {
     }
 
     std::string receiveIpcFrame() const {
-        std::string out(HEADER_SIZE, '\0');
-        std::size_t read = 0;
-        while (read < HEADER_SIZE) {
-            const ssize_t n = ::recv(fd, out.data() + read, HEADER_SIZE - read, 0);
-            if (n <= 0) return {};
-            read += static_cast<std::size_t>(n);
+        std::array<uint8_t, HEADER_SIZE> header{};
+        if (fd == platform::kInvalidSocket ||
+            !platform::recv_all(fd, std::span<uint8_t>(header.data(), header.size()))) {
+            return {};
         }
         uint32_t len = 0;
-        std::memcpy(&len, out.data() + 8, sizeof(len));
-        while (out.size() < HEADER_SIZE + len) {
-            char buf[4096];
-            const std::size_t remaining = HEADER_SIZE + len - out.size();
-            const ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), remaining), 0);
-            if (n <= 0) break;
-            out.append(buf, static_cast<std::size_t>(n));
+        std::memcpy(&len, header.data() + 8, sizeof(len));
+        std::string out(reinterpret_cast<const char*>(header.data()), header.size());
+        if (len > 0) {
+            const std::size_t capped = std::min<std::size_t>(len, 32u * 1024u * 1024u);
+            std::string payload(capped, '\0');
+            if (!platform::recv_all(
+                    fd, std::span<uint8_t>(
+                            reinterpret_cast<uint8_t*>(payload.data()), payload.size()))) {
+                return {};
+            }
+            out.append(payload);
         }
         return out;
     }
@@ -272,11 +265,11 @@ VORK_TEST("security/acl_uid_rw_ro_and_clean_names") {
     CHECK(std::filesystem::exists(env.data / "permitted.w"));
     CHECK(std::filesystem::exists(env.data / "readonly.w"));
 
-    const std::string uid = std::to_string(::getuid());
+    const std::string subject = platform::current_process_identity().subject;
     {
         std::ofstream acl(env.tmp("acl.txt"));
         acl << "# test rules\n"
-            << uid << " = permitted:rw, readonly:ro\n";
+            << subject << " = permitted:rw, readonly:ro\n";
     }
     env.daemon = env.startDaemon({"--acl-file", env.tmp("acl.txt").string()});
     REQUIRE(env.daemon.pid > 0);
@@ -330,10 +323,10 @@ VORK_TEST("security/sealed_acl_and_token_files") {
     }
     env.daemon.stop();
 
-    const std::string uid = std::to_string(::getuid());
+    const std::string subject = platform::current_process_identity().subject;
     fs::ConfigDocument acl_doc;
     acl_doc.kind = fs::ConfigKind::Acl;
-    acl_doc.text = "# sealed ACL\n" + uid + " = permitted:rw, readonly:ro\n";
+    acl_doc.text = "# sealed ACL\n" + subject + " = permitted:rw, readonly:ro\n";
     const auto acl_file = env.tmp("acl.x");
     REQUIRE(fs::ConfigFile::writeFile(acl_file, acl_doc));
 
@@ -653,8 +646,13 @@ VORK_TEST("security/http_acl_file_per_vault_modes_and_reload") {
     fs::ConfigDocument after_sighup;
     after_sighup.kind = fs::ConfigKind::Acl;
     after_sighup.text = rw_tok + ":alpha:rw\n";
+#if !defined(_WIN32)
     REQUIRE(fs::ConfigFile::writeFile(acl_file, after_sighup));
     ::kill(http.pid, SIGHUP);
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    REQUIRE(fs::ConfigFile::writeFile(acl_file, after_sighup));
+#endif
     bool revoked = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -869,7 +867,7 @@ VORK_TEST("security/ipc_validation_and_shutdown_with_clients") {
         idle.push_back(std::move(s));
     }
     CHECK(env.daemon.stop(3000));
-    CHECK(!std::filesystem::exists(env.socket));
+    if (!platform::is_named_pipe_path(env.socket)) {
+        CHECK(!std::filesystem::exists(env.socket));
+    }
 }
-
-#endif // !_WIN32

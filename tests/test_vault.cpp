@@ -25,9 +25,11 @@ VORK_TEST("vault/atomic_save_and_permissions") {
     CHECK(std::filesystem::exists(path_k));
     CHECK(!std::filesystem::exists(path + ".k.tmp")); // atomic rename completed
 
+#if !defined(_WIN32)
     const auto permissions = std::filesystem::status(path_k).permissions();
     CHECK(permissions == (std::filesystem::perms::owner_read |
                           std::filesystem::perms::owner_write)); // 0600
+#endif
 
     VorDB loaded;
     REQUIRE(fs::KFileVault::loadDB(loaded, path));

@@ -1269,8 +1269,9 @@ int main(int argc, char* argv[]) {
     platform::suppress_sigpipe();
 
     fs_std::path sock_path(socket_path);
+    const bool named_pipe = platform::is_named_pipe_path(sock_path);
     std::error_code fs_ec;
-    if (sock_path.has_parent_path()) {
+    if (!named_pipe && sock_path.has_parent_path()) {
         fs_std::create_directories(sock_path.parent_path(), fs_ec);
     }
 
@@ -1278,7 +1279,7 @@ int main(int argc, char* argv[]) {
     std::error_code sock_ec;
     auto server = platform::listen_unix(socket_path, 0660, 64, &sock_ec);
     if (!server) {
-        std::cerr << "[vorkd] Could not open Unix Domain Socket at " << socket_path
+        std::cerr << "[vorkd] Could not open IPC endpoint at " << socket_path
                   << ": " << sock_ec.message() << "\n";
         return 1;
     }
@@ -1306,15 +1307,19 @@ int main(int argc, char* argv[]) {
         } else {
             std::cerr << "[vorkd] invalid --overlay specification: " << spec << "\n";
             platform::close_socket(server_fd);
-            std::error_code rm_ec;
-            fs_std::remove(socket_path, rm_ec);
+            if (!named_pipe) {
+                std::error_code rm_ec;
+                fs_std::remove(socket_path, rm_ec);
+            }
             return 1;
         }
         if (!manager.mountOverlay(view, upper, base)) {
             std::cerr << "[vorkd] failed to mount overlay: " << spec << "\n";
             platform::close_socket(server_fd);
-            std::error_code rm_ec;
-            fs_std::remove(socket_path, rm_ec);
+            if (!named_pipe) {
+                std::error_code rm_ec;
+                fs_std::remove(socket_path, rm_ec);
+            }
             return 1;
         }
     }
@@ -1357,8 +1362,10 @@ int main(int argc, char* argv[]) {
     manager.saveDirty(false);
 
     platform::close_socket(server_fd);
-    std::error_code rm_ec;
-    fs_std::remove(socket_path, rm_ec);
+    if (!named_pipe) {
+        std::error_code rm_ec;
+        fs_std::remove(socket_path, rm_ec);
+    }
     std::cout << "[vorkd] Clean shutdown complete.\n";
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "vork/fs/inspector.hpp"
 #include "vork/ipc/client.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -148,6 +149,13 @@ int main(int argc, char* argv[]) {
 
     // BusyBox-style detection: if argv[0] starts with "k-" and is not "k-cli"
     std::string prog_name = fs_std::path(argv[0]).filename().string();
+#if defined(_WIN32)
+    if (prog_name.size() > 4) {
+        std::string ext = prog_name.substr(prog_name.size() - 4);
+        for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext == ".exe") prog_name.resize(prog_name.size() - 4);
+    }
+#endif
     std::string command;
     int arg_idx = 1;
 

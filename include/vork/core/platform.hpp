@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -24,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -40,8 +42,12 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <afunix.h>
+#include <mswsock.h>
 #include <bcrypt.h>
 #include <sddl.h>
+#ifndef SIO_AF_UNIX_GETPEERPID
+#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_WS2, 45)
+#endif
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -248,8 +254,9 @@ inline std::atomic<std::uint64_t>& temp_counter() noexcept {
         sa.bInheritHandle = FALSE;
     }
     const HANDLE h = ::CreateFileW(
-        path.c_str(), access, FILE_SHARE_READ, with_sd ? &sa : nullptr,
-        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+        path.c_str(), access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        with_sd ? &sa : nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
     const DWORD creation_error = (h == INVALID_HANDLE_VALUE) ? ::GetLastError() : 0;
     if (sd) ::LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) {
@@ -527,6 +534,11 @@ inline bool sync_parent_directory(const std::filesystem::path& destination, std:
 
 #if defined(_WIN32)
 using SocketHandle = std::uintptr_t;
+inline constexpr std::uintptr_t kPipeFlag =
+    std::uintptr_t{1} << (sizeof(std::uintptr_t) * 8 - 1);
+inline constexpr std::uintptr_t kPipeListenerFlag =
+    std::uintptr_t{1} << (sizeof(std::uintptr_t) * 8 - 2);
+inline constexpr std::uintptr_t kPipeTagMask = kPipeFlag | kPipeListenerFlag;
 inline constexpr SocketHandle kInvalidSocket = static_cast<SocketHandle>(~std::uintptr_t{0});
 #else
 using SocketHandle = int;
@@ -540,6 +552,29 @@ inline void ensure_socket_runtime() noexcept {
         WSADATA wsa{};
         (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
     });
+#endif
+}
+
+[[nodiscard]] inline bool is_named_pipe_path(const std::filesystem::path& path) noexcept {
+#if defined(_WIN32)
+    std::wstring name = path.wstring();
+    for (auto& c : name) {
+        if (c == L'/') c = L'\\';
+    }
+    if (name.size() <= 9) return false;
+    if (!(name[0] == L'\\' && name[1] == L'\\' && name[2] == L'.' && name[3] == L'\\')) {
+        return false;
+    }
+    const auto equal_ci = [&](std::size_t index, wchar_t expected) noexcept {
+        wchar_t c = name[index];
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+        return c == expected;
+    };
+    return equal_ci(4, L'p') && equal_ci(5, L'i') && equal_ci(6, L'p') &&
+           equal_ci(7, L'e') && name[8] == L'\\';
+#else
+    (void)path;
+    return false;
 #endif
 }
 
@@ -559,6 +594,45 @@ inline std::string utf16_to_utf8(const wchar_t* data, std::size_t len) noexcept 
 inline std::string socket_path_string(const std::filesystem::path& path) noexcept {
     const std::wstring& native = path.native();
     return utf16_to_utf8(native.c_str(), native.size());
+}
+
+inline std::wstring normalized_pipe_name(const std::filesystem::path& path) noexcept {
+    if (!is_named_pipe_path(path)) return {};
+    std::wstring name = path.wstring();
+    for (auto& c : name) {
+        if (c == L'/') c = L'\\';
+    }
+    name[0] = L'\\';
+    name[1] = L'\\';
+    name[2] = L'.';
+    name[3] = L'\\';
+    for (std::size_t i = 4; i < name.size(); ++i) {
+        if (name[i] >= L'A' && name[i] <= L'Z') {
+            name[i] = static_cast<wchar_t>(name[i] + 32);
+        }
+    }
+    return name;
+}
+
+inline bool is_pipe_handle(SocketHandle s) noexcept {
+    return (s & kPipeFlag) != 0;
+}
+
+inline bool is_pipe_listener_handle(SocketHandle s) noexcept {
+    return (s & kPipeTagMask) == kPipeTagMask;
+}
+
+inline HANDLE to_native_pipe(SocketHandle s) noexcept {
+    return reinterpret_cast<HANDLE>(s & ~kPipeTagMask);
+}
+
+inline SocketHandle from_native_pipe(HANDLE h) noexcept {
+    if (!h || h == INVALID_HANDLE_VALUE) return kInvalidSocket;
+    return reinterpret_cast<std::uintptr_t>(h) | kPipeFlag;
+}
+
+inline std::uintptr_t handle_key(HANDLE h) noexcept {
+    return reinterpret_cast<std::uintptr_t>(h);
 }
 #else
 inline std::string socket_path_string(const std::filesystem::path& path) noexcept {
@@ -624,7 +698,297 @@ inline SocketHandle from_native_socket(
 
 #if defined(_WIN32)
 inline SOCKET to_native_socket(SocketHandle s) noexcept {
-    return static_cast<SOCKET>(s);
+    return static_cast<SOCKET>(s & ~kPipeTagMask);
+}
+
+struct PipeTimeouts {
+    std::chrono::milliseconds recv{15000};
+    std::chrono::milliseconds send{15000};
+};
+
+struct PipeListenerState {
+    HANDLE handle{INVALID_HANDLE_VALUE};
+    HANDLE mutex{nullptr};
+    HANDLE event{nullptr};
+    OVERLAPPED ov{};
+    bool pending{false};
+    bool connected{false};
+    std::wstring name;
+    std::mutex mtx;
+};
+
+inline std::mutex& pipe_registry_mutex() noexcept {
+    static std::mutex mtx;
+    return mtx;
+}
+
+inline std::unordered_map<std::uintptr_t, PipeTimeouts>& pipe_timeouts_map() noexcept {
+    static std::unordered_map<std::uintptr_t, PipeTimeouts> map;
+    return map;
+}
+
+inline std::unordered_map<SocketHandle, std::shared_ptr<PipeListenerState>>&
+pipe_listener_map() noexcept {
+    static std::unordered_map<SocketHandle, std::shared_ptr<PipeListenerState>> map;
+    return map;
+}
+
+inline PipeTimeouts pipe_timeouts_for(HANDLE h) noexcept {
+    const std::uintptr_t key = handle_key(h);
+    std::lock_guard lock(pipe_registry_mutex());
+    auto& map = pipe_timeouts_map();
+    const auto it = map.find(key);
+    if (it != map.end()) return it->second;
+    return PipeTimeouts{};
+}
+
+inline void pipe_set_timeouts(HANDLE h,
+                              std::chrono::milliseconds recv_timeout,
+                              std::chrono::milliseconds send_timeout) noexcept {
+    const std::uintptr_t key = handle_key(h);
+    PipeTimeouts value;
+    value.recv = std::chrono::milliseconds(std::max<std::int64_t>(0, recv_timeout.count()));
+    value.send = std::chrono::milliseconds(std::max<std::int64_t>(0, send_timeout.count()));
+    std::lock_guard lock(pipe_registry_mutex());
+    pipe_timeouts_map()[key] = value;
+}
+
+inline void pipe_forget_timeouts(HANDLE h) noexcept {
+    const std::uintptr_t key = handle_key(h);
+    std::lock_guard lock(pipe_registry_mutex());
+    pipe_timeouts_map().erase(key);
+}
+
+inline SocketHandle allocate_pipe_listener_id() noexcept {
+    static std::atomic<std::uintptr_t> next_id{1};
+    const std::uintptr_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+    return kPipeTagMask | (id & ~kPipeTagMask);
+}
+
+inline HANDLE create_pipe_instance(const std::wstring& name, DWORD& error) noexcept {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const bool with_sd = ::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                             L"D:P(A;;FA;;;OW)(A;;FA;;;SY)", SDDL_REVISION_1, &sd, nullptr) != 0;
+    if (with_sd) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+    const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    const HANDLE handle = ::CreateNamedPipeW(
+        name.c_str(), open_mode,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, with_sd ? &sa : nullptr);
+    error = (handle == INVALID_HANDLE_VALUE) ? ::GetLastError() : 0;
+    if (sd) ::LocalFree(sd);
+    return handle;
+}
+
+inline HANDLE create_pipe_listener_mutex(const std::wstring& name, DWORD& error) noexcept {
+    // A named mutex owns the endpoint while a server is alive. This avoids
+    // FILE_FLAG_FIRST_PIPE_INSTANCE failing on client handles that linger after
+    // a previous server instance was terminated.
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const wchar_t c : name) {
+        hash ^= static_cast<std::uint64_t>(c);
+        hash *= 1099511628211ULL;
+    }
+    const std::wstring mutex_name =
+        L"Local\\vorkd-ipc-" + std::to_wstring(hash);
+    ::SetLastError(0);
+    const HANDLE m = ::CreateMutexW(nullptr, TRUE, mutex_name.c_str());
+    if (!m) {
+        error = ::GetLastError();
+        return nullptr;
+    }
+    error = (::GetLastError() == ERROR_ALREADY_EXISTS) ? ERROR_ACCESS_DENIED : 0;
+    if (error != 0) {
+        ::CloseHandle(m);
+        return nullptr;
+    }
+    return m;
+}
+
+inline bool pipe_listener_wait_locked(PipeListenerState& st,
+                                      std::chrono::milliseconds timeout) noexcept {
+    if (st.connected) return true;
+    if (!st.handle || st.handle == INVALID_HANDLE_VALUE || !st.event) return false;
+    if (!st.pending) {
+        ::ResetEvent(st.event);
+        std::memset(&st.ov, 0, sizeof(st.ov));
+        st.ov.hEvent = st.event;
+        const BOOL ok = ::ConnectNamedPipe(st.handle, &st.ov);
+        if (ok) {
+            st.connected = true;
+            return true;
+        }
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_PIPE_CONNECTED || err == ERROR_NO_DATA) {
+            st.connected = true;
+            return true;
+        }
+        if (err != ERROR_IO_PENDING) return false;
+        st.pending = true;
+    }
+    const DWORD wait_ms = timeout.count() <= 0
+        ? 0u
+        : static_cast<DWORD>(std::min<std::int64_t>(timeout.count(), 0x7FFFFFFFLL));
+    const DWORD wait = ::WaitForSingleObject(st.event, wait_ms);
+    if (wait == WAIT_OBJECT_0) {
+        DWORD bytes = 0;
+        const BOOL ok = ::GetOverlappedResult(st.handle, &st.ov, &bytes, FALSE);
+        const DWORD err = ok ? 0u : ::GetLastError();
+        st.pending = false;
+        if (ok || err == ERROR_PIPE_CONNECTED || err == ERROR_NO_DATA) {
+            st.connected = true;
+            return true;
+        }
+        return false;
+    }
+    if (wait == WAIT_TIMEOUT) return false;
+    (void)::CancelIoEx(st.handle, &st.ov);
+    st.pending = false;
+    return false;
+}
+
+inline std::shared_ptr<PipeListenerState> pipe_listener_for(SocketHandle s) noexcept {
+    std::lock_guard lock(pipe_registry_mutex());
+    const auto it = pipe_listener_map().find(s);
+    return it == pipe_listener_map().end() ? nullptr : it->second;
+}
+
+inline std::optional<std::size_t> pipe_read_some(HANDLE h,
+                                                 std::uint8_t* dst,
+                                                 std::size_t len,
+                                                 std::chrono::milliseconds timeout) noexcept {
+    if (!h || h == INVALID_HANDLE_VALUE || !dst || len == 0) return std::nullopt;
+    HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return std::nullopt;
+    OVERLAPPED ov{};
+    ov.hEvent = event;
+    DWORD bytes = 0;
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(len, 0x7FFFFFFFu));
+    BOOL ok = ::ReadFile(h, dst, chunk, &bytes, &ov);
+    if (!ok) {
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            ::CloseHandle(event);
+            return std::nullopt;
+        }
+        const DWORD wait_ms = timeout.count() <= 0
+            ? INFINITE
+            : static_cast<DWORD>(std::min<std::int64_t>(timeout.count(), 0x7FFFFFFFLL));
+        const DWORD wait = ::WaitForSingleObject(event, wait_ms);
+        if (wait != WAIT_OBJECT_0) {
+            (void)::CancelIoEx(h, &ov);
+            DWORD ignored = 0;
+            (void)::GetOverlappedResult(h, &ov, &ignored, TRUE);
+            ::CloseHandle(event);
+            return std::nullopt;
+        }
+        ok = ::GetOverlappedResult(h, &ov, &bytes, FALSE);
+        if (!ok) {
+            ::CloseHandle(event);
+            return std::nullopt;
+        }
+    }
+    ::CloseHandle(event);
+    if (bytes == 0) return std::nullopt;
+    return static_cast<std::size_t>(bytes);
+}
+
+inline bool pipe_write_all(HANDLE h,
+                           const std::uint8_t* data,
+                           std::size_t len,
+                           std::chrono::milliseconds timeout) noexcept {
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    std::size_t written = 0;
+    while (written < len) {
+        HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = event;
+        DWORD bytes = 0;
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(len - written, 0x7FFFFFFFu));
+        BOOL ok = ::WriteFile(h, data + written, chunk, &bytes, &ov);
+        if (!ok) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                ::CloseHandle(event);
+                return false;
+            }
+            const DWORD wait_ms = timeout.count() <= 0
+                ? INFINITE
+                : static_cast<DWORD>(std::min<std::int64_t>(timeout.count(), 0x7FFFFFFFLL));
+            const DWORD wait = ::WaitForSingleObject(event, wait_ms);
+            if (wait != WAIT_OBJECT_0) {
+                (void)::CancelIoEx(h, &ov);
+                DWORD ignored = 0;
+                (void)::GetOverlappedResult(h, &ov, &ignored, TRUE);
+                ::CloseHandle(event);
+                return false;
+            }
+            ok = ::GetOverlappedResult(h, &ov, &bytes, FALSE);
+            if (!ok) {
+                ::CloseHandle(event);
+                return false;
+            }
+        }
+        ::CloseHandle(event);
+        if (bytes == 0) return false;
+        written += static_cast<std::size_t>(bytes);
+    }
+    return true;
+}
+
+inline bool pipe_wait_readable(HANDLE h, std::chrono::milliseconds timeout) noexcept {
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        DWORD available = 0;
+        if (::PeekNamedPipe(h, nullptr, 0, nullptr, &available, nullptr)) {
+            if (available > 0) return true;
+        } else {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED ||
+                err == ERROR_NO_DATA) {
+                return true;
+            }
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        ::Sleep(5);
+    }
+}
+
+inline SOCKET to_winsock(SocketHandle s, bool& is_pipe) noexcept {
+    is_pipe = is_pipe_handle(s);
+    if (is_pipe) return INVALID_SOCKET;
+    return static_cast<SOCKET>(s & ~kPipeTagMask);
+}
+
+inline std::string process_sid_string(HANDLE process) noexcept {
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+    DWORD size = 0;
+    (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::string result;
+    if (size > 0) {
+        std::vector<std::uint8_t> buf(size);
+        if (::GetTokenInformation(token, TokenUser, buf.data(), size, &size)) {
+            auto* user = reinterpret_cast<TOKEN_USER*>(buf.data());
+            LPWSTR sid_text = nullptr;
+            if (::ConvertSidToStringSidW(user->User.Sid, &sid_text)) {
+                const std::wstring ws(sid_text);
+                result = utf16_to_utf8(ws.c_str(), ws.size());
+                ::LocalFree(sid_text);
+            }
+        }
+    }
+    ::CloseHandle(token);
+    return result;
 }
 #else
 inline int to_native_socket(SocketHandle s) noexcept {
@@ -639,6 +1003,41 @@ inline bool send_flags_supported() noexcept { return true; }
 inline void close_socket(SocketHandle s) noexcept {
     if (s == kInvalidSocket) return;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        if (detail::is_pipe_listener_handle(s)) {
+            std::shared_ptr<detail::PipeListenerState> state;
+            {
+                std::lock_guard lock(detail::pipe_registry_mutex());
+                auto& map = detail::pipe_listener_map();
+                auto it = map.find(s);
+                if (it != map.end()) {
+                    state = std::move(it->second);
+                    map.erase(it);
+                }
+            }
+            if (state) {
+                std::lock_guard lock(state->mtx);
+                if (state->handle && state->handle != INVALID_HANDLE_VALUE) {
+                    (void)::CancelIoEx(state->handle, nullptr);
+                    ::CloseHandle(state->handle);
+                    state->handle = INVALID_HANDLE_VALUE;
+                }
+                if (state->mutex) {
+                    ::CloseHandle(state->mutex);
+                    state->mutex = nullptr;
+                }
+                if (state->event) {
+                    ::CloseHandle(state->event);
+                    state->event = nullptr;
+                }
+            }
+        } else {
+            const HANDLE raw = detail::to_native_pipe(s);
+            detail::pipe_forget_timeouts(raw);
+            if (raw && raw != INVALID_HANDLE_VALUE) ::CloseHandle(raw);
+        }
+        return;
+    }
     (void)::closesocket(detail::to_native_socket(s));
 #else
     ::close(s);
@@ -648,6 +1047,23 @@ inline void close_socket(SocketHandle s) noexcept {
 inline void shutdown_socket(SocketHandle s) noexcept {
     if (s == kInvalidSocket) return;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        if (detail::is_pipe_listener_handle(s)) {
+            if (auto state = detail::pipe_listener_for(s)) {
+                std::lock_guard lock(state->mtx);
+                if (state->handle && state->handle != INVALID_HANDLE_VALUE) {
+                    (void)::CancelIoEx(state->handle, nullptr);
+                }
+            }
+        } else {
+            const HANDLE raw = detail::to_native_pipe(s);
+            if (raw && raw != INVALID_HANDLE_VALUE) {
+                (void)::CancelIoEx(raw, nullptr);
+                (void)::DisconnectNamedPipe(raw);
+            }
+        }
+        return;
+    }
     (void)::shutdown(detail::to_native_socket(s), SD_BOTH);
 #else
     (void)::shutdown(s, SHUT_RDWR);
@@ -662,6 +1078,11 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     const auto recv_ms = std::max<std::int64_t>(0, recv_timeout.count());
     const auto send_ms = std::max<std::int64_t>(0, send_timeout.count());
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        if (detail::is_pipe_listener_handle(s)) return true;
+        detail::pipe_set_timeouts(detail::to_native_pipe(s), recv_timeout, send_timeout);
+        return true;
+    }
     const DWORD r = static_cast<DWORD>(std::min<std::int64_t>(recv_ms, 0xFFFFFFFFLL));
     const DWORD t = static_cast<DWORD>(std::min<std::int64_t>(send_ms, 0xFFFFFFFFLL));
     const SOCKET native_sock = detail::to_native_socket(s);
@@ -686,6 +1107,7 @@ inline void shutdown_socket(SocketHandle s) noexcept {
 [[nodiscard]] inline bool set_tcp_nodelay(SocketHandle s, bool enable) noexcept {
     if (s == kInvalidSocket) return false;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) return true;
     const BOOL v = enable ? TRUE : FALSE;
     return ::setsockopt(detail::to_native_socket(s), IPPROTO_TCP, TCP_NODELAY,
                         reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
@@ -702,6 +1124,16 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     const auto ms = std::max<std::int64_t>(0, timeout.count());
     const int ms_int = static_cast<int>(std::min<std::int64_t>(ms, 0x7FFFFFFFLL));
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        if (detail::is_pipe_listener_handle(s)) {
+            auto state = detail::pipe_listener_for(s);
+            if (!state) return false;
+            std::lock_guard lock(state->mtx);
+            if (!state->handle || state->handle == INVALID_HANDLE_VALUE) return false;
+            return detail::pipe_listener_wait_locked(*state, timeout);
+        }
+        return detail::pipe_wait_readable(detail::to_native_pipe(s), timeout);
+    }
     WSAPOLLFD pfd{};
     pfd.fd = detail::to_native_socket(s);
     pfd.events = POLLRDNORM;
@@ -723,6 +1155,49 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     const std::filesystem::path& path,
     std::error_code* ec = nullptr) noexcept {
     ensure_socket_runtime();
+#if defined(_WIN32)
+    if (is_named_pipe_path(path)) {
+        const std::wstring name = detail::normalized_pipe_name(path);
+        if (name.empty()) {
+            detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
+            return std::nullopt;
+        }
+        // The server briefly has no free listening instance between accepting a
+        // connection and creating the next pipe instance, so both ERROR_PIPE_BUSY
+        // and ERROR_FILE_NOT_FOUND are retried within a short deadline.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (;;) {
+            HANDLE h = ::CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+                return detail::from_native_pipe(h);
+            }
+            const DWORD err = ::GetLastError();
+            if ((err == ERROR_PIPE_BUSY || err == ERROR_FILE_NOT_FOUND) &&
+                std::chrono::steady_clock::now() < deadline) {
+                if (err == ERROR_PIPE_BUSY) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                    const DWORD wait_ms = static_cast<DWORD>(
+                        std::min<std::int64_t>(std::max<std::int64_t>(1, remaining.count()), 100));
+                    if (::WaitNamedPipeW(name.c_str(), wait_ms) != 0) continue;
+                    const DWORD wait_err = ::GetLastError();
+                    if (wait_err == ERROR_SEM_TIMEOUT || wait_err == ERROR_FILE_NOT_FOUND) {
+                        continue;
+                    }
+                    detail::assign_error(ec, std::error_code(
+                        static_cast<int>(wait_err), std::system_category()));
+                    return std::nullopt;
+                }
+                ::Sleep(2);
+                continue;
+            }
+            detail::assign_error(ec, std::error_code(
+                static_cast<int>(err), std::system_category()));
+            return std::nullopt;
+        }
+    }
+#endif
     sockaddr_un addr{};
     if (!detail::fill_sockaddr_un(path, addr)) {
         detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
@@ -774,6 +1249,51 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     int backlog = 64,
     std::error_code* ec = nullptr) noexcept {
     ensure_socket_runtime();
+#if defined(_WIN32)
+    if (is_named_pipe_path(path)) {
+        const std::wstring name = detail::normalized_pipe_name(path);
+        if (name.empty()) {
+            detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
+            return std::nullopt;
+        }
+        auto state = std::make_shared<detail::PipeListenerState>();
+        state->name = name;
+        DWORD err = 0;
+        state->mutex = detail::create_pipe_listener_mutex(name, err);
+        if (!state->mutex) {
+            detail::assign_error(ec, std::error_code(
+                static_cast<int>(err), std::system_category()));
+            return std::nullopt;
+        }
+        HANDLE first = detail::create_pipe_instance(name, err);
+        if (first == INVALID_HANDLE_VALUE) {
+            ::CloseHandle(state->mutex);
+            state->mutex = nullptr;
+            detail::assign_error(ec, std::error_code(
+                static_cast<int>(err), std::system_category()));
+            return std::nullopt;
+        }
+        state->handle = first;
+        state->event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!state->event) {
+            const DWORD e = ::GetLastError();
+            ::CloseHandle(first);
+            ::CloseHandle(state->mutex);
+            state->mutex = nullptr;
+            detail::assign_error(ec, std::error_code(
+                static_cast<int>(e), std::system_category()));
+            return std::nullopt;
+        }
+        const SocketHandle listener = detail::allocate_pipe_listener_id();
+        {
+            std::lock_guard lock(detail::pipe_registry_mutex());
+            detail::pipe_listener_map()[listener] = std::move(state);
+        }
+        (void)posix_mode;
+        (void)backlog;
+        return listener;
+    }
+#endif
     sockaddr_un addr{};
     if (!detail::fill_sockaddr_un(path, addr)) {
         detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
@@ -829,6 +1349,34 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     }
     ensure_socket_runtime();
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(server)) {
+        if (!detail::is_pipe_listener_handle(server)) {
+            detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
+            return std::nullopt;
+        }
+        auto state = detail::pipe_listener_for(server);
+        if (!state) {
+            detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
+            return std::nullopt;
+        }
+        std::lock_guard lock(state->mtx);
+        if (!state->handle || state->handle == INVALID_HANDLE_VALUE ||
+            !detail::pipe_listener_wait_locked(*state, std::chrono::milliseconds(0))) {
+            detail::assign_error(ec, std::make_error_code(std::errc::would_block));
+            return std::nullopt;
+        }
+        HANDLE connected = state->handle;
+        state->handle = INVALID_HANDLE_VALUE;
+        state->connected = false;
+        state->pending = false;
+        std::memset(&state->ov, 0, sizeof(state->ov));
+        DWORD create_error = 0;
+        HANDLE next = detail::create_pipe_instance(state->name, create_error);
+        if (next != INVALID_HANDLE_VALUE && next != nullptr) {
+            state->handle = next;
+        }
+        return detail::from_native_pipe(connected);
+    }
     const SOCKET fd = ::accept(detail::to_native_socket(server), nullptr, nullptr);
     if (fd == INVALID_SOCKET) {
         detail::assign_error(ec, detail::error_wsa());
@@ -845,6 +1393,58 @@ inline void shutdown_socket(SocketHandle s) noexcept {
         return std::nullopt;
     }
     if (!detail::configure_socket_common(fd)) {
+        const int saved = errno;
+        ::close(fd);
+        detail::assign_error(ec, detail::error_errno(saved));
+        return std::nullopt;
+    }
+    return fd;
+#endif
+}
+
+[[nodiscard]] inline std::optional<SocketHandle> connect_tcp(
+    std::string_view host,
+    std::uint16_t port,
+    std::error_code* ec = nullptr) noexcept {
+    ensure_socket_runtime();
+    const std::string host_str(host);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, host_str.c_str(), &addr.sin_addr) != 1) {
+        detail::assign_error(ec, std::make_error_code(std::errc::invalid_argument));
+        return std::nullopt;
+    }
+#if defined(_WIN32)
+    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) {
+        detail::assign_error(ec, detail::error_wsa());
+        return std::nullopt;
+    }
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const std::error_code err = detail::error_wsa();
+        (void)::closesocket(fd);
+        detail::assign_error(ec, err);
+        return std::nullopt;
+    }
+    return static_cast<SocketHandle>(fd);
+#else
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        detail::assign_error(ec, detail::error_errno(errno));
+        return std::nullopt;
+    }
+    if (!detail::configure_socket_common(fd)) {
+        const int saved = errno;
+        ::close(fd);
+        detail::assign_error(ec, detail::error_errno(saved));
+        return std::nullopt;
+    }
+    int rc = -1;
+    do {
+        rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
         const int saved = errno;
         ::close(fd);
         detail::assign_error(ec, detail::error_errno(saved));
@@ -916,6 +1516,12 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     if (s == kInvalidSocket) return false;
     std::size_t sent = 0;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        if (data.empty()) return true;
+        const HANDLE raw = detail::to_native_pipe(s);
+        const detail::PipeTimeouts timeouts = detail::pipe_timeouts_for(raw);
+        return detail::pipe_write_all(raw, data.data(), data.size(), timeouts.send);
+    }
     const SOCKET fd = detail::to_native_socket(s);
     while (sent < data.size()) {
         const std::size_t remaining = data.size() - sent;
@@ -951,6 +1557,18 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     if (s == kInvalidSocket) return false;
     std::size_t received = 0;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        const HANDLE raw = detail::to_native_pipe(s);
+        const detail::PipeTimeouts timeouts = detail::pipe_timeouts_for(raw);
+        while (received < destination.size()) {
+            auto n = detail::pipe_read_some(
+                raw, destination.data() + received, destination.size() - received,
+                timeouts.recv);
+            if (!n || *n == 0) return false;
+            received += *n;
+        }
+        return true;
+    }
     const SOCKET fd = detail::to_native_socket(s);
     while (received < destination.size()) {
         const std::size_t remaining = destination.size() - received;
@@ -982,6 +1600,12 @@ inline void shutdown_socket(SocketHandle s) noexcept {
     std::span<std::uint8_t> destination) noexcept {
     if (s == kInvalidSocket || destination.empty()) return std::nullopt;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        const HANDLE raw = detail::to_native_pipe(s);
+        const detail::PipeTimeouts timeouts = detail::pipe_timeouts_for(raw);
+        return detail::pipe_read_some(raw, destination.data(), destination.size(),
+                                      timeouts.recv);
+    }
     const int chunk = static_cast<int>(
         std::min<std::size_t>(destination.size(), 0x7FFFFFFFu));
     const int n = ::recv(detail::to_native_socket(s),
@@ -1005,9 +1629,47 @@ struct PeerIdentity {
     [[nodiscard]] bool valid() const noexcept { return !subject.empty(); }
 };
 
+#if defined(_WIN32)
+namespace detail {
+inline PeerIdentity identity_for_pid(DWORD pid) noexcept {
+    PeerIdentity id{};
+    id.pid = static_cast<std::uint64_t>(pid);
+    HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process) {
+        const std::string sid = process_sid_string(process);
+        ::CloseHandle(process);
+        if (!sid.empty()) id.subject = "sid:" + sid;
+    }
+    if (id.subject.empty()) id.subject = "pid:" + std::to_string(pid);
+    return id;
+}
+} // namespace detail
+#endif
+
+[[nodiscard]] inline PeerIdentity current_process_identity() noexcept {
+#if defined(_WIN32)
+    return detail::identity_for_pid(::GetCurrentProcessId());
+#else
+    PeerIdentity id{};
+    id.uid = static_cast<std::uint64_t>(::getuid());
+    id.gid = static_cast<std::uint64_t>(::getgid());
+    id.pid = static_cast<std::uint64_t>(::getpid());
+    id.subject = "uid:" + std::to_string(*id.uid);
+    return id;
+#endif
+}
+
 [[nodiscard]] inline std::optional<PeerIdentity> peer_identity(SocketHandle s) noexcept {
     if (s == kInvalidSocket) return std::nullopt;
 #if defined(_WIN32)
+    if (detail::is_pipe_handle(s)) {
+        const HANDLE raw = detail::to_native_pipe(s);
+        DWORD pid = 0;
+        if (!::GetNamedPipeClientProcessId(raw, &pid)) {
+            if (!::GetNamedPipeServerProcessId(raw, &pid)) return std::nullopt;
+        }
+        return detail::identity_for_pid(pid);
+    }
     ensure_socket_runtime();
     ULONG pid = 0;
     DWORD bytes_returned = 0;
@@ -1016,32 +1678,7 @@ struct PeerIdentity {
                    nullptr, nullptr) == SOCKET_ERROR) {
         return std::nullopt;
     }
-    PeerIdentity id{};
-    id.pid = static_cast<std::uint64_t>(pid);
-    HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (process) {
-        HANDLE token = nullptr;
-        if (::OpenProcessToken(process, TOKEN_QUERY, &token)) {
-            DWORD size = 0;
-            (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-            if (size > 0) {
-                std::vector<std::uint8_t> buf(size);
-                if (::GetTokenInformation(token, TokenUser, buf.data(), size, &size)) {
-                    auto* user = reinterpret_cast<TOKEN_USER*>(buf.data());
-                    LPWSTR sid_text = nullptr;
-                    if (::ConvertSidToStringSidW(user->User.Sid, &sid_text)) {
-                        const std::wstring ws(sid_text);
-                        id.subject = "sid:" + detail::utf16_to_utf8(ws.c_str(), ws.size());
-                        ::LocalFree(sid_text);
-                    }
-                }
-            }
-            ::CloseHandle(token);
-        }
-        ::CloseHandle(process);
-    }
-    if (id.subject.empty()) id.subject = "pid:" + std::to_string(*id.pid);
-    return id;
+    return detail::identity_for_pid(static_cast<DWORD>(pid));
 #elif defined(__APPLE__)
     uid_t uid = 0;
     gid_t gid = 0;
@@ -1131,7 +1768,7 @@ inline std::optional<std::filesystem::path> env_path(
         std::filesystem::path base = detail::env_path(nullptr, L"ProgramData").value_or(
             std::filesystem::path(L"C:\\ProgramData"));
         base /= L"vorkd";
-        p.socket = base / L"vortex.sock";
+        p.socket = std::filesystem::path(L"\\\\.\\pipe\\vorkd-vortex");
         p.data_dir = base / L"data";
         p.token_file = base / L"http.token";
 #elif defined(__APPLE__)

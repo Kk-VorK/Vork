@@ -1,14 +1,9 @@
-#ifndef _WIN32
-
 #include "runner.hpp"
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
+#include "vork/core/platform.hpp"
 #include "vork/ipc/client.hpp"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -17,8 +12,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <unistd.h>
 
 #ifndef VORK_BIN_VORKD
 #define VORK_BIN_VORKD "vorkd"
@@ -45,7 +38,7 @@ struct IntegrationEnv {
 
     explicit IntegrationEnv(const char* suffix)
         : tmp(suffix),
-          socket(tmp("vortex.sock")),
+          socket(vork::tests::ipcEndpoint(tmp)),
           data(tmp("data")) {}
 
     Process startDaemon() {
@@ -72,21 +65,12 @@ HttpResponse httpRequest(uint16_t port,
                          std::string_view token = {},
                          std::string_view body = {}) {
     HttpResponse res;
-    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return res;
-
-    timeval tv{3, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return res;
-    }
+    std::error_code ec;
+    auto handle = platform::connect_tcp("127.0.0.1", port, &ec);
+    if (!handle) return res;
+    const platform::SocketHandle fd = *handle;
+    (void)platform::set_socket_timeouts(fd, std::chrono::milliseconds(3000),
+                                        std::chrono::milliseconds(3000));
 
     std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n"
                       + "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
@@ -101,27 +85,22 @@ HttpResponse httpRequest(uint16_t port,
     req += "\r\n";
     req.append(body);
 
-    std::size_t sent = 0;
-    while (sent < req.size()) {
-        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
-            ::close(fd);
-            return res;
-        }
-        sent += static_cast<std::size_t>(n);
+    const auto send_span = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(req.data()), req.size());
+    if (!platform::send_all(fd, send_span)) {
+        platform::close_socket(fd);
+        return res;
     }
 
     std::string raw;
     char buf[4096];
     for (;;) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            raw.append(buf, static_cast<std::size_t>(n));
-        } else if (n == 0 || (n < 0 && errno != EINTR)) {
-            break;
-        }
+        auto n = platform::recv_some(
+            fd, std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(buf), sizeof(buf)));
+        if (!n || *n == 0) break;
+        raw.append(buf, *n);
     }
-    ::close(fd);
+    platform::close_socket(fd);
 
     const std::size_t start = raw.find("HTTP/1.1 ");
     if (start != std::string::npos) {
@@ -190,7 +169,9 @@ VORK_TEST("ipc/vorclient_crud_reconnection_and_persistence") {
 
     // Clean shutdown and restart on the same socket and data directory
     env.daemon.stop();
-    CHECK(!std::filesystem::exists(env.socket));
+    if (!platform::is_named_pipe_path(env.socket)) {
+        CHECK(!std::filesystem::exists(env.socket));
+    }
     env.daemon = env.startDaemon();
     REQUIRE(env.daemon.pid > 0);
 
@@ -255,20 +236,21 @@ VORK_TEST("ipc/k_cli_commands") {
     CHECK(res.code == 0);
     CHECK(res.text.find("\"valid_frames\": 0") != std::string::npos);
 
-    // BusyBox-style invocation: argv[0] = k-<command> via symlinks to the same binary
-    for (const char* name : {"k-put", "k-get", "k-scan", "k-del"}) {
-        std::filesystem::create_symlink(std::filesystem::path(bin), env.tmp(name));
-    }
-    res = Process::run({env.tmp("k-put").string(), "bb_key", "bb_value",
-                        "--table", "cli_table"}, env_vars);
+    // BusyBox-style invocation: argv[0] = k-<command> via aliases to the same binary
+    const auto k_put = vork::tests::makeCommandAlias(bin, env.tmp("k-put"));
+    const auto k_get = vork::tests::makeCommandAlias(bin, env.tmp("k-get"));
+    const auto k_scan = vork::tests::makeCommandAlias(bin, env.tmp("k-scan"));
+    const auto k_del = vork::tests::makeCommandAlias(bin, env.tmp("k-del"));
+    REQUIRE(std::filesystem::exists(k_put));
+    res = Process::run({k_put.string(), "bb_key", "bb_value", "--table", "cli_table"}, env_vars);
     CHECK(res.code == 0);
-    res = Process::run({env.tmp("k-get").string(), "bb_key", "--table", "cli_table"}, env_vars);
+    res = Process::run({k_get.string(), "bb_key", "--table", "cli_table"}, env_vars);
     CHECK(res.code == 0);
     CHECK(res.text.find("bb_value") != std::string::npos);
-    res = Process::run({env.tmp("k-scan").string(), "bb_", "--table", "cli_table"}, env_vars);
+    res = Process::run({k_scan.string(), "bb_", "--table", "cli_table"}, env_vars);
     CHECK(res.code == 0);
     CHECK(res.text.find("bb_key\tbb_value") != std::string::npos);
-    res = Process::run({env.tmp("k-del").string(), "bb_key", "--table", "cli_table"}, env_vars);
+    res = Process::run({k_del.string(), "bb_key", "--table", "cli_table"}, env_vars);
     CHECK(res.code == 0);
 
     env.daemon.stop();
@@ -368,5 +350,3 @@ VORK_TEST("http/health_auth_kv_and_save") {
     http.stop();
     env.daemon.stop();
 }
-
-#endif // !_WIN32

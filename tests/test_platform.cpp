@@ -1,4 +1,5 @@
 #include "runner.hpp"
+#include "test_process.hpp"
 #include "test_temp.hpp"
 
 #include "vork/core/memguard.hpp"
@@ -81,7 +82,7 @@ VORK_TEST("platform/atomic_file_and_permissions") {
 
 VORK_TEST("platform/unix_socket_timeouts_and_peer") {
     TempDir tmp("platform_sock");
-    const std::filesystem::path path = tmp("vortex.sock");
+    const std::filesystem::path path = vork::tests::ipcEndpoint(tmp);
     std::error_code ec;
 
     auto server = platform::listen_unix(path, 0660, 16, &ec);
@@ -98,13 +99,15 @@ VORK_TEST("platform/unix_socket_timeouts_and_peer") {
                                         std::chrono::milliseconds(2000)));
 
     const auto identity = platform::peer_identity(*accepted);
-#if !defined(_WIN32)
     REQUIRE(identity.has_value());
     CHECK(identity->valid());
+#if !defined(_WIN32)
     CHECK(identity->subject.starts_with("uid:"));
     CHECK(identity->uid.has_value());
 #else
-    CHECK(!identity.has_value() || identity->valid());
+    CHECK(identity->subject.starts_with("sid:") ||
+          identity->subject.starts_with("pid:"));
+    CHECK(identity->pid.has_value());
 #endif
 
     const std::array<std::uint8_t, 4> sent{1, 2, 3, 4};
@@ -113,6 +116,16 @@ VORK_TEST("platform/unix_socket_timeouts_and_peer") {
     CHECK(platform::wait_readable(*accepted, std::chrono::milliseconds(1000)));
     CHECK(platform::recv_all(*accepted, received));
     CHECK(received == sent);
+
+    // Incremental read path used by HTTP/RESP must return available bytes.
+    const std::array<std::uint8_t, 3> extra{5, 6, 7};
+    std::array<std::uint8_t, 8> partial{};
+    CHECK(platform::send_all(*client, extra));
+    CHECK(platform::wait_readable(*accepted, std::chrono::milliseconds(1000)));
+    auto n = platform::recv_some(*accepted, partial);
+    REQUIRE(n.has_value());
+    CHECK(*n == extra.size());
+    CHECK(std::equal(extra.begin(), extra.end(), partial.begin()));
 
     platform::shutdown_socket(*client);
     platform::close_socket(*client);

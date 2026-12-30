@@ -61,11 +61,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $packages = @("pybind11:x64-windows")
+          python -m pip install --upgrade pip pybind11
           if ("${{ matrix.math }}" -eq "ON") {
-            $packages += "eigen3:x64-windows"
+            vcpkg install eigen3:x64-windows
           }
-          vcpkg install @packages
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Configure
@@ -88,11 +87,15 @@ jobs:
           )
           if [ "${{ runner.os }}" = "Windows" ]; then
             cmake_args+=(
-              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-              -DVCPKG_TARGET_TRIPLET=x64-windows
+              -Dpybind11_DIR="$(python -m pybind11 --cmakedir)"
               -DPython3_ROOT_DIR="$PYTHON_ROOT"
               -DPython3_FIND_STRATEGY=LOCATION
             )
+            if [ "${{ matrix.math }}" = "ON" ]; then
+              cmake_args+=(
+                -DEigen3_DIR="$VCPKG_ROOT/installed/x64-windows/share/eigen3"
+              )
+            fi
           else
             cmake_args+=(
               -DCMAKE_EXPORT_COMPILE_COMMANDS=ON

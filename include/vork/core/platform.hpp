@@ -1362,7 +1362,7 @@ inline void shutdown_socket(SocketHandle s) noexcept {
         std::lock_guard lock(state->mtx);
         if (!state->handle || state->handle == INVALID_HANDLE_VALUE ||
             !detail::pipe_listener_wait_locked(*state, std::chrono::milliseconds(0))) {
-            detail::assign_error(ec, std::make_error_code(std::errc::would_block));
+            detail::assign_error(ec, std::make_error_code(std::errc::operation_would_block));
             return std::nullopt;
         }
         HANDLE connected = state->handle;

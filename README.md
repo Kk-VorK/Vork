@@ -326,3 +326,11 @@ See `ROADMAP.md` for details.
 * **Completed — `v2.9.0`:** `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` `RouteCode` routing, 512-byte constexpr `KIPC0001` compatibility table, $O(1)$ `8×8` dispatch matrix and bitmask ACL write checks; CTest now runs 13 suites (adding `vork_routing`).
 * **Completed — `v2.10.0`:** Vork rebrand, MIT License (`Vork Contributors`), contributor/security policies, `klib_sdk` compatibility shim, `k-cli` compatibility symlink, cross-platform GitHub Actions CI and unified `v2.10.0` release metadata.
 * **`v3.0.0+`:** encrypted inter-node transport (`vork/net`) and clustering, multi-language SDKs/translators, and advanced operations with verified backups.
+
+---
+
+## Support & Donations
+
+If you find **Vork** useful in your infrastructure or projects, consider supporting its development:
+
+- **Bitcoin (BTC):** `bc1q62fn8dl0ww8fnhkyhvej7xd4gjk2kmxxc4eg3y`

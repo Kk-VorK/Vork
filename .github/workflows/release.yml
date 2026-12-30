@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.11.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Package ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            ext: tar.gz
+          - os: macos-latest
+            artifact: macos-arm64
+            ext: tar.gz
+          - os: windows-latest
+            artifact: windows-x64
+            ext: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ pybind11-dev libeigen3-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install cmake ninja pybind11 eigen
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pybind11
+          vcpkg install eigen3:x64-windows
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+            PYBIND11_DIR="$(python -m pybind11 --cmakedir)"
+          else
+            PYTHON_EXE="$(python3 -c 'import sys; print(sys.executable)')"
+          fi
+
+          cmake_args=(
+            -S . -B build-release
+            -G Ninja
+            -DCMAKE_BUILD_TYPE=Release
+            -DVORK_ENABLE_NATIVE_OPT=OFF
+            -DVORK_ENABLE_MATH=ON
+            -DPython3_EXECUTABLE="$PYTHON_EXE"
+          )
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cmake_args+=(
+              -Dpybind11_DIR="$PYBIND11_DIR"
+              -DEigen3_DIR="$VCPKG_ROOT/installed/x64-windows/share/eigen3"
+            )
+          fi
+          cmake "${cmake_args[@]}"
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          cmake --build build-release --config Release --parallel \
+            --target vorkd vork-cli vork-http vork-redis
+
+      - name: Package (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          PKG_DIR="vork-${{ steps.meta.outputs.tag }}-${{ matrix.artifact }}"
+          mkdir -p "$PKG_DIR"
+          cp build-release/vorkd build-release/vork-cli build-release/vork-http build-release/vork-redis "$PKG_DIR/"
+          [ -f README.md ] && cp README.md "$PKG_DIR/"
+          [ -f LICENSE ] && cp LICENSE "$PKG_DIR/"
+          tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pkgDir = "vork-${{ steps.meta.outputs.tag }}-${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item build-release\vorkd.exe, build-release\vork-cli.exe, build-release\vork-http.exe, build-release\vork-redis.exe -Destination $pkgDir
+          if (Test-Path README.md) { Copy-Item README.md -Destination $pkgDir }
+          if (Test-Path LICENSE) { Copy-Item LICENSE -Destination $pkgDir }
+          Compress-Archive -Path $pkgDir -DestinationPath "$pkgDir.zip" -Force
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            vork-${{ steps.meta.outputs.tag }}-${{ matrix.artifact }}.${{ matrix.ext }}

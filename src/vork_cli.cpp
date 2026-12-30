@@ -39,6 +39,7 @@ Usage:
   k-overlay unmount <view> [--sock PATH]
   k-overlay merge <view> [target] [--sock PATH]
   k-cluster status [--sock PATH]
+  k-cluster sync [--sock PATH]
   k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
   k-config show <file.x>
   k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
@@ -98,6 +99,7 @@ std::optional<RouteCode> resolveIpcRoute(std::string_view command,
     }
     if (command == "cluster") {
         if (!positional.empty() && positional[0] == "status") return routes::ClusterStatus;
+        if (!positional.empty() && positional[0] == "sync") return routes::ClusterSync;
     }
     return std::nullopt;
 }
@@ -311,7 +313,7 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Unknown overlay subcommand: " << positional[0] << "\n";
             }
         } else if (command == "cluster") {
-            std::cerr << "Usage: k-cluster status\n";
+            std::cerr << "Usage: k-cluster status | sync\n";
         } else {
             std::cerr << "Unknown command: " << command << "\n";
             printHelp();
@@ -377,7 +379,11 @@ int main(int argc, char* argv[]) {
                 std::cout << "OK\n";
                 return 0;
             }
-            std::cerr << "Error: failed to write key in vault '" << vault << "'\n";
+            std::cerr << "Error: failed to write key in vault '" << vault << "'";
+            if (!client.lastError().empty() && client.lastError() != "put_failed") {
+                std::cerr << " (" << client.lastError() << ")";
+            }
+            std::cerr << "\n";
             return 1;
         }
 
@@ -405,7 +411,11 @@ int main(int argc, char* argv[]) {
                 std::cout << "OK\n";
                 return 0;
             }
-            std::cerr << "(not found)\n";
+            if (!client.lastError().empty() && client.lastError() != "erase_failed") {
+                std::cerr << "Error: " << client.lastError() << "\n";
+            } else {
+                std::cerr << "(not found)\n";
+            }
             return 1;
         }
 
@@ -512,10 +522,29 @@ int main(int argc, char* argv[]) {
                           << " incarnation=" << peer.incarnation
                           << " last_seen_ms_ago=" << peer.last_seen_ms_ago << "\n";
             }
-            std::cout << "Queued messages:   " << info.queued_messages << "\n"
+            std::cout << "Write quorum:      " << info.write_mode
+                      << " (ack timeout=" << info.ack_timeout_ms << " ms)\n"
+                      << "Queued messages:   " << info.queued_messages << "\n"
                       << "Dropped messages:  " << info.dropped_messages << "\n"
                       << "Applied mutations: " << info.applied_mutations << "\n"
-                      << "Ignored mutations: " << info.ignored_mutations << "\n";
+                      << "Ignored mutations: " << info.ignored_mutations << "\n"
+                      << "Mutations sent:    " << info.mutations_sent << "\n"
+                      << "Mutations recv:    " << info.mutations_received << "\n"
+                      << "Conflicts resolved:" << info.conflicts_resolved << "\n"
+                      << "Anti-entropy syncs:" << info.anti_entropy_syncs << "\n"
+                      << "Replication lag:   " << info.replication_lag_ms << " ms\n"
+                      << "Tracked keys:      " << info.tracked_keys << "\n";
+            return 0;
+        }
+
+        case routes::ClusterSync.raw: {
+            uint64_t targeted = 0;
+            if (!client.clusterSync(&targeted)) {
+                std::cerr << "Error: could not trigger cluster sync on " << socket_path << "\n";
+                return 1;
+            }
+            std::cout << "OK (cluster sync triggered for " << targeted
+                      << " alive peer(s))\n";
             return 0;
         }
 

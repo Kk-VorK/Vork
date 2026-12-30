@@ -21,6 +21,19 @@ enum class PeerState : std::uint8_t {
     Dead = 2
 };
 
+enum class WriteMode : std::uint8_t {
+    Async = 0,
+    Majority = 1
+};
+
+[[nodiscard]] inline const char* writeModeName(WriteMode mode) noexcept {
+    switch (mode) {
+        case WriteMode::Async: return "async";
+        case WriteMode::Majority: return "majority";
+    }
+    return "async";
+}
+
 [[nodiscard]] inline const char* peerStateName(PeerState state) noexcept {
     switch (state) {
         case PeerState::Alive: return "ALIVE";
@@ -61,11 +74,16 @@ struct ClusterConfig {
     std::chrono::milliseconds suspect_timeout{1000};
     std::chrono::milliseconds dead_timeout{2500};
     std::size_t max_peer_queue{1024};
+    std::chrono::milliseconds sync_interval{5000};
+    WriteMode write_mode{WriteMode::Async};
+    std::chrono::milliseconds ack_timeout{2000};
+    std::chrono::milliseconds tombstone_ttl{std::chrono::hours(24)};
 
     // Reads VORK_CLUSTER_ENABLED, VORK_NODE_ID, VORK_CLUSTER_BIND,
     // VORK_CLUSTER_ADVERTISE, VORK_CLUSTER_SEEDS and VORK_CLUSTER_KEY (plus
-    // optional VORK_CLUSTER_HEARTBEAT_MS / SUSPECT_MS / DEAD_MS /
-    // QUEUE_MAX). Returns false with a diagnostic on invalid configuration.
+    // optional VORK_CLUSTER_HEARTBEAT_MS / SUSPECT_MS / DEAD_MS / QUEUE_MAX /
+    // SYNC_INTERVAL_MS / WRITE_QUORUM / ACK_TIMEOUT_MS / TOMBSTONE_TTL_MS).
+    // Returns false with a diagnostic on invalid configuration.
     [[nodiscard]] static bool fromEnvironment(ClusterConfig& out,
                                               std::string* error = nullptr);
 };
@@ -119,6 +137,14 @@ struct ClusterStatusInfo {
     std::uint64_t dropped_messages{0};
     std::uint64_t applied_mutations{0};
     std::uint64_t ignored_mutations{0};
+    std::uint64_t mutations_sent{0};
+    std::uint64_t mutations_received{0};
+    std::uint64_t conflicts_resolved{0};
+    std::uint64_t anti_entropy_syncs{0};
+    std::uint64_t replication_lag_ms{0};
+    std::uint64_t tracked_keys{0};
+    std::string write_mode{"async"};
+    std::uint64_t ack_timeout_ms{0};
     std::vector<ClusterPeerInfo> peers;
 };
 

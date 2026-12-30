@@ -1,5 +1,5 @@
 // src/http.cpp
-// Version: v2.10.0 — REST/JSON Plasma Membrane + Web Observability Panel
+// Version: v3.0.0 — REST/JSON Plasma Membrane + Web Observability Panel
 // Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
@@ -1321,7 +1321,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"vork-http\",\"version\":\"2.10.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"vork-http\",\"version\":\"3.0.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats
@@ -1365,6 +1365,14 @@ private:
                 << ",\"dropped_messages\":" << info.dropped_messages
                 << ",\"applied_mutations\":" << info.applied_mutations
                 << ",\"ignored_mutations\":" << info.ignored_mutations
+                << ",\"mutations_sent\":" << info.mutations_sent
+                << ",\"mutations_received\":" << info.mutations_received
+                << ",\"conflicts_resolved\":" << info.conflicts_resolved
+                << ",\"anti_entropy_syncs\":" << info.anti_entropy_syncs
+                << ",\"replication_lag_ms\":" << info.replication_lag_ms
+                << ",\"tracked_keys\":" << info.tracked_keys
+                << ",\"write_mode\":\"" << json_escape(info.write_mode) << "\""
+                << ",\"ack_timeout_ms\":" << info.ack_timeout_ms
                 << ",\"peers\":[";
             for (std::size_t i = 0; i < info.peers.size(); ++i) {
                 const auto& peer = info.peers[i];
@@ -1378,6 +1386,19 @@ private:
             }
             oss << "]}";
             return {200, "OK", "application/json", oss.str()};
+        }
+
+        // POST /v1/cluster/sync -> trigger an immediate anti-entropy round
+        if (method == "POST" && parts.size() == 3 && parts[0] == "v1" &&
+            parts[1] == "cluster" && parts[2] == "sync") {
+            uint64_t targeted = 0;
+            if (!client.clusterSync(&targeted)) {
+                return {502, "Bad Gateway", "application/json",
+                        R"({"ok":false,"error":"cluster_sync_failed"})"};
+            }
+            return {200, "OK", "application/json",
+                    "{\"ok\":true,\"sync\":true,\"targeted_peers\":" +
+                    std::to_string(targeted) + "}"};
         }
 
         // GET /v1/hardware -> live Moment snapshot from the Raspberry Pi 5
@@ -1606,6 +1627,12 @@ private:
                 }
 
                 if (!client.put(table, key, *cell)) {
+                    const std::string error = client.lastError();
+                    if (error.rfind("cluster write quorum", 0) == 0) {
+                        return {503, "Service Unavailable", "application/json",
+                                "{\"ok\":false,\"error\":\"quorum_not_reached\",\"detail\":\"" +
+                                    json_escape(error) + "\"}"};
+                    }
                     return {502, "Bad Gateway", "application/json", R"({"ok":false,"error":"put_failed"})"};
                 }
                 return {200, "OK", "application/json",
@@ -1617,6 +1644,12 @@ private:
 
             if (method == "DELETE") {
                 if (!client.erase(table, key)) {
+                    const std::string error = client.lastError();
+                    if (error.rfind("cluster write quorum", 0) == 0) {
+                        return {503, "Service Unavailable", "application/json",
+                                "{\"ok\":false,\"error\":\"quorum_not_reached\",\"detail\":\"" +
+                                    json_escape(error) + "\"}"};
+                    }
                     return {404, "Not Found", "application/json", R"({"ok":false,"error":"key_not_found"})"};
                 }
                 return {200, "OK", "application/json",

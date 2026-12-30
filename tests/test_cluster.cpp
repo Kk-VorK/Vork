@@ -54,7 +54,8 @@ bool waitFor(Fn&& fn, int timeout_ms = 6000) {
 std::vector<std::string> clusterEnvironment(const std::string& id,
                                             uint16_t port,
                                             const std::string& seeds,
-                                            std::string_view key) {
+                                            std::string_view key,
+                                            const std::vector<std::string>& extra = {}) {
     std::vector<std::string> env = {
         "VORK_CLUSTER_ENABLED=true",
         "VORK_NODE_ID=" + id,
@@ -64,9 +65,11 @@ std::vector<std::string> clusterEnvironment(const std::string& id,
         "VORK_CLUSTER_HEARTBEAT_MS=50",
         "VORK_CLUSTER_SUSPECT_MS=200",
         "VORK_CLUSTER_DEAD_MS=700",
-        "VORK_CLUSTER_QUEUE_MAX=64"
+        "VORK_CLUSTER_QUEUE_MAX=64",
+        "VORK_CLUSTER_SYNC_INTERVAL_MS=400"
     };
     if (!seeds.empty()) env.push_back("VORK_CLUSTER_SEEDS=" + seeds);
+    for (const auto& entry : extra) env.push_back(entry);
     return env;
 }
 
@@ -87,13 +90,14 @@ struct ClusterHarness {
     TestNode* startNode(const std::string& id,
                         const std::string& seeds,
                         std::string_view key = kClusterKeyA,
-                        uint16_t port = 0) {
+                        uint16_t port = 0,
+                        const std::vector<std::string>& extra = {}) {
         auto node = std::make_unique<TestNode>();
         node->id = id;
         node->socket = tmp.path / (id + ".sock");
         node->data = tmp.path / (id + ".data");
         node->cluster_port = port != 0 ? port : freePort();
-        const auto env = clusterEnvironment(id, node->cluster_port, seeds, key);
+        const auto env = clusterEnvironment(id, node->cluster_port, seeds, key, extra);
         node->daemon = Process::launch(
             {VORK_BIN_VORKD, "--socket", node->socket.string(),
              "--data-dir", node->data.string(), "--save-interval", "1"},
@@ -107,6 +111,24 @@ struct ClusterHarness {
         TestNode* raw = node.get();
         nodes.push_back(std::move(node));
         return raw;
+    }
+
+    bool restartNode(TestNode* node,
+                     const std::string& seeds,
+                     std::string_view key = kClusterKeyA,
+                     const std::vector<std::string>& extra = {}) {
+        if (!node) return false;
+        node->daemon.stop();
+        std::error_code ec;
+        std::filesystem::remove(node->socket, ec);
+        const auto env =
+            clusterEnvironment(node->id, node->cluster_port, seeds, key, extra);
+        node->daemon = Process::launch(
+            {VORK_BIN_VORKD, "--socket", node->socket.string(),
+             "--data-dir", node->data.string(), "--save-interval", "1"},
+            env, (tmp.path / (node->id + ".log")).string());
+        return waitForSocket(node->socket, 4000) &&
+               waitForPort(node->cluster_port, 4000);
     }
 };
 
@@ -422,6 +444,13 @@ VORK_TEST("cluster/status_ipc_cli_http_and_standalone_default") {
     CHECK(cli_enabled.code == 0);
     CHECK(cli_enabled.text.find("enabled") != std::string::npos);
     CHECK(cli_enabled.text.find("node-http") != std::string::npos);
+    CHECK(cli_enabled.text.find("Write quorum") != std::string::npos);
+    CHECK(cli_enabled.text.find("Anti-entropy syncs") != std::string::npos);
+
+    const auto cli_sync = Process::run(
+        {VORK_BIN_VORK_CLI, "cluster", "sync", "--sock", node->socket.string()});
+    CHECK(cli_sync.code == 0);
+    CHECK(cli_sync.text.find("0 alive peer") != std::string::npos);
 
     const std::string token =
         "cluster-status-token-0123456789abcdef0123456789abcdef";
@@ -444,5 +473,165 @@ VORK_TEST("cluster/status_ipc_cli_http_and_standalone_default") {
     CHECK(authorized.body.find("\"enabled\":true") != std::string::npos);
     CHECK(authorized.body.find("\"node_id\":\"node-http\"") != std::string::npos);
     CHECK(authorized.body.find("\"peers\":[") != std::string::npos);
+    CHECK(authorized.body.find("\"write_mode\":\"async\"") != std::string::npos);
+    CHECK(authorized.body.find("\"mutations_sent\":") != std::string::npos);
+    CHECK(authorized.body.find("\"mutations_received\":") != std::string::npos);
+    CHECK(authorized.body.find("\"conflicts_resolved\":") != std::string::npos);
+    CHECK(authorized.body.find("\"anti_entropy_syncs\":") != std::string::npos);
+    CHECK(authorized.body.find("\"replication_lag_ms\":") != std::string::npos);
+    CHECK(authorized.body.find("\"ack_timeout_ms\":") != std::string::npos);
+
+    const auto sync_unauthorized = httpRequest(http_port, "POST", "/v1/cluster/sync");
+    CHECK(sync_unauthorized.status == 401);
+    const auto sync_authorized =
+        httpRequest(http_port, "POST", "/v1/cluster/sync", token);
+    CHECK(sync_authorized.status == 200);
+    CHECK(sync_authorized.body.find("\"sync\":true") != std::string::npos);
     http.stop();
+}
+
+VORK_TEST("cluster/anti_entropy_partition_reconnect_convergence") {
+    ClusterHarness harness("cluster_partition");
+    const uint16_t port_a = freePort();
+    REQUIRE(port_a != 0);
+    TestNode* node_a = harness.startNode("node-a", "", kClusterKeyA, port_a);
+    REQUIRE(node_a != nullptr);
+    const std::string seeds = "127.0.0.1:" + std::to_string(port_a);
+    TestNode* node_b = harness.startNode("node-b", seeds, kClusterKeyA);
+    REQUIRE(node_b != nullptr);
+
+    VorClient client_a("default", node_a->socket.string());
+    VorClient client_b("default", node_b->socket.string());
+    REQUIRE(waitForAlivePeers(client_a, 1));
+    REQUIRE(waitForAlivePeers(client_b, 1));
+
+    // Seed state on both nodes before the partition.
+    REQUIRE(client_a.put("default", "k-update", std::string("v1")));
+    REQUIRE(client_a.put("default", "k-delete", std::string("d1")));
+    REQUIRE(client_a.put("default", "k-stable", std::string("s1")));
+    REQUIRE(waitForString(client_b, "k-update", "v1"));
+    REQUIRE(waitForString(client_b, "k-delete", "d1"));
+    REQUIRE(waitForString(client_b, "k-stable", "s1"));
+
+    // Partition B by stopping it; A then updates, deletes and adds keys.
+    node_b->daemon.stop();
+    REQUIRE(waitFor([&] {
+        return statusHasPeer(client_a, "node-b", cluster::PeerState::Dead);
+    }, 6000));
+    REQUIRE(client_a.put("default", "k-update", std::string("v2")));
+    REQUIRE(client_a.erase("default", "k-delete"));
+    REQUIRE(client_a.put("default", "k-new", std::string("n1")));
+
+    // Reconnect B with its old persisted data (including the deleted key).
+    REQUIRE(harness.restartNode(node_b, seeds, kClusterKeyA));
+    VorClient client_b2("default", node_b->socket.string());
+    REQUIRE(waitFor([&] { return client_b2.ping(); }, 4000));
+    REQUIRE(waitFor([&] {
+        return statusHasPeer(client_a, "node-b", cluster::PeerState::Alive);
+    }, 8000));
+    REQUIRE(waitForAlivePeers(client_b2, 1));
+
+    // Manual anti-entropy trigger through the CLI works and reports the peer.
+    const auto sync_cli = Process::run(
+        {VORK_BIN_VORK_CLI, "cluster", "sync", "--sock", node_a->socket.string()});
+    CHECK(sync_cli.code == 0);
+    CHECK(sync_cli.text.find("1 alive peer") != std::string::npos);
+
+    // Missed PUT, UPDATE and DEL all converge; the deleted key is not
+    // resurrected from B's stale persisted copy.
+    REQUIRE(waitForString(client_b2, "k-update", "v2", 8000));
+    REQUIRE(waitForString(client_b2, "k-new", "n1", 8000));
+    REQUIRE(waitForMissing(client_b2, "default", "k-delete", 8000));
+    REQUIRE(waitForString(client_b2, "k-stable", "s1", 8000));
+
+    std::string value;
+    CHECK(getString(client_a, "default", "k-update", value) && value == "v2");
+    VorCell removed{};
+    CHECK(!client_a.get("default", "k-delete", removed));
+    CHECK(getString(client_a, "default", "k-new", value) && value == "n1");
+
+    cluster::ClusterStatusInfo status_a;
+    REQUIRE(client_a.clusterStatus(status_a));
+    CHECK(status_a.mutations_sent > 0);
+    CHECK(status_a.anti_entropy_syncs > 0);
+    CHECK(status_a.tracked_keys >= 3);
+}
+
+VORK_TEST("cluster/quorum_writes_majority_and_rejection") {
+    ClusterHarness harness("cluster_quorum");
+    const std::vector<std::string> quorum_env = {
+        "VORK_CLUSTER_WRITE_QUORUM=majority",
+        "VORK_CLUSTER_ACK_TIMEOUT_MS=150"
+    };
+    const uint16_t port_a = freePort();
+    REQUIRE(port_a != 0);
+    TestNode* node_a =
+        harness.startNode("node-a", "", kClusterKeyA, port_a, quorum_env);
+    REQUIRE(node_a != nullptr);
+    const std::string seeds = "127.0.0.1:" + std::to_string(port_a);
+    TestNode* node_b = harness.startNode("node-b", seeds, kClusterKeyA, 0, quorum_env);
+    TestNode* node_c = harness.startNode("node-c", seeds, kClusterKeyA, 0, quorum_env);
+    REQUIRE(node_b != nullptr);
+    REQUIRE(node_c != nullptr);
+
+    VorClient client_a("default", node_a->socket.string());
+    VorClient client_b("default", node_b->socket.string());
+    VorClient client_c("default", node_c->socket.string());
+    REQUIRE(waitForAlivePeers(client_a, 2));
+    REQUIRE(waitForAlivePeers(client_b, 2));
+    REQUIRE(waitForAlivePeers(client_c, 2));
+
+    cluster::ClusterStatusInfo status_a;
+    REQUIRE(client_a.clusterStatus(status_a));
+    CHECK(status_a.write_mode == "majority");
+    CHECK(status_a.ack_timeout_ms == 150);
+
+    // Majority (3 of 3) alive: quorum write succeeds and replicates.
+    REQUIRE(client_a.put("default", "q1", std::string("v1")));
+    REQUIRE(waitForString(client_b, "q1", "v1"));
+    REQUIRE(waitForString(client_c, "q1", "v1"));
+
+    // Concurrent writes still commit with a live majority and converge.
+    REQUIRE(client_a.put("default", "race", std::string("from-a")));
+    REQUIRE(client_c.put("default", "race", std::string("from-c")));
+    std::string converged;
+    REQUIRE(waitFor([&] {
+        std::string a, b, c;
+        if (!getString(client_a, "default", "race", a) ||
+            !getString(client_b, "default", "race", b) ||
+            !getString(client_c, "default", "race", c)) {
+            return false;
+        }
+        if (a != b || b != c) return false;
+        converged = a;
+        return true;
+    }, 8000));
+
+    // Stop C: A+B remain a majority of the three known members.
+    node_c->daemon.stop();
+    REQUIRE(waitFor([&] {
+        return statusHasPeer(client_a, "node-c", cluster::PeerState::Dead);
+    }, 6000));
+    REQUIRE(client_a.put("default", "q2", std::string("v2")));
+    REQUIRE(waitForString(client_b, "q2", "v2"));
+
+    cluster::ClusterStatusInfo status_b;
+    REQUIRE(client_b.clusterStatus(status_b));
+    CHECK(status_b.mutations_sent > 0 || status_b.mutations_received > 0);
+    CHECK(status_b.mutations_received > 0);
+    CHECK(status_b.anti_entropy_syncs > 0);
+    CHECK(status_b.tracked_keys >= 2);
+    CHECK(status_b.conflicts_resolved > 0);
+    cluster::ClusterStatusInfo status_a_after;
+    REQUIRE(client_a.clusterStatus(status_a_after));
+    CHECK(status_a_after.mutations_sent > 0);
+
+    // Stop B: only 1 of 3 is alive, so majority writes are rejected with a
+    // clear error instead of silently succeeding.
+    node_b->daemon.stop();
+    REQUIRE(waitFor([&] {
+        return statusHasPeer(client_a, "node-b", cluster::PeerState::Dead);
+    }, 6000));
+    CHECK(!client_a.put("default", "q3", std::string("v3")));
+    CHECK(client_a.lastError().find("quorum") != std::string::npos);
 }

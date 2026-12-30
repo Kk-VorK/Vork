@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are applied to the latest `v2.x` release line. The current
-supported release is **Vork v2.10.0** (formerly `klib`).
+supported release is **Vork v3.0.0** (formerly `klib`).
 
 ## Reporting a vulnerability
 

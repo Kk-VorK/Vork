@@ -38,6 +38,7 @@ private:
     mutable std::mutex mtx_socket_;
     platform::SocketHandle sock_fd_{platform::kInvalidSocket};
     uint32_t seq_counter_{1};
+    mutable std::string last_error_;
 
     void closeConnectionLocked() noexcept {
         if (sock_fd_ != platform::kInvalidSocket) {
@@ -154,6 +155,7 @@ public:
 
     [[nodiscard]] const std::string& vault() const noexcept { return vault_; }
     [[nodiscard]] const std::string& socketPath() const noexcept { return socket_path_; }
+    [[nodiscard]] const std::string& lastError() const noexcept { return last_error_; }
 
     [[nodiscard]] bool ping() {
         OpCode resp_op{};
@@ -288,7 +290,11 @@ public:
             out.peers.push_back(std::move(p));
         }
         if (!r.readU64(out.queued_messages) || !r.readU64(out.dropped_messages) ||
-            !r.readU64(out.applied_mutations) || !r.readU64(out.ignored_mutations)) {
+            !r.readU64(out.applied_mutations) || !r.readU64(out.ignored_mutations) ||
+            !r.readU64(out.mutations_sent) || !r.readU64(out.mutations_received) ||
+            !r.readU64(out.conflicts_resolved) || !r.readU64(out.anti_entropy_syncs) ||
+            !r.readU64(out.replication_lag_ms) || !r.readU64(out.tracked_keys) ||
+            !r.readString(out.write_mode) || !r.readU64(out.ack_timeout_ms)) {
             return false;
         }
         out.alive_peers = 0;
@@ -298,6 +304,23 @@ public:
             if (p.state == vork::cluster::PeerState::Alive) ++out.alive_peers;
             else if (p.state == vork::cluster::PeerState::Suspect) ++out.suspect_peers;
             else ++out.dead_peers;
+        }
+        return true;
+    }
+
+    // Trigger an immediate anti-entropy digest exchange with all alive peers.
+    bool clusterSync(uint64_t* targeted_peers = nullptr) {
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        if (!transact(routes::ClusterSync, {}, resp_op, resp) ||
+            resp_op != OpCode::OK) {
+            return false;
+        }
+        if (targeted_peers != nullptr) {
+            BufferReader r(resp);
+            uint64_t targeted = 0;
+            if (!r.readU64(targeted)) return false;
+            *targeted_peers = targeted;
         }
         return true;
     }
@@ -379,7 +402,18 @@ public:
         w.writeCell(value);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(routes::Put, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        last_error_.clear();
+        if (transact(routes::Put, std::move(w).extract(), resp_op, resp) &&
+            resp_op == OpCode::OK) {
+            return true;
+        }
+        if (resp_op == OpCode::ERR_INTERNAL && !resp.empty()) {
+            BufferReader r(resp);
+            std::string message;
+            if (r.readString(message)) last_error_ = std::move(message);
+        }
+        if (last_error_.empty()) last_error_ = "put_failed";
+        return false;
     }
 
     bool get(std::string_view table, std::string_view key, VorCell& output) {
@@ -403,7 +437,18 @@ public:
         w.writeString(key);
         OpCode resp_op{};
         std::vector<uint8_t> resp;
-        return transact(routes::Erase, std::move(w).extract(), resp_op, resp) && resp_op == OpCode::OK;
+        last_error_.clear();
+        if (transact(routes::Erase, std::move(w).extract(), resp_op, resp) &&
+            resp_op == OpCode::OK) {
+            return true;
+        }
+        if (resp_op == OpCode::ERR_INTERNAL && !resp.empty()) {
+            BufferReader r(resp);
+            std::string message;
+            if (r.readString(message)) last_error_ = std::move(message);
+        }
+        if (last_error_.empty()) last_error_ = "erase_failed";
+        return false;
     }
 
     [[nodiscard]] bool contains(std::string_view key, std::string_view table = VorDB::DEFAULT_TABLE) {

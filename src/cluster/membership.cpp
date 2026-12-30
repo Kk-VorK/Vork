@@ -6,13 +6,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <string_view>
@@ -428,6 +431,41 @@ bool ClusterConfig::fromEnvironment(ClusterConfig& out, std::string* error) {
         }
         cfg.max_peer_queue = static_cast<std::size_t>(value);
     }
+    if (const char* raw = platform::env_value("VORK_CLUSTER_SYNC_INTERVAL_MS", nullptr)) {
+        std::uint64_t value = 0;
+        if (!parseUint64(trimView(raw), value) || value < 10 || value > 3'600'000) {
+            return fail("invalid VORK_CLUSTER_SYNC_INTERVAL_MS");
+        }
+        cfg.sync_interval = std::chrono::milliseconds(value);
+    }
+    if (const char* raw = platform::env_value("VORK_CLUSTER_WRITE_QUORUM", nullptr)) {
+        std::string mode = trimView(raw);
+        for (char& c : mode) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (mode == "async" || mode == "async_ack" || mode == "local") {
+            cfg.write_mode = WriteMode::Async;
+        } else if (mode == "majority" || mode == "quorum") {
+            cfg.write_mode = WriteMode::Majority;
+        } else {
+            return fail("invalid VORK_CLUSTER_WRITE_QUORUM (expected async, majority or quorum)");
+        }
+    }
+    if (const char* raw = platform::env_value("VORK_CLUSTER_ACK_TIMEOUT_MS", nullptr)) {
+        std::uint64_t value = 0;
+        if (!parseUint64(trimView(raw), value) || value < 10 || value > 600'000) {
+            return fail("invalid VORK_CLUSTER_ACK_TIMEOUT_MS");
+        }
+        cfg.ack_timeout = std::chrono::milliseconds(value);
+    }
+    if (const char* raw = platform::env_value("VORK_CLUSTER_TOMBSTONE_TTL_MS", nullptr)) {
+        std::uint64_t value = 0;
+        if (!parseUint64(trimView(raw), value) || value < 10 ||
+            value > 30ULL * 24ULL * 60ULL * 60ULL * 1000ULL) {
+            return fail("invalid VORK_CLUSTER_TOMBSTONE_TTL_MS");
+        }
+        cfg.tombstone_ttl = std::chrono::milliseconds(value);
+    }
 
     out = cfg;
     if (error) error->clear();
@@ -689,6 +727,7 @@ struct ClusterNode::Impl {
     void handleInboundFrame(const std::shared_ptr<PeerConnection>& conn,
                             const std::vector<std::uint8_t>& payload) {
         FrameHandler handler;
+        PeerAliveHandler alive_cb;
         const auto now = Clock::now();
         {
             std::lock_guard lock(mtx);
@@ -696,11 +735,15 @@ struct ClusterNode::Impl {
             if (conn_it == conns.end() || conn_it->second != conn) return;
             auto peer_it = peers.find(conn->peer_id);
             if (peer_it != peers.end()) {
+                if (peer_it->second.state != PeerState::Alive) {
+                    alive_cb = alive_handler;
+                }
                 peer_it->second.last_seen = now;
                 peer_it->second.state = PeerState::Alive;
             }
             handler = frame_handler;
         }
+        if (alive_cb) alive_cb(conn->peer_id);
         if (payload.empty()) return;
         if (payload[0] == kMsgGossip) {
             GossipMessage gossip;
@@ -1073,6 +1116,11 @@ bool ClusterNode::sendToPeer(std::string_view peer_id,
     return impl_->enqueue(conn, payload);
 }
 
+std::size_t ClusterNode::memberCount() const {
+    std::lock_guard lock(impl_->mtx);
+    return impl_->peers.size() + 1;
+}
+
 std::vector<std::string> ClusterNode::alivePeerIds() const {
     std::lock_guard lock(impl_->mtx);
     std::vector<std::string> ids;
@@ -1094,6 +1142,8 @@ ClusterStatusInfo ClusterNode::status() const {
     info.heartbeat_ms = static_cast<std::uint64_t>(impl_->cfg.heartbeat_interval.count());
     info.suspect_timeout_ms = static_cast<std::uint64_t>(impl_->cfg.suspect_timeout.count());
     info.dead_timeout_ms = static_cast<std::uint64_t>(impl_->cfg.dead_timeout.count());
+    info.write_mode = writeModeName(impl_->cfg.write_mode);
+    info.ack_timeout_ms = static_cast<std::uint64_t>(impl_->cfg.ack_timeout.count());
 
     const auto now = Clock::now();
     std::vector<std::shared_ptr<PeerConnection>> conns;

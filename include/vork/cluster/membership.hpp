@@ -45,6 +45,8 @@ public:
                                   std::span<const std::uint8_t> payload);
 
     [[nodiscard]] std::vector<std::string> alivePeerIds() const;
+    // Number of cluster members currently known to this node (self + peers).
+    [[nodiscard]] std::size_t memberCount() const;
     [[nodiscard]] ClusterStatusInfo status() const;
     [[nodiscard]] const ClusterConfig& config() const noexcept;
 

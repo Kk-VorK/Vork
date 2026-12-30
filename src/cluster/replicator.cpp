@@ -3,48 +3,77 @@
 #include "vork/ipc/protocol.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <span>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace vork::cluster {
 namespace {
 
 constexpr std::uint8_t kMsgMutation = 0x40;
 constexpr std::uint8_t kMsgSync = 0x41;
+constexpr std::uint8_t kMsgDigest = 0x42;
+constexpr std::uint8_t kMsgRequest = 0x43;
+constexpr std::uint8_t kMsgAck = 0x44;
 constexpr std::size_t kMaxSyncEntries = 4096;
+constexpr std::size_t kMaxRequestEntries = 2048;
+constexpr std::size_t kMaxDigestChunks = 4096;
+constexpr std::size_t kMaxDigestChunkEntries = 64;
 constexpr std::size_t kSyncChunkEntries = 64;
 constexpr std::size_t kSyncChunkBytes = 512 * 1024;
+
+std::uint64_t nowWallNs() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    return ns > 0 ? static_cast<std::uint64_t>(ns) : 0;
+}
+
+void writeVersion(ipc::BufferWriter& w, const HlcTimestamp& version) {
+    w.writeU64(version.physical_ns);
+    w.writeU32(version.logical);
+    w.writeString(version.node_id);
+}
+
+bool readVersion(ipc::BufferReader& r, HlcTimestamp& out) {
+    std::uint32_t logical = 0;
+    if (!r.readU64(out.physical_ns) || !r.readU32(logical) ||
+        !r.readString(out.node_id)) {
+        return false;
+    }
+    out.logical = logical;
+    return !out.node_id.empty() && out.node_id.size() <= 128;
+}
 
 void writeMutationBody(ipc::BufferWriter& w, const ReplicaMutation& m) {
     w.writeU8(static_cast<std::uint8_t>(m.op));
     w.writeString(m.vault);
     w.writeString(m.table);
     w.writeString(m.key);
-    w.writeU64(m.version.physical_ns);
-    w.writeU32(m.version.logical);
-    w.writeString(m.version.node_id);
+    writeVersion(w, m.version);
     if (m.op == ReplicaOp::Put) w.writeCell(m.value);
 }
 
 bool readMutationBody(ipc::BufferReader& r, ReplicaMutation& out) {
     std::uint8_t op_raw = 0;
-    std::uint32_t logical = 0;
     if (!r.readU8(op_raw) || (op_raw != static_cast<std::uint8_t>(ReplicaOp::Put) &&
                               op_raw != static_cast<std::uint8_t>(ReplicaOp::Erase))) {
         return false;
     }
     out.op = static_cast<ReplicaOp>(op_raw);
     if (!r.readString(out.vault) || !r.readString(out.table) ||
-        !r.readString(out.key) || !r.readU64(out.version.physical_ns) ||
-        !r.readU32(logical) || !r.readString(out.version.node_id)) {
+        !r.readString(out.key) || !readVersion(r, out.version)) {
         return false;
     }
-    out.version.logical = logical;
     if (!ipc::isValidVaultName(out.vault) || !ipc::isValidTableName(out.table) ||
-        !ipc::isValidKey(out.key) || out.version.node_id.empty() ||
-        out.version.node_id.size() > 128) {
+        !ipc::isValidKey(out.key)) {
         return false;
     }
     if (out.op == ReplicaOp::Put) {
@@ -53,16 +82,59 @@ bool readMutationBody(ipc::BufferReader& r, ReplicaMutation& out) {
     return true;
 }
 
+bool readDigestEntry(ipc::BufferReader& r, ReplicaMutation& out) {
+    std::uint8_t op_raw = 0;
+    if (!r.readU8(op_raw) || (op_raw != static_cast<std::uint8_t>(ReplicaOp::Put) &&
+                              op_raw != static_cast<std::uint8_t>(ReplicaOp::Erase))) {
+        return false;
+    }
+    out.op = static_cast<ReplicaOp>(op_raw);
+    if (!r.readString(out.vault) || !r.readString(out.table) ||
+        !r.readString(out.key) || !readVersion(r, out.version)) {
+        return false;
+    }
+    return ipc::isValidVaultName(out.vault) && ipc::isValidTableName(out.table) &&
+           ipc::isValidKey(out.key);
+}
+
+std::size_t approxMutationBytes(const ReplicaMutation& m) {
+    std::size_t estimate = m.vault.size() + m.table.size() + m.key.size() +
+                           m.version.node_id.size() + 64;
+    if (m.op == ReplicaOp::Put) {
+        std::visit([&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, std::string> ||
+                          std::is_same_v<T, std::vector<std::uint8_t>>) {
+                estimate += v.size();
+            }
+        }, m.value);
+    }
+    return estimate;
+}
+
 } // namespace
 
-Replicator::Replicator(std::string node_id, ApplyFn apply,
-                       AlivePeersFn alive_peers, SendFn send)
+Replicator::Replicator(std::string node_id,
+                       WriteMode write_mode,
+                       std::chrono::milliseconds ack_timeout,
+                       std::chrono::milliseconds tombstone_ttl,
+                       ApplyFn apply,
+                       AlivePeersFn alive_peers,
+                       SendFn send,
+                       MemberCountFn member_count)
     : clock_(std::move(node_id)),
+      write_mode_(write_mode),
+      ack_timeout_(ack_timeout),
+      tombstone_ttl_(tombstone_ttl),
       apply_(std::move(apply)),
       alive_peers_(std::move(alive_peers)),
-      send_(std::move(send)) {}
+      send_(std::move(send)),
+      member_count_(std::move(member_count)) {}
 
-Replicator::~Replicator() = default;
+Replicator::~Replicator() {
+    std::lock_guard lock(ack_mtx_);
+    pending_acks_.clear();
+}
 
 std::string Replicator::stateKey(std::string_view vault,
                                  std::string_view table,
@@ -77,9 +149,11 @@ std::string Replicator::stateKey(std::string_view vault,
     return out;
 }
 
-std::vector<std::uint8_t> Replicator::encodeMutation(const ReplicaMutation& m) {
+std::vector<std::uint8_t> Replicator::encodeMutation(const ReplicaMutation& m,
+                                                     std::uint64_t ack_id) {
     ipc::BufferWriter w;
     w.writeU8(kMsgMutation);
+    w.writeU64(ack_id);
     writeMutationBody(w, m);
     return std::move(w).extract();
 }
@@ -93,122 +167,181 @@ std::vector<std::uint8_t> Replicator::encodeSync(
     return std::move(w).extract();
 }
 
-bool Replicator::decodePayload(std::span<const std::uint8_t> payload,
-                               std::vector<ReplicaMutation>& out) {
-    out.clear();
-    if (payload.empty()) return false;
-    ipc::BufferReader r(payload);
-    std::uint8_t type = 0;
-    if (!r.readU8(type)) return false;
-    std::uint32_t count = 1;
-    if (type == kMsgMutation) {
-        count = 1;
-    } else if (type == kMsgSync) {
-        if (!r.readU32(count) || count == 0 || count > kMaxSyncEntries) return false;
-    } else {
-        return false;
+std::vector<std::uint8_t> Replicator::encodeDigest(
+    const std::vector<DigestEntry>& entries,
+    std::uint64_t snapshot_id,
+    std::uint32_t total_chunks,
+    std::uint32_t chunk_index) {
+    // DigestEntry shares the ReplicaMutation wire layout (without the value).
+    ipc::BufferWriter w;
+    w.writeU8(kMsgDigest);
+    w.writeU64(snapshot_id);
+    w.writeU32(total_chunks);
+    w.writeU32(chunk_index);
+    w.writeU32(static_cast<std::uint32_t>(entries.size()));
+    for (const auto& e : entries) {
+        w.writeU8(static_cast<std::uint8_t>(e.op));
+        w.writeString(e.vault);
+        w.writeString(e.table);
+        w.writeString(e.key);
+        writeVersion(w, e.version);
     }
-    out.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        ReplicaMutation m;
-        if (!readMutationBody(r, m)) {
-            out.clear();
-            return false;
+    return std::move(w).extract();
+}
+
+std::vector<std::uint8_t> Replicator::encodeRequest(
+    const std::vector<MutationRef>& refs) {
+    ipc::BufferWriter w;
+    w.writeU8(kMsgRequest);
+    w.writeU32(static_cast<std::uint32_t>(refs.size()));
+    for (const auto& ref : refs) {
+        w.writeString(ref.vault);
+        w.writeString(ref.table);
+        w.writeString(ref.key);
+    }
+    return std::move(w).extract();
+}
+
+std::vector<std::uint8_t> Replicator::encodeAck(std::uint64_t ack_id) {
+    ipc::BufferWriter w;
+    w.writeU8(kMsgAck);
+    w.writeU64(ack_id);
+    return std::move(w).extract();
+}
+
+void Replicator::cleanupTombstonesLocked(std::uint64_t now_wall_ns) {
+    if (tombstone_ttl_.count() <= 0) return;
+    const auto ttl_ns = static_cast<std::uint64_t>(tombstone_ttl_.count()) *
+                        1'000'000ULL;
+    for (auto it = state_.begin(); it != state_.end();) {
+        const auto& m = it->second.mutation;
+        bool expired = false;
+        if (m.op == ReplicaOp::Erase && m.version.physical_ns != 0 &&
+            now_wall_ns > m.version.physical_ns) {
+            expired = (now_wall_ns - m.version.physical_ns) > ttl_ns;
         }
-        out.push_back(std::move(m));
+        if (expired) {
+            it = state_.erase(it);
+        } else {
+            ++it;
+        }
     }
-    if (r.remaining() != 0) {
-        out.clear();
-        return false;
-    }
-    return true;
 }
 
-void Replicator::recordLocalPut(std::string_view vault,
-                                std::string_view table,
-                                std::string_view key,
-                                const VorCell& value) {
-    ReplicaMutation mutation;
-    mutation.op = ReplicaOp::Put;
-    mutation.vault = std::string(vault);
-    mutation.table = std::string(table);
-    mutation.key = std::string(key);
-    mutation.value = value;
+std::vector<ReplicaMutation> Replicator::snapshotState() {
+    const auto now_ns = nowWallNs();
+    std::vector<ReplicaMutation> snapshot;
     {
         std::lock_guard lock(mtx_);
-        mutation.version = clock_.now();
-        state_[stateKey(vault, table, key)] = Entry{mutation};
+        cleanupTombstonesLocked(now_ns);
+        snapshot.reserve(state_.size());
+        for (const auto& [_, entry] : state_) {
+            snapshot.push_back(entry.mutation);
+        }
     }
-    broadcast(mutation, {});
+    return snapshot;
 }
 
-void Replicator::recordLocalErase(std::string_view vault,
-                                  std::string_view table,
-                                  std::string_view key) {
-    ReplicaMutation mutation;
-    mutation.op = ReplicaOp::Erase;
-    mutation.vault = std::string(vault);
-    mutation.table = std::string(table);
-    mutation.key = std::string(key);
-    {
-        std::lock_guard lock(mtx_);
-        mutation.version = clock_.now();
-        state_[stateKey(vault, table, key)] = Entry{mutation};
-    }
-    broadcast(mutation, {});
-}
+void Replicator::sendDigestToPeer(std::string_view peer_id,
+                                  const std::vector<ReplicaMutation>& snapshot,
+                                  std::uint64_t snapshot_id) {
+    if (peer_id.empty() || !send_) return;
 
-void Replicator::broadcast(const ReplicaMutation& mutation,
-                           std::string_view except_peer) {
-    if (!alive_peers_ || !send_) return;
-    const auto peers = alive_peers_();
-    if (peers.empty()) return;
-    const auto frame = encodeMutation(mutation);
+    std::vector<std::vector<DigestEntry>> chunks;
+    if (!snapshot.empty()) {
+        std::vector<DigestEntry> current;
+        std::size_t approx_bytes = 0;
+        for (const auto& m : snapshot) {
+            DigestEntry entry;
+            entry.op = m.op;
+            entry.vault = m.vault;
+            entry.table = m.table;
+            entry.key = m.key;
+            entry.version = m.version;
+            const std::size_t estimate = approxMutationBytes(m);
+            if (!current.empty() &&
+                (current.size() >= kMaxDigestChunkEntries ||
+                 approx_bytes + estimate > kSyncChunkBytes)) {
+                chunks.push_back(std::move(current));
+                current.clear();
+                approx_bytes = 0;
+            }
+            current.push_back(std::move(entry));
+            approx_bytes += estimate;
+        }
+        if (!current.empty()) chunks.push_back(std::move(current));
+    }
+
+    if (chunks.empty()) {
+        const auto frame = encodeDigest({}, snapshot_id, 0, 0);
+        if (send_(peer_id, frame)) {
+            std::lock_guard lock(mtx_);
+            ++sent_;
+            ++anti_entropy_syncs_;
+        }
+        return;
+    }
+    if (chunks.size() > kMaxDigestChunks) {
+        // Avoid unbounded digest amplification; periodic rounds retry state.
+        chunks.resize(kMaxDigestChunks);
+    }
+
+    const auto total_chunks = static_cast<std::uint32_t>(chunks.size());
     std::uint64_t accepted = 0;
-    for (const auto& peer : peers) {
-        if (peer.empty() || peer == except_peer) continue;
-        if (send_(peer, frame)) ++accepted;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        const auto frame = encodeDigest(chunks[i], snapshot_id, total_chunks,
+                                        static_cast<std::uint32_t>(i));
+        if (send_(peer_id, frame)) ++accepted;
     }
     if (accepted > 0) {
         std::lock_guard lock(mtx_);
         sent_ += accepted;
+        ++anti_entropy_syncs_;
     }
 }
 
-void Replicator::onPeerAlive(std::string_view peer_id) {
-    if (peer_id.empty() || !send_) return;
-    std::vector<ReplicaMutation> entries;
-    {
-        std::lock_guard lock(mtx_);
-        entries.reserve(state_.size());
-        for (const auto& [_, entry] : state_) {
-            entries.push_back(entry.mutation);
-        }
-    }
-    if (entries.empty()) return;
-
-    std::uint64_t accepted = 0;
+void Replicator::sendSyncToPeer(std::string_view peer_id,
+                                const std::vector<ReplicaMutation>& mutations) {
+    if (peer_id.empty() || mutations.empty() || !send_) return;
     std::size_t index = 0;
-    while (index < entries.size()) {
+    std::uint64_t accepted_frames = 0;
+    std::uint64_t sent_entries = 0;
+    while (index < mutations.size()) {
         std::vector<ReplicaMutation> chunk;
         std::size_t approx_bytes = 0;
-        while (index < entries.size() && chunk.size() < kSyncChunkEntries) {
-            const auto& m = entries[index];
-            std::size_t estimate = m.vault.size() + m.table.size() + m.key.size() +
-                                   m.version.node_id.size() + 64;
-            if (m.op == ReplicaOp::Put) {
-                std::visit([&](const auto& v) {
-                    using T = std::decay_t<decltype(v)>;
-                    if constexpr (std::is_same_v<T, std::string>) estimate += v.size();
-                    else if constexpr (std::is_same_v<T, std::vector<std::uint8_t>>) estimate += v.size();
-                }, m.value);
-            }
+        while (index < mutations.size() && chunk.size() < kSyncChunkEntries) {
+            const auto& m = mutations[index];
+            const std::size_t estimate = approxMutationBytes(m);
             if (!chunk.empty() && approx_bytes + estimate > kSyncChunkBytes) break;
             approx_bytes += estimate;
             chunk.push_back(m);
             ++index;
         }
         const auto frame = encodeSync(chunk);
+        if (send_(peer_id, frame)) {
+            ++accepted_frames;
+            sent_entries += chunk.size();
+        }
+    }
+    if (accepted_frames > 0) {
+        std::lock_guard lock(mtx_);
+        sent_ += accepted_frames;
+        mutations_sent_ += sent_entries;
+    }
+}
+
+void Replicator::sendRequestToPeer(std::string_view peer_id,
+                                   const std::vector<MutationRef>& refs) {
+    if (peer_id.empty() || refs.empty() || !send_) return;
+    std::size_t index = 0;
+    std::uint64_t accepted = 0;
+    while (index < refs.size()) {
+        const std::size_t count = std::min(kMaxRequestEntries, refs.size() - index);
+        std::vector<MutationRef> chunk(
+            refs.begin() + static_cast<std::ptrdiff_t>(index),
+            refs.begin() + static_cast<std::ptrdiff_t>(index + count));
+        index += count;
+        const auto frame = encodeRequest(chunk);
         if (send_(peer_id, frame)) ++accepted;
     }
     if (accepted > 0) {
@@ -217,62 +350,430 @@ void Replicator::onPeerAlive(std::string_view peer_id) {
     }
 }
 
-bool Replicator::handleFrame(std::string_view from_peer,
-                             std::span<const std::uint8_t> payload) {
-    std::vector<ReplicaMutation> incoming;
-    if (!decodePayload(payload, incoming)) return false;
+bool Replicator::recordLocal(ReplicaMutation mutation, std::string* error) {
+    if (error) error->clear();
 
+    std::uint64_t msg_id = 0;
+    {
+        std::lock_guard lock(mtx_);
+        mutation.version = clock_.now();
+        state_[stateKey(mutation.vault, mutation.table, mutation.key)] = Entry{mutation};
+        msg_id = next_ack_id_++;
+    }
+
+    const bool quorum = write_mode_ == WriteMode::Majority;
+    std::size_t required_peer_acks = 0;
+    if (quorum) {
+        std::size_t members = 0;
+        if (member_count_) {
+            members = member_count_();
+        } else if (alive_peers_) {
+            members = alive_peers_().size() + 1;
+        } else {
+            members = 1;
+        }
+        required_peer_acks = members / 2;
+    }
+
+    if (quorum && required_peer_acks > 0) {
+        std::lock_guard lock(ack_mtx_);
+        PendingAck pending;
+        pending.required = required_peer_acks;
+        pending_acks_[msg_id] = std::move(pending);
+    }
+
+    const auto frame = encodeMutation(mutation, msg_id);
+    std::vector<std::string> peers;
+    if (alive_peers_) peers = alive_peers_();
+    std::uint64_t accepted = 0;
+    if (send_) {
+        for (const auto& peer : peers) {
+            if (peer.empty()) continue;
+            if (send_(peer, frame)) ++accepted;
+        }
+    }
+    if (accepted > 0) {
+        std::lock_guard lock(mtx_);
+        sent_ += accepted;
+        mutations_sent_ += accepted;
+    }
+
+    if (!quorum || required_peer_acks == 0) return true;
+
+    bool reached = false;
+    std::size_t acked = 0;
+    {
+        std::unique_lock lock(ack_mtx_);
+        auto check = [&] {
+            auto it = pending_acks_.find(msg_id);
+            if (it == pending_acks_.end()) return false;
+            acked = it->second.acked.size();
+            return acked >= required_peer_acks;
+        };
+        reached = ack_cv_.wait_for(lock, ack_timeout_, check);
+        auto it = pending_acks_.find(msg_id);
+        if (it != pending_acks_.end()) acked = it->second.acked.size();
+        pending_acks_.erase(msg_id);
+    }
+    if (!reached && error) {
+        *error = "cluster write quorum not reached: received " +
+                 std::to_string(acked) + " of " +
+                 std::to_string(required_peer_acks) +
+                 " required peer acknowledgement(s) within " +
+                 std::to_string(ack_timeout_.count()) + " ms";
+    }
+    return reached;
+}
+
+bool Replicator::recordLocalPut(std::string_view vault,
+                                std::string_view table,
+                                std::string_view key,
+                                const VorCell& value,
+                                std::string* error) {
+    ReplicaMutation mutation;
+    mutation.op = ReplicaOp::Put;
+    mutation.vault = std::string(vault);
+    mutation.table = std::string(table);
+    mutation.key = std::string(key);
+    mutation.value = value;
+    return recordLocal(std::move(mutation), error);
+}
+
+bool Replicator::recordLocalErase(std::string_view vault,
+                                  std::string_view table,
+                                  std::string_view key,
+                                  std::string* error) {
+    ReplicaMutation mutation;
+    mutation.op = ReplicaOp::Erase;
+    mutation.vault = std::string(vault);
+    mutation.table = std::string(table);
+    mutation.key = std::string(key);
+    return recordLocal(std::move(mutation), error);
+}
+
+void Replicator::onPeerAlive(std::string_view peer_id) {
+    if (peer_id.empty() || !send_) return;
+    auto snapshot = snapshotState();
+    std::uint64_t snapshot_id = 0;
+    {
+        std::lock_guard lock(mtx_);
+        snapshot_id = next_snapshot_id_++;
+    }
+    sendDigestToPeer(peer_id, snapshot, snapshot_id);
+}
+
+std::size_t Replicator::triggerAntiEntropy() {
+    if (!alive_peers_ || !send_) return 0;
+    std::vector<std::string> peers = alive_peers_();
+    if (peers.empty()) return 0;
+
+    auto snapshot = snapshotState();
+    std::uint64_t snapshot_id = 0;
+    {
+        std::lock_guard lock(mtx_);
+        snapshot_id = next_snapshot_id_++;
+    }
+
+    std::size_t targeted = 0;
+    for (const auto& peer : peers) {
+        if (peer.empty()) continue;
+        sendDigestToPeer(peer, snapshot, snapshot_id);
+        ++targeted;
+    }
+    return targeted;
+}
+
+bool Replicator::processDigest(std::string_view from_peer,
+                               const std::vector<DigestEntry>& entries) {
+    if (from_peer.empty() || !send_) return false;
+
+    std::vector<ReplicaMutation> to_send;
+    std::vector<MutationRef> needed;
+    {
+        std::lock_guard lock(mtx_);
+        cleanupTombstonesLocked(nowWallNs());
+        std::unordered_map<std::string, const DigestEntry*> remote;
+        remote.reserve(entries.size());
+        for (const auto& entry : entries) {
+            remote[stateKey(entry.vault, entry.table, entry.key)] = &entry;
+        }
+        for (const auto& [key, local_entry] : state_) {
+            auto it = remote.find(key);
+            if (it == remote.end() ||
+                it->second->version < local_entry.mutation.version) {
+                to_send.push_back(local_entry.mutation);
+            }
+        }
+        for (const auto& entry : entries) {
+            const auto key = stateKey(entry.vault, entry.table, entry.key);
+            auto it = state_.find(key);
+            if (it == state_.end() || it->second.mutation.version < entry.version) {
+                MutationRef ref;
+                ref.vault = entry.vault;
+                ref.table = entry.table;
+                ref.key = entry.key;
+                needed.push_back(std::move(ref));
+            }
+        }
+    }
+
+    if (!to_send.empty()) sendSyncToPeer(from_peer, to_send);
+    if (!needed.empty()) sendRequestToPeer(from_peer, needed);
+    return true;
+}
+
+bool Replicator::processRequest(std::string_view from_peer,
+                                const std::vector<MutationRef>& refs) {
+    if (from_peer.empty() || !send_) return false;
+    std::vector<ReplicaMutation> found;
+    {
+        std::lock_guard lock(mtx_);
+        found.reserve(refs.size());
+        for (const auto& ref : refs) {
+            auto it = state_.find(stateKey(ref.vault, ref.table, ref.key));
+            if (it != state_.end()) found.push_back(it->second.mutation);
+        }
+    }
+    if (!found.empty()) sendSyncToPeer(from_peer, found);
+    return true;
+}
+
+bool Replicator::handleAck(std::string_view from_peer, std::uint64_t ack_id) {
+    std::lock_guard lock(ack_mtx_);
+    auto it = pending_acks_.find(ack_id);
+    if (it == pending_acks_.end()) return true;
+    it->second.acked.insert(std::string(from_peer));
+    ack_cv_.notify_all();
+    return true;
+}
+
+void Replicator::processIncomingMutations(std::vector<ReplicaMutation> incoming,
+                                          std::string_view from_peer) {
     std::vector<ReplicaMutation> winners;
-    std::uint64_t ignored_now = 0;
+    const auto now_ns = nowWallNs();
     {
         std::lock_guard lock(mtx_);
         for (auto& mutation : incoming) {
             (void)clock_.observe(mutation.version);
-            const std::string key = stateKey(mutation.vault, mutation.table, mutation.key);
+            const auto key = stateKey(mutation.vault, mutation.table, mutation.key);
             auto it = state_.find(key);
-            if (it != state_.end() && !(it->second.mutation.version < mutation.version)) {
-                ++ignored_;
-                ++ignored_now;
-                continue;
+            if (it != state_.end()) {
+                const bool current_newer_or_equal =
+                    !(it->second.mutation.version < mutation.version);
+                if (current_newer_or_equal) {
+                    ++ignored_;
+                    if (!(it->second.mutation.version == mutation.version)) {
+                        ++conflicts_resolved_;
+                    }
+                    continue;
+                }
+                ++conflicts_resolved_;
             }
             state_[key] = Entry{mutation};
+            if (mutation.version.physical_ns != 0 &&
+                now_ns >= mutation.version.physical_ns) {
+                replication_lag_ms_ =
+                    (now_ns - mutation.version.physical_ns) / 1'000'000ULL;
+            }
             winners.push_back(std::move(mutation));
             ++applied_;
         }
     }
-    (void)ignored_now;
 
-    if (winners.empty()) return true;
-
+    if (winners.empty()) return;
     if (apply_) {
         for (const auto& mutation : winners) {
             (void)apply_(mutation);
         }
     }
 
-    if (alive_peers_ && send_) {
-        const auto peers = alive_peers_();
-        if (!peers.empty()) {
-            std::size_t index = 0;
-            std::uint64_t accepted = 0;
-            while (index < winners.size()) {
-                const std::size_t count = std::min(kSyncChunkEntries, winners.size() - index);
-                std::vector<ReplicaMutation> chunk(winners.begin() + static_cast<std::ptrdiff_t>(index),
-                                                   winners.begin() + static_cast<std::ptrdiff_t>(index + count));
-                index += count;
-                const auto frame = encodeSync(chunk);
-                for (const auto& peer : peers) {
-                    if (peer.empty() || peer == from_peer) continue;
-                    if (send_(peer, frame)) ++accepted;
-                }
-            }
-            if (accepted > 0) {
+    if (!alive_peers_ || !send_) return;
+    const auto peers = alive_peers_();
+    if (peers.empty()) return;
+
+    const auto forward = [&](const std::vector<ReplicaMutation>& chunk) {
+        const auto frame = encodeSync(chunk);
+        std::uint64_t accepted = 0;
+        for (const auto& peer : peers) {
+            if (peer.empty() || peer == from_peer) continue;
+            if (send_(peer, frame)) ++accepted;
+        }
+        if (accepted > 0) {
+            std::lock_guard lock(mtx_);
+            sent_ += accepted;
+            mutations_sent_ += accepted * chunk.size();
+        }
+    };
+
+    std::size_t index = 0;
+    while (index < winners.size()) {
+        std::vector<ReplicaMutation> chunk;
+        std::size_t approx_bytes = 0;
+        while (index < winners.size() && chunk.size() < kSyncChunkEntries) {
+            const auto& m = winners[index];
+            const std::size_t estimate = approxMutationBytes(m);
+            if (!chunk.empty() && approx_bytes + estimate > kSyncChunkBytes) break;
+            approx_bytes += estimate;
+            chunk.push_back(m);
+            ++index;
+        }
+        forward(chunk);
+    }
+}
+
+bool Replicator::handleFrame(std::string_view from_peer,
+                             std::span<const std::uint8_t> payload) {
+    if (payload.empty()) return false;
+    const std::uint8_t type = payload[0];
+    ipc::BufferReader r(payload);
+    std::uint8_t read_type = 0;
+    if (!r.readU8(read_type) || read_type != type) return false;
+
+    if (type == kMsgMutation) {
+        std::uint64_t msg_id = 0;
+        ReplicaMutation mutation;
+        if (!r.readU64(msg_id) || !readMutationBody(r, mutation) ||
+            r.remaining() != 0) {
+            return false;
+        }
+        {
+            std::lock_guard lock(mtx_);
+            ++mutations_received_;
+        }
+        processIncomingMutations({std::move(mutation)}, from_peer);
+        if (msg_id != 0 && send_) {
+            const auto ack = encodeAck(msg_id);
+            (void)send_(from_peer, ack);
+        }
+        return true;
+    }
+
+    if (type == kMsgSync) {
+        std::uint32_t count = 0;
+        if (!r.readU32(count) || count == 0 ||
+            count > kMaxSyncEntries) {
+            return false;
+        }
+        std::vector<ReplicaMutation> incoming;
+        incoming.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ReplicaMutation m;
+            if (!readMutationBody(r, m)) return false;
+            incoming.push_back(std::move(m));
+        }
+        if (r.remaining() != 0) return false;
+        {
+            std::lock_guard lock(mtx_);
+            mutations_received_ += incoming.size();
+        }
+        processIncomingMutations(std::move(incoming), from_peer);
+        return true;
+    }
+
+    if (type == kMsgDigest) {
+        std::uint64_t snapshot_id = 0;
+        std::uint32_t total_chunks = 0;
+        std::uint32_t chunk_index = 0;
+        std::uint32_t count = 0;
+        if (!r.readU64(snapshot_id) || !r.readU32(total_chunks) ||
+            !r.readU32(chunk_index) || !r.readU32(count)) {
+            return false;
+        }
+        if (total_chunks == 0) {
+            if (count != 0 || r.remaining() != 0) return false;
+            {
                 std::lock_guard lock(mtx_);
-                sent_ += accepted;
+                digest_assemblies_.erase(std::string(from_peer));
+            }
+            return processDigest(from_peer, {});
+        }
+        if (total_chunks > kMaxDigestChunks || chunk_index >= total_chunks ||
+            count > kMaxDigestChunkEntries) {
+            return false;
+        }
+        std::vector<DigestEntry> entries;
+        entries.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ReplicaMutation m;
+            if (!readDigestEntry(r, m)) return false;
+            DigestEntry entry;
+            entry.op = m.op;
+            entry.vault = std::move(m.vault);
+            entry.table = std::move(m.table);
+            entry.key = std::move(m.key);
+            entry.version = std::move(m.version);
+            entries.push_back(std::move(entry));
+        }
+        if (r.remaining() != 0) return false;
+
+        std::vector<DigestEntry> assembled;
+        bool complete = false;
+        {
+            std::lock_guard lock(mtx_);
+            auto& assembly = digest_assemblies_[std::string(from_peer)];
+            if (assembly.snapshot_id != snapshot_id ||
+                assembly.total_chunks != total_chunks) {
+                assembly = DigestAssembly{};
+                assembly.snapshot_id = snapshot_id;
+                assembly.total_chunks = total_chunks;
+            }
+            if (assembly.received_chunks >= total_chunks) return false;
+            auto [it, inserted] =
+                assembly.chunks.emplace(chunk_index, std::move(entries));
+            if (!inserted) return true;
+            ++assembly.received_chunks;
+            if (assembly.received_chunks == assembly.total_chunks) {
+                std::size_t total_entries = 0;
+                for (std::uint32_t i = 0; i < total_chunks; ++i) {
+                    auto chunk_it = assembly.chunks.find(i);
+                    if (chunk_it == assembly.chunks.end()) return false;
+                    total_entries += chunk_it->second.size();
+                }
+                if (total_entries > kMaxDigestChunks * kMaxDigestChunkEntries) {
+                    return false;
+                }
+                assembled.reserve(total_entries);
+                for (std::uint32_t i = 0; i < total_chunks; ++i) {
+                    auto& chunk = assembly.chunks[i];
+                    assembled.insert(assembled.end(),
+                                     std::make_move_iterator(chunk.begin()),
+                                     std::make_move_iterator(chunk.end()));
+                }
+                digest_assemblies_.erase(std::string(from_peer));
+                complete = true;
             }
         }
+        if (!complete) return true;
+        return processDigest(from_peer, assembled);
     }
-    return true;
+
+    if (type == kMsgRequest) {
+        std::uint32_t count = 0;
+        if (!r.readU32(count) || count == 0 || count > kMaxRequestEntries) {
+            return false;
+        }
+        std::vector<MutationRef> refs;
+        refs.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            MutationRef ref;
+            if (!r.readString(ref.vault) || !r.readString(ref.table) ||
+                !r.readString(ref.key) || !ipc::isValidVaultName(ref.vault) ||
+                !ipc::isValidTableName(ref.table) || !ipc::isValidKey(ref.key)) {
+                return false;
+            }
+            refs.push_back(std::move(ref));
+        }
+        if (r.remaining() != 0) return false;
+        return processRequest(from_peer, refs);
+    }
+
+    if (type == kMsgAck) {
+        std::uint64_t ack_id = 0;
+        if (!r.readU64(ack_id) || r.remaining() != 0) return false;
+        return handleAck(from_peer, ack_id);
+    }
+
+    return false;
 }
 
 bool Replicator::isCurrentVersion(std::string_view vault,
@@ -287,7 +788,16 @@ bool Replicator::isCurrentVersion(std::string_view vault,
 
 ReplicationStats Replicator::stats() const {
     std::lock_guard lock(mtx_);
-    return ReplicationStats{applied_, ignored_, sent_};
+    ReplicationStats out;
+    out.applied = applied_;
+    out.ignored = ignored_;
+    out.sent = sent_;
+    out.mutations_sent = mutations_sent_;
+    out.mutations_received = mutations_received_;
+    out.conflicts_resolved = conflicts_resolved_;
+    out.anti_entropy_syncs = anti_entropy_syncs_;
+    out.replication_lag_ms = replication_lag_ms_;
+    return out;
 }
 
 std::size_t Replicator::trackedKeys() const {

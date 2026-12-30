@@ -102,9 +102,17 @@
 
 ---
 
+### `v3.0.0` — Encrypted Transport, Clustering and Anti-Entropy Resilience
+- **Encrypted Inter-Node Transport (`vork::net`):** TCP `NodeListener`/`NodeConnector` with mutually authenticated `X25519` + pre-shared-key handshake, HKDF-SHA256 directional keys, `ChaCha20-Poly1305` encrypted frames authenticated over the full 16-byte header, and sequence replay protection.
+- **Encrypted Cluster Layer (`vork::cluster`):** HELLO/GOSSIP SWIM-style membership with suspect/dead liveness, deterministic LWW replication over hybrid logical clocks, encrypted ACK frames and optional `VORK_CLUSTER_WRITE_QUORUM=async|majority|quorum` writes with configurable ACK timeout.
+- **Anti-Entropy Recovery:** Compact key/version digest exchange on peer reconnect (`SUSPECT`/`DEAD` → `ALIVE`), periodically (`VORK_CLUSTER_SYNC_INTERVAL_MS`) and on demand (`vork-cli cluster sync`, authenticated `POST /v1/cluster/sync`); missed PUT/UPDATE/DEL mutations synchronize bidirectionally and tombstones are retained for a cleanup TTL so stale partitions cannot resurrect deleted keys.
+- **Diagnostics:** `CLUSTER_STATUS`, `vork-cli cluster status` and authenticated `GET /v1/cluster/status` expose `mutations_sent`, `mutations_received`, `conflicts_resolved`, `anti_entropy_syncs`, `replication_lag_ms`, `tracked_keys`, `write_mode` and `ack_timeout_ms`.
+- **Tests:** CTest suite expanded to 15 suites (adding `vork_net` and `vork_cluster`) with real partition/reconnection convergence, tombstone non-resurrection and quorum success/rejection coverage.
+
+---
+
 ## Upcoming Stages
 
-### `v3.0.0+` — Distributed Exterior
-- **Encrypted Inter-Node Transport (`vork/net`) and Clustering:** Replication and transmission of encrypted `VORDB002` binary blocks between nodes, with native TLS or encrypted tunnels for secure remote exposure.
+### `v3.0.0+` — Distributed Exterior (Future)
 - **Translators (Multi-Language SDKs):** Layer 3 expansion to `TypeScript/JS`, `Rust` and `Go` over `vork-http`.
 - **Advanced Operations and Backups:** Verified rotation/export of `.k` vaults and per-endpoint latency metrics.

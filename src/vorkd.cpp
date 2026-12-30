@@ -13,6 +13,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -386,12 +387,18 @@ public:
         auto node = std::make_unique<cluster::ClusterNode>(config_);
         auto replicator = std::make_unique<cluster::Replicator>(
             config_.node_id,
+            config_.write_mode,
+            config_.ack_timeout,
+            config_.tombstone_ttl,
             [this](const cluster::ReplicaMutation& mutation) { return applyRemote(mutation); },
             [this]() -> std::vector<std::string> {
                 return node_ ? node_->alivePeerIds() : std::vector<std::string>{};
             },
             [this](std::string_view peer, std::span<const std::uint8_t> payload) {
                 return node_ && node_->sendToPeer(peer, payload);
+            },
+            [this]() -> std::size_t {
+                return node_ ? node_->memberCount() : 1;
             });
         node->setFrameHandler(
             [this](std::string_view from_peer, std::span<const std::uint8_t> frame) {
@@ -408,11 +415,13 @@ public:
             return false;
         }
         enabled_.store(true, std::memory_order_release);
+        startSyncThread();
         return true;
     }
 
     void stop() {
         enabled_.store(false, std::memory_order_release);
+        stopSyncThread();
         if (node_) node_->stop();
         replicator_.reset();
         node_.reset();
@@ -422,16 +431,26 @@ public:
         return enabled_.load(std::memory_order_acquire);
     }
 
-    void recordLocalPut(std::string_view vault, std::string_view table,
-                        std::string_view key, const VorCell& value) {
-        if (!enabled()) return;
-        if (replicator_) replicator_->recordLocalPut(vault, table, key, value);
+    bool recordLocalPut(std::string_view vault, std::string_view table,
+                        std::string_view key, const VorCell& value,
+                        std::string* error = nullptr) {
+        if (error) error->clear();
+        if (!enabled() || !replicator_) return true;
+        return replicator_->recordLocalPut(vault, table, key, value, error);
     }
 
-    void recordLocalErase(std::string_view vault, std::string_view table,
-                          std::string_view key) {
-        if (!enabled()) return;
-        if (replicator_) replicator_->recordLocalErase(vault, table, key);
+    bool recordLocalErase(std::string_view vault, std::string_view table,
+                          std::string_view key, std::string* error = nullptr) {
+        if (error) error->clear();
+        if (!enabled() || !replicator_) return true;
+        return replicator_->recordLocalErase(vault, table, key, error);
+    }
+
+    bool triggerSync(std::uint64_t& targeted_peers) {
+        targeted_peers = 0;
+        if (!enabled() || !replicator_) return false;
+        targeted_peers = static_cast<std::uint64_t>(replicator_->triggerAntiEntropy());
+        return true;
     }
 
     [[nodiscard]] cluster::ClusterStatusInfo status() const {
@@ -442,11 +461,42 @@ public:
             const auto stats = replicator_->stats();
             info.applied_mutations = stats.applied;
             info.ignored_mutations = stats.ignored;
+            info.mutations_sent = stats.mutations_sent;
+            info.mutations_received = stats.mutations_received;
+            info.conflicts_resolved = stats.conflicts_resolved;
+            info.anti_entropy_syncs = stats.anti_entropy_syncs;
+            info.replication_lag_ms = stats.replication_lag_ms;
+            info.tracked_keys = static_cast<std::uint64_t>(replicator_->trackedKeys());
         }
         return info;
     }
 
 private:
+    void startSyncThread() {
+        const auto interval = config_.sync_interval;
+        if (interval.count() <= 0) return;
+        sync_running_.store(true, std::memory_order_release);
+        sync_thread_ = std::thread([this, interval] {
+            std::unique_lock lock(sync_mtx_);
+            while (sync_running_.load(std::memory_order_acquire)) {
+                if (sync_cv_.wait_for(lock, interval, [&] {
+                        return !sync_running_.load(std::memory_order_acquire);
+                    })) {
+                    break;
+                }
+                lock.unlock();
+                if (replicator_) (void)replicator_->triggerAntiEntropy();
+                lock.lock();
+            }
+        });
+    }
+
+    void stopSyncThread() {
+        sync_running_.store(false, std::memory_order_release);
+        sync_cv_.notify_all();
+        if (sync_thread_.joinable()) sync_thread_.join();
+    }
+
     bool applyRemote(const cluster::ReplicaMutation& mutation) {
         auto vault = manager_.getOrCreate("", mutation.vault);
         if (!vault) return false;
@@ -491,6 +541,10 @@ private:
     std::unique_ptr<cluster::ClusterNode> node_;
     std::unique_ptr<cluster::Replicator> replicator_;
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> sync_running_{false};
+    std::mutex sync_mtx_;
+    std::condition_variable sync_cv_;
+    std::thread sync_thread_;
 };
 
 // Optional ACL by peer identity (PeerIdentity::subject).
@@ -825,6 +879,7 @@ void handleKvPut(RequestContext& ctx) {
         return;
     }
     bool ok = false;
+    std::string cluster_error;
     {
         std::lock_guard op_guard(ctx.vault->op_mtx);
         ok = ctx.vault->isOverlay()
@@ -834,9 +889,17 @@ void handleKvPut(RequestContext& ctx) {
             ctx.vault->wal.recordPut(table, key, value);
             ctx.vault->dirty.store(true, std::memory_order_release);
             if (ctx.cluster && !ctx.vault->isOverlay()) {
-                ctx.cluster->recordLocalPut(ctx.vault->view_name, table, key, value);
+                if (!ctx.cluster->recordLocalPut(ctx.vault->view_name, table, key,
+                                                 value, &cluster_error)) {
+                    ok = false;
+                }
             }
         }
+    }
+    if (!ok && !cluster_error.empty()) {
+        ctx.writer.writeString(cluster_error);
+        ctx.reply(OpCode::ERR_INTERNAL, std::move(ctx.writer).extract());
+        return;
     }
     ctx.reply(ok ? OpCode::OK : OpCode::ERR_INVALID);
 }
@@ -855,6 +918,7 @@ void handleKvErase(RequestContext& ctx) {
         return;
     }
     bool ok = false;
+    std::string cluster_error;
     {
         std::lock_guard op_guard(ctx.vault->op_mtx);
         ok = ctx.vault->isOverlay()
@@ -875,9 +939,17 @@ void handleKvErase(RequestContext& ctx) {
             }
             ctx.vault->dirty.store(true, std::memory_order_release);
             if (ctx.cluster && !ctx.vault->isOverlay()) {
-                ctx.cluster->recordLocalErase(ctx.vault->view_name, table, key);
+                if (!ctx.cluster->recordLocalErase(ctx.vault->view_name, table, key,
+                                                   &cluster_error)) {
+                    ok = false;
+                }
             }
         }
+    }
+    if (!ok && !cluster_error.empty()) {
+        ctx.writer.writeString(cluster_error);
+        ctx.reply(OpCode::ERR_INTERNAL, std::move(ctx.writer).extract());
+        return;
     }
     ctx.reply(ok ? OpCode::OK : OpCode::NOT_FOUND);
 }
@@ -1230,6 +1302,28 @@ void handleClusterStatus(RequestContext& ctx) {
     ctx.writer.writeU64(info.dropped_messages);
     ctx.writer.writeU64(info.applied_mutations);
     ctx.writer.writeU64(info.ignored_mutations);
+    ctx.writer.writeU64(info.mutations_sent);
+    ctx.writer.writeU64(info.mutations_received);
+    ctx.writer.writeU64(info.conflicts_resolved);
+    ctx.writer.writeU64(info.anti_entropy_syncs);
+    ctx.writer.writeU64(info.replication_lag_ms);
+    ctx.writer.writeU64(info.tracked_keys);
+    ctx.writer.writeString(info.write_mode);
+    ctx.writer.writeU64(info.ack_timeout_ms);
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleClusterSync(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::uint64_t targeted = 0;
+    if (!ctx.cluster || !ctx.cluster->triggerSync(targeted)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    ctx.writer.writeU64(targeted);
     ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
 }
 
@@ -1306,6 +1400,7 @@ const DispatchMatrix kDispatchTable = []() {
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Write)] = &handleSaveNow;
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Delete)] = &handleClearVault;
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Stats)] = &handleClusterStatus;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Merge)] = &handleClusterSync;
     return matrix;
 }();
 

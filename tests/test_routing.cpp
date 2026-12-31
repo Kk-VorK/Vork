@@ -13,14 +13,15 @@ using namespace vork::ipc;
 
 namespace {
 
-constexpr std::array<OpCode, 29> kAllOpcodes = {
+constexpr std::array<OpCode, 33> kAllOpcodes = {
     OpCode::PING, OpCode::PUT, OpCode::GET, OpCode::ERASE, OpCode::CONTAINS,
     OpCode::KEYS, OpCode::SIZE, OpCode::SCAN_PREFIX, OpCode::SCAN_RANGE,
     OpCode::LAST_N, OpCode::PURGE_TTL, OpCode::CREATE_TABLE, OpCode::DROP_TABLE,
     OpCode::HAS_TABLE, OpCode::TABLES, OpCode::CLEAR_VAULT, OpCode::SAVE_NOW,
     OpCode::TELEMETRY, OpCode::MOUNT_OVERLAY, OpCode::UNMOUNT_OVERLAY,
     OpCode::MERGE_OVERLAY, OpCode::OVERLAY_STATUS, OpCode::CLUSTER_STATUS,
-    OpCode::CLUSTER_SYNC, OpCode::OK, OpCode::NOT_FOUND,
+    OpCode::CLUSTER_SYNC, OpCode::VAULT_BACKUP, OpCode::VAULT_BACKUP_VERIFY,
+    OpCode::VAULT_REKEY, OpCode::METRICS, OpCode::OK, OpCode::NOT_FOUND,
     OpCode::ERR_INVALID, OpCode::ERR_ACCESS, OpCode::ERR_INTERNAL};
 
 static_assert(HEADER_SIZE == 16);

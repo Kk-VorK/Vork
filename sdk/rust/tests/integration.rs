@@ -191,4 +191,25 @@ fn client_and_store_integration() {
         .expect("missing client")
         .get(&format!("sdk_rs_missing_{pid}"), "nope");
     assert!(matches!(missing, Err(VorkError::NotFound(_))));
+
+    let backup_path = std::env::temp_dir()
+        .join(format!("vork_sdk_rs_{pid}_{vault}.k"))
+        .to_string_lossy()
+        .to_string();
+    let backup = client.backup(&backup_path).expect("backup");
+    assert_eq!(backup.get("ok").and_then(Value::as_bool), Some(true));
+    let verify = client.backup_verify(&backup_path).expect("backup_verify");
+    assert_eq!(verify.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(verify.get("manifest_ok").and_then(Value::as_bool), Some(true));
+    let metrics = client.metrics().expect("metrics");
+    assert!(metrics.ok);
+    assert_eq!(metrics.format, "vork.metrics/v1");
+    let safety_path = std::env::temp_dir()
+        .join(format!("vork_sdk_rs_{pid}_{vault}_safety.k"))
+        .to_string_lossy()
+        .to_string();
+    let rekey = client
+        .rekey(&"1234567890abcdef".repeat(4), "", &safety_path)
+        .expect("rekey");
+    assert_eq!(rekey.get("ok").and_then(Value::as_bool), Some(true));
 }

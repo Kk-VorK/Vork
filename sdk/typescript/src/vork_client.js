@@ -1,6 +1,6 @@
 /**
  * vork_client.js — Lightweight SDK for the REST/JSON Plasma Membrane
- * (vork-http v3.1.0). Zero external dependencies (Node.js 18+ standard
+ * (vork-http v3.2.0). Zero external dependencies (Node.js 18+ standard
  * library only, using the built-in fetch API and node:fs for token files).
  */
 
@@ -404,6 +404,26 @@ export class VorkClient {
       if (exc instanceof VorkNotFoundError) return false;
       throw exc;
     }
+  }
+
+  // --- Verified backups, key rotation and latency metrics ---
+  async backup(path = "") {
+    return this._request("POST", "/v1/admin/backup", null, path ? { path } : {});
+  }
+
+  async backup_verify(path = "") {
+    return this._request("POST", "/v1/admin/backup/verify", null, path ? { path } : {});
+  }
+
+  async rekey(newKey, oldKey = "", safetyBackup = "") {
+    const body = { new_key: newKey };
+    if (oldKey) body.old_key = oldKey;
+    if (safetyBackup) body.safety_backup = safetyBackup;
+    return this._request("POST", "/v1/admin/rekey", null, body);
+  }
+
+  async metrics() {
+    return this._request("GET", "/v1/metrics");
   }
 
   async merge_overlay(view, target = "") {

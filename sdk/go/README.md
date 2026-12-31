@@ -1,4 +1,4 @@
-# Vork Go SDK (`git.casa.kk/Cpp/klib/sdk/go` 3.1.0)
+# Vork Go SDK (`git.casa.kk/Cpp/klib/sdk/go` 3.2.0)
 
 Zero-dependency Go client and high-level store for the `vork-http` REST/JSON
 bridge. Only the Go standard library is used (`net/http`, `encoding/json`).

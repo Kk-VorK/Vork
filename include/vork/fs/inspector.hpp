@@ -5,6 +5,7 @@
 #include "../db/vordb.hpp"
 #include "../db/wal.hpp"
 #include "../ipc/protocol.hpp"
+#include "../storage/master_key.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -48,7 +49,10 @@ struct InspectedVault {
     bool ok{false};
     bool header_valid{false};
     bool checksum_valid{false};
+    bool encrypted{false};
+    bool key_valid{true};
     std::string format;
+    std::string inner_format;
     uint64_t size_bytes{0};
     uint64_t seed{0};
     uint64_t expected_checksum{0};
@@ -280,9 +284,51 @@ private:
     }
 
 public:
-    [[nodiscard]] static bool inspectVault(std::span<const uint8_t> bytes, InspectedVault& out) {
+    [[nodiscard]] static bool inspectVault(std::span<const uint8_t> bytes,
+                                           InspectedVault& out,
+                                           const storage::MasterKey* key = nullptr) {
         out = InspectedVault{};
         out.size_bytes = bytes.size();
+
+        if (bytes.size() >= storage::MAGIC_KEYED.size() &&
+            std::memcmp(bytes.data(), storage::MAGIC_KEYED.data(), 8) == 0) {
+            out.format = "VORDB004";
+            out.encrypted = true;
+            out.header_valid = true;
+            if (key == nullptr || !key->isSet()) {
+                out.key_valid = false;
+                out.error = "master key required for VORDB004 vault";
+                return false;
+            }
+            if (bytes.size() < storage::KEYED_HEADER_SIZE + storage::KEYED_TAG_SIZE) {
+                out.error = "truncated VORDB004 envelope";
+                return false;
+            }
+            std::vector<uint8_t> inner;
+            if (!storage::openVaultPayload(bytes, *key, inner, &out.error)) {
+                out.key_valid = false;
+                out.checksum_valid = false;
+                return false;
+            }
+            InspectedVault decoded;
+            if (!inspectVault(inner, decoded, nullptr)) {
+                out.error = decoded.error.empty() ? "invalid VORDB004 inner vault"
+                                                  : decoded.error;
+                out.checksum_valid = decoded.checksum_valid;
+                return false;
+            }
+            const auto outer_size = out.size_bytes;
+            const std::string inner_format = decoded.format;
+            out = std::move(decoded);
+            out.size_bytes = outer_size;
+            out.format = "VORDB004";
+            out.inner_format = inner_format;
+            out.encrypted = true;
+            out.key_valid = true;
+            out.header_valid = true;
+            out.checksum_valid = true;
+            return out.ok;
+        }
 
         if (bytes.size() < vault_format::HEADER_SIZE) {
             out.error = "truncated vault header";
@@ -292,7 +338,7 @@ public:
         const bool is_v2 = std::memcmp(bytes.data(), vault_format::MAGIC_V2.data(), 8) == 0;
         const bool is_v3 = std::memcmp(bytes.data(), vault_format::MAGIC_V3.data(), 8) == 0;
         if (!is_v1 && !is_v2 && !is_v3) {
-            out.error = "unrecognized vault magic (expected VORDB001, VORDB002 or VORDB003)";
+            out.error = "unrecognized vault magic (expected VORDB001, VORDB002, VORDB003 or VORDB004)";
             return false;
         }
 
@@ -597,7 +643,8 @@ public:
 
     [[nodiscard]] static bool inspectFile(const std::filesystem::path& path,
                                           InspectionResult& out,
-                                          std::string* error = nullptr) {
+                                          std::string* error = nullptr,
+                                          const storage::MasterKey* key = nullptr) {
         out = InspectionResult{};
         out.file = path.string();
 
@@ -622,14 +669,15 @@ public:
             out.error = out.wal.error;
             return true;
         }
-        if (hasMagic(vault_format::MAGIC_V1) || hasMagic(vault_format::MAGIC_V2)) {
+        if (hasMagic(vault_format::MAGIC_V1) || hasMagic(vault_format::MAGIC_V2) ||
+            hasMagic(vault_format::MAGIC_V3) || hasMagic(storage::MAGIC_KEYED)) {
             out.kind = InspectionKind::Vault;
-            (void)inspectVault(raw, out.vault);
+            (void)inspectVault(raw, out.vault, key);
             out.error = out.vault.error;
             return true;
         }
 
-        out.error = "unrecognized file format (expected VORDB001, VORDB002, VORDB003 or VORWAL01)";
+        out.error = "unrecognized file format (expected VORDB001-004 or VORWAL01)";
         if (error) *error = out.error;
         return false;
     }

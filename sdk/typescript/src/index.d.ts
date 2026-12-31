@@ -88,6 +88,21 @@ export interface ClusterStatus {
   peers: ClusterPeer[];
 }
 
+export interface LatencyMetric {
+  requests: number;
+  errors: number;
+  mean_us: number;
+  p50_us: number;
+  p95_us: number;
+  p99_us: number;
+  max_us: number;
+}
+export interface MetricsSnapshot {
+  ok: boolean;
+  format: string;
+  ipc: Record<string, LatencyMetric>;
+  http: Record<string, LatencyMetric>;
+}
 export interface OverlayStatus {
   mounted: boolean;
   view: string;
@@ -163,6 +178,14 @@ export class VorkClient {
   mount_overlay(view: string, upper: string, base: string): Promise<OverlayStatus>;
   unmount_overlay(view: string): Promise<boolean>;
   merge_overlay(view: string, target?: string): Promise<OverlayMergeResult>;
+  backup(path?: string): Promise<Record<string, unknown>>;
+  backup_verify(path?: string): Promise<Record<string, unknown>>;
+  rekey(
+    newKey: string,
+    oldKey?: string,
+    safetyBackup?: string,
+  ): Promise<Record<string, unknown>>;
+  metrics(): Promise<MetricsSnapshot>;
 }
 
 export class VorkStore {

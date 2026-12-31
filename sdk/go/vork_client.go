@@ -23,7 +23,7 @@ const (
 	// DefaultTokenFile is the default Bearer token file.
 	DefaultTokenFile = "/etc/vorkd/http.token"
 	// Version is the SDK version.
-	Version = "3.1.0"
+	Version = "3.2.0"
 )
 
 // VorkError is the base error returned by the SDK.
@@ -809,6 +809,125 @@ func (c *Client) ClusterSync() (int, error) {
 		return 0, err
 	}
 	return res.TargetedPeers, nil
+}
+
+// --- Verified backups, key rotation and latency metrics ---
+
+// LatencyMetric holds request counters and latency quantiles in microseconds.
+type LatencyMetric struct {
+	Requests uint64 `json:"requests"`
+	Errors   uint64 `json:"errors"`
+	MeanUS   uint64 `json:"mean_us"`
+	P50US    uint64 `json:"p50_us"`
+	P95US    uint64 `json:"p95_us"`
+	P99US    uint64 `json:"p99_us"`
+	MaxUS    uint64 `json:"max_us"`
+}
+
+// MetricsSnapshot mirrors GET /v1/metrics.
+type MetricsSnapshot struct {
+	OK     bool                     `json:"ok"`
+	Format string                   `json:"format"`
+	IPC    map[string]LatencyMetric `json:"ipc"`
+	HTTP   map[string]LatencyMetric `json:"http"`
+}
+
+// BackupResult mirrors POST /v1/admin/backup.
+type BackupResult struct {
+	OK                bool   `json:"ok"`
+	Vault             string `json:"vault"`
+	Path              string `json:"path"`
+	ManifestPath      string `json:"manifest_path"`
+	ManifestSHA256    string `json:"manifest_sha256"`
+	SHA256            string `json:"sha256"`
+	Format            string `json:"format"`
+	InnerFormat       string `json:"inner_format"`
+	Encrypted         bool   `json:"encrypted"`
+	CreatedAt         string `json:"created_at"`
+	CreatedAtNS       int64  `json:"created_at_ns"`
+	SizeBytes         uint64 `json:"size_bytes"`
+	TableCount        uint64 `json:"table_count"`
+	KeyCount          uint64 `json:"key_count"`
+	TombstoneCount    uint64 `json:"tombstone_count"`
+	Error             string `json:"error,omitempty"`
+}
+
+// VerifyResult mirrors POST /v1/admin/backup/verify.
+type VerifyResult struct {
+	OK             bool   `json:"ok"`
+	Path           string `json:"path"`
+	ManifestOK     bool   `json:"manifest_ok"`
+	ManifestPath   string `json:"manifest_path"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+	Format         string `json:"format"`
+	InnerFormat    string `json:"inner_format"`
+	Encrypted      bool   `json:"encrypted"`
+	SHA256         string `json:"sha256"`
+	SizeBytes      uint64 `json:"size_bytes"`
+	TableCount     uint64 `json:"table_count"`
+	KeyCount       uint64 `json:"key_count"`
+	TombstoneCount uint64 `json:"tombstone_count"`
+	Error          string `json:"error,omitempty"`
+}
+
+// RekeyResult mirrors POST /v1/admin/rekey.
+type RekeyResult struct {
+	OK                  bool   `json:"ok"`
+	Vault               string `json:"vault"`
+	Path                string `json:"path"`
+	NewFingerprint      string `json:"new_fingerprint"`
+	SafetyBackup        string `json:"safety_backup"`
+	SafetyBackupCreated bool   `json:"safety_backup_created"`
+	SizeBytes           uint64 `json:"size_bytes"`
+	TableCount          uint64 `json:"table_count"`
+	KeyCount            uint64 `json:"key_count"`
+	TombstoneCount      uint64 `json:"tombstone_count"`
+	CreatedAt           string `json:"created_at"`
+	CreatedAtNS         int64  `json:"created_at_ns"`
+	Error               string `json:"error,omitempty"`
+}
+
+// Backup writes a verified .k backup (and manifest) of the active vault.
+func (c *Client) Backup(path string) (BackupResult, error) {
+	body := map[string]string{}
+	if path != "" {
+		body["path"] = path
+	}
+	var out BackupResult
+	_, err := c.do(http.MethodPost, "/v1/admin/backup", nil, body, &out)
+	return out, err
+}
+
+// BackupVerify verifies a backup file online or offline.
+func (c *Client) BackupVerify(path string) (VerifyResult, error) {
+	body := map[string]string{}
+	if path != "" {
+		body["path"] = path
+	}
+	var out VerifyResult
+	_, err := c.do(http.MethodPost, "/v1/admin/backup/verify", nil, body, &out)
+	return out, err
+}
+
+// Rekey rotates the master key of the active vault.
+func (c *Client) Rekey(newKey, oldKey, safetyBackup string) (RekeyResult, error) {
+	body := map[string]string{"new_key": newKey}
+	if oldKey != "" {
+		body["old_key"] = oldKey
+	}
+	if safetyBackup != "" {
+		body["safety_backup"] = safetyBackup
+	}
+	var out RekeyResult
+	_, err := c.do(http.MethodPost, "/v1/admin/rekey", nil, body, &out)
+	return out, err
+}
+
+// Metrics fetches per-operation and per-endpoint latency metrics.
+func (c *Client) Metrics() (MetricsSnapshot, error) {
+	var out MetricsSnapshot
+	_, err := c.do(http.MethodGet, "/v1/metrics", nil, nil, &out)
+	return out, err
 }
 
 // --- Overlay administration ---

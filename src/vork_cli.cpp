@@ -1,11 +1,15 @@
 #include "vork/core/platform.hpp"
+#include "vork/core/visualize.hpp"
 #include "vork/fs/config.hpp"
 #include "vork/fs/inspector.hpp"
 #include "vork/ipc/client.hpp"
+#include "vork/storage/backup.hpp"
+#include "vork/storage/master_key.hpp"
 
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -40,9 +44,17 @@ Usage:
   k-overlay merge <view> [target] [--sock PATH]
   k-cluster status [--sock PATH]
   k-cluster sync [--sock PATH]
+  k-stats --latency [--json] [--sock PATH]
+  k-backup create [--vault VAULT] [--out PATH] [--sock PATH] [--json]
+  k-backup verify <file.k> [--master-key KEY|--master-key-file FILE] [--json]
+  k-backup verify [--vault VAULT] [--online] [--sock PATH] [--json]
+  k-vault rekey [--vault VAULT] --new-key KEY|--new-key-file FILE
+                [--old-key KEY] [--safety-backup [PATH]] [--sock PATH] [--json]
   k-config compile <in.txt> [-o <out.x>] [--kind generic|acl|token]
   k-config show <file.x>
   k-inspect <file.k|file.w> [--table TABLE] [--key KEY] [--json]
+  k-visualize [--sock PATH] [--url http://host:8085] [--nodes url1,url2,...]
+              [--token TOKEN] [--once] [--interval MS]
 
 Optional environment variables:
   VORK_SOCKET   Path to the socket (default: system path or /run/vorkd/vortex.sock)
@@ -101,7 +113,78 @@ std::optional<RouteCode> resolveIpcRoute(std::string_view command,
         if (!positional.empty() && positional[0] == "status") return routes::ClusterStatus;
         if (!positional.empty() && positional[0] == "sync") return routes::ClusterSync;
     }
+    if (command == "metrics") return routes::Metrics;
+    if (command == "backup") {
+        if (!positional.empty() && positional[0] == "create") return routes::VaultBackup;
+        if (!positional.empty() && positional[0] == "verify") return routes::VaultBackupVerify;
+    }
+    if (command == "vault") {
+        if (!positional.empty() && positional[0] == "rekey") return routes::VaultRekey;
+    }
     return std::nullopt;
+}
+
+std::string jsonStringField(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const auto pos = json.find(needle);
+    if (pos == std::string_view::npos) return {};
+    auto p = pos + needle.size();
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    if (p >= json.size() || json[p] != ':') return {};
+    ++p;
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    if (p >= json.size() || json[p] != '"') return {};
+    ++p;
+    std::string value;
+    while (p < json.size()) {
+        const char c = json[p++];
+        if (c == '"') break;
+        if (c == '\\' && p < json.size()) {
+            const char esc = json[p++];
+            if (esc == 'n') value.push_back('\n');
+            else if (esc == 't') value.push_back('\t');
+            else value.push_back(esc);
+        } else {
+            value.push_back(c);
+        }
+    }
+    return value;
+}
+
+bool jsonOk(std::string_view json) {
+    return json.rfind("{\"ok\":true", 0) == 0;
+}
+
+std::string masterKeyHex(const storage::MasterKey& key) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out = "hex:";
+    for (std::uint8_t b : key.bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+bool loadCliMasterKey(const std::string& key_text,
+                      const std::string& key_file,
+                      storage::MasterKey& out,
+                      std::string& error) {
+    if (!key_text.empty()) {
+        auto parsed = storage::parseMasterKey(key_text);
+        if (!parsed) {
+            error = "invalid master key";
+            return false;
+        }
+        out = *parsed;
+        return true;
+    }
+    if (!key_file.empty()) {
+        auto parsed = storage::loadMasterKeyFile(key_file, &error);
+        if (!parsed) return false;
+        out = *parsed;
+        return true;
+    }
+    return true;
 }
 
 bool parseValue(const std::string& raw, std::string_view type, VorCell& out) {
@@ -152,6 +235,19 @@ int main(int argc, char* argv[]) {
     bool json_output = false;
     std::string key_filter;
     bool key_set = false;
+    bool latency_flag = false;
+    bool online_flag = false;
+    std::string master_key_text;
+    std::string master_key_file;
+    std::string new_key_text;
+    std::string new_key_file;
+    std::string old_key_text;
+    std::string safety_backup;
+    std::string visualize_url;
+    std::string visualize_nodes;
+    std::string visualize_token;
+    long long visualize_interval_ms = 1000;
+    bool visualize_once = false;
 
     // BusyBox-style detection: if argv[0] starts with "k-" and is not "k-cli"
     std::string prog_name = fs_std::path(argv[0]).filename().string();
@@ -205,6 +301,40 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--key" && i + 1 < argc) {
             key_filter = argv[++i];
             key_set = true;
+        } else if (arg == "--latency") {
+            latency_flag = true;
+        } else if (arg == "--online") {
+            online_flag = true;
+        } else if (arg == "--master-key" && i + 1 < argc) {
+            master_key_text = argv[++i];
+        } else if (arg == "--master-key-file" && i + 1 < argc) {
+            master_key_file = argv[++i];
+        } else if (arg == "--new-key" && i + 1 < argc) {
+            new_key_text = argv[++i];
+        } else if (arg == "--new-key-file" && i + 1 < argc) {
+            new_key_file = argv[++i];
+        } else if (arg == "--old-key" && i + 1 < argc) {
+            old_key_text = argv[++i];
+        } else if (arg == "--safety-backup") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                safety_backup = argv[++i];
+            } else {
+                safety_backup = "true";
+            }
+        } else if (arg == "--url" && i + 1 < argc) {
+            visualize_url = argv[++i];
+        } else if (arg == "--nodes" && i + 1 < argc) {
+            visualize_nodes = argv[++i];
+        } else if (arg == "--token" && i + 1 < argc) {
+            visualize_token = argv[++i];
+        } else if (arg == "--interval" && i + 1 < argc) {
+            try {
+                visualize_interval_ms = std::stoll(argv[++i]);
+            } catch (...) {
+                visualize_interval_ms = 1000;
+            }
+        } else if (arg == "--once") {
+            visualize_once = true;
         } else if (arg == "--help" || arg == "-h") {
             printHelp();
             return 0;
@@ -301,9 +431,53 @@ int main(int argc, char* argv[]) {
         return fs::Inspector::isHealthy(result) ? 0 : 1;
     }
 
+    if (command == "visualize") {
+        viz::Options options;
+        options.socket_path = socket_path;
+        options.url = visualize_url;
+        options.nodes = visualize_nodes;
+        options.token = visualize_token;
+        options.interval = std::chrono::milliseconds(
+            std::max<long long>(50, visualize_interval_ms));
+        options.once = visualize_once || (visualize_url.empty() && visualize_nodes.empty());
+        options.use_socket = visualize_url.empty() && visualize_nodes.empty();
+        return viz::run(options);
+    }
+
+    if (command == "backup" && !positional.empty() && positional[0] == "verify" &&
+        positional.size() >= 2 && !online_flag) {
+        storage::MasterKey key;
+        std::string key_error;
+        const bool has_key = !master_key_text.empty() || !master_key_file.empty();
+        if (has_key && !loadCliMasterKey(master_key_text, master_key_file, key, key_error)) {
+            std::cerr << "Error: " << key_error << "\n";
+            return 1;
+        }
+        storage::VerifyResult result;
+        std::string error;
+        if (!storage::verifyBackupFile(positional[1], has_key ? &key : nullptr,
+                                       result, &error)) {
+            if (result.error.empty()) result.error = error;
+        }
+        if (has_key) key.clear();
+        if (json_output) {
+            std::cout << storage::renderVerifyJson(result) << "\n";
+        } else {
+            std::cout << storage::renderVerifyText(result);
+        }
+        return result.ok ? 0 : 1;
+    }
+
+    if (command == "backup" && !positional.empty() && positional[0] == "create" &&
+        positional.size() >= 3 && output_path.empty()) {
+        output_path = positional[2];
+        output_set = true;
+    }
+
     // Resolve the CLI command to its KIPC0002 RouteCode before constructing
     // the socket client or touching the Unix Domain Socket.
-    const auto resolved_route = resolveIpcRoute(command, positional);
+    auto resolved_route = resolveIpcRoute(command, positional);
+    if (command == "stats" && latency_flag) resolved_route = routes::Metrics;
     if (!resolved_route) {
         if (command == "overlay") {
             if (positional.empty()) {
@@ -314,6 +488,11 @@ int main(int argc, char* argv[]) {
             }
         } else if (command == "cluster") {
             std::cerr << "Usage: k-cluster status | sync\n";
+        } else if (command == "backup") {
+            std::cerr << "Usage: k-backup create [--vault VAULT] [--out PATH] | "
+                         "verify <file.k> | verify [--online] [--vault VAULT]\n";
+        } else if (command == "vault") {
+            std::cerr << "Usage: k-vault rekey --new-key KEY | --new-key-file FILE\n";
         } else {
             std::cerr << "Unknown command: " << command << "\n";
             printHelp();
@@ -562,6 +741,117 @@ int main(int argc, char* argv[]) {
             }
             std::cerr << "Error: could not merge overlay '" << positional[1] << "'\n";
             return 1;
+        }
+
+        case routes::Metrics.raw: {
+            RemoteMetrics metrics;
+            if (!client.metrics(metrics)) {
+                std::cerr << "Error: could not read metrics from " << socket_path << "\n";
+                return 1;
+            }
+            if (json_output) {
+                std::cout << "{\"ok\":true,\"ipc\":{";
+                for (std::size_t i = 0; i < metrics.ipc.size(); ++i) {
+                    const auto& m = metrics.ipc[i];
+                    if (i) std::cout << ",";
+                    std::cout << "\"" << m.name << "\":{\"requests\":" << m.requests
+                              << ",\"errors\":" << m.errors
+                              << ",\"mean_us\":" << m.mean_us
+                              << ",\"p50_us\":" << m.p50_us
+                              << ",\"p95_us\":" << m.p95_us
+                              << ",\"p99_us\":" << m.p99_us
+                              << ",\"max_us\":" << m.max_us << "}";
+                }
+                std::cout << "}}\n";
+                return 0;
+            }
+            std::cout << "Operation        Requests  Errors      Mean       p50       p95       p99       max (us)\n";
+            for (const auto& m : metrics.ipc) {
+                std::cout << std::left << std::setw(16) << m.name
+                          << std::right << std::setw(10) << m.requests
+                          << std::setw(8) << m.errors
+                          << std::setw(10) << m.mean_us
+                          << std::setw(10) << m.p50_us
+                          << std::setw(10) << m.p95_us
+                          << std::setw(10) << m.p99_us
+                          << std::setw(10) << m.max_us << "\n";
+            }
+            return 0;
+        }
+
+        case routes::VaultBackup.raw: {
+            std::string json;
+            if (!client.backup(json, output_path)) {
+                std::cerr << "Error: backup failed (" << client.lastError() << ")\n";
+                return 1;
+            }
+            if (json_output) {
+                std::cout << json << "\n";
+            } else if (jsonOk(json)) {
+                std::cout << "OK backup: " << jsonStringField(json, "path")
+                          << " (sha256=" << jsonStringField(json, "sha256")
+                          << ", manifest=" << jsonStringField(json, "manifest_path") << ")\n";
+            } else {
+                std::cerr << "Error: " << jsonStringField(json, "error") << "\n";
+            }
+            return jsonOk(json) ? 0 : 1;
+        }
+
+        case routes::VaultBackupVerify.raw: {
+            std::string path;
+            if (positional.size() >= 2) path = positional[1];
+            std::string json;
+            if (!client.backupVerify(json, path)) {
+                std::cerr << "Error: backup verify failed (" << client.lastError() << ")\n";
+                return 1;
+            }
+            if (json_output) {
+                std::cout << json << "\n";
+            } else if (jsonOk(json)) {
+                std::cout << "OK backup verified: " << jsonStringField(json, "path")
+                          << " format=" << jsonStringField(json, "format")
+                          << " tables=" << jsonStringField(json, "table_count")
+                          << " keys=" << jsonStringField(json, "key_count") << "\n";
+            } else {
+                std::cerr << "FAILED: " << jsonStringField(json, "error") << "\n";
+            }
+            return jsonOk(json) ? 0 : 1;
+        }
+
+        case routes::VaultRekey.raw: {
+            std::string new_key = new_key_text;
+            if (new_key.empty() && !new_key_file.empty()) {
+                storage::MasterKey loaded;
+                std::string key_error;
+                auto parsed = storage::loadMasterKeyFile(new_key_file, &key_error);
+                if (!parsed) {
+                    std::cerr << "Error: " << key_error << "\n";
+                    return 1;
+                }
+                new_key = masterKeyHex(*parsed);
+                parsed->clear();
+            }
+            if (new_key.empty()) {
+                std::cerr << "Error: --new-key or --new-key-file is required\n";
+                return 1;
+            }
+            std::string json;
+            if (!client.rekey(json, new_key, old_key_text, safety_backup)) {
+                std::cerr << "Error: rekey failed (" << client.lastError() << ")\n";
+                return 1;
+            }
+            if (json_output) {
+                std::cout << json << "\n";
+            } else if (jsonOk(json)) {
+                std::cout << "OK rekey: " << jsonStringField(json, "path")
+                          << " new_fingerprint=" << jsonStringField(json, "new_fingerprint");
+                const auto safety = jsonStringField(json, "safety_backup");
+                if (!safety.empty()) std::cout << " safety_backup=" << safety;
+                std::cout << "\n";
+            } else {
+                std::cerr << "Error: " << jsonStringField(json, "error") << "\n";
+            }
+            return jsonOk(json) ? 0 : 1;
         }
 
         default:

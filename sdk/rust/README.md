@@ -1,4 +1,4 @@
-# Vork Rust SDK (`vork-sdk` 3.1.0)
+# Vork Rust SDK (`vork-sdk` 3.2.0)
 
 Zero-dependency Rust client and high-level store for the `vork-http` REST/JSON
 bridge. Only `std` is used: the HTTP/1.1 exchange is performed over

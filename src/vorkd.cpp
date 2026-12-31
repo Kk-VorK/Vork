@@ -4,9 +4,12 @@
 #include "vork/db/overlay.hpp"
 #include "vork/db/vordb.hpp"
 #include "vork/db/wal.hpp"
+#include "vork/core/metrics.hpp"
 #include "vork/fs/config.hpp"
 #include "vork/fs/vault.hpp"
 #include "vork/ipc/protocol.hpp"
+#include "vork/storage/backup.hpp"
+#include "vork/storage/master_key.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -66,6 +69,9 @@ struct ManagedVault {
     std::string base_name;
     std::mutex op_mtx; // serializes mutations, WAL appends, saves and merges
     std::atomic<bool> dirty{false};
+    storage::MasterKey master_key;
+    bool use_master_key{false};
+    bool load_failed{false};
 
     [[nodiscard]] bool isOverlay() const noexcept { return overlay != nullptr; }
 };
@@ -88,6 +94,8 @@ void replaceDbContents(const VorDB& src, VorDB& dst) {
 class VaultManager {
 private:
     fs_std::path data_dir_;
+    storage::MasterKey master_key_;
+    bool has_master_key_{false};
     mutable std::shared_mutex mtx_map_;
     std::unordered_map<std::string, std::shared_ptr<ManagedVault>> vaults_;
 
@@ -107,15 +115,28 @@ private:
         return false;
     }
 
-    static std::shared_ptr<ManagedVault> loadUpperVault(const fs_std::path& data_dir,
-                                                        std::string_view upper) {
+    [[nodiscard]] const storage::MasterKey* masterKeyPtr() const noexcept {
+        return has_master_key_ ? &master_key_ : nullptr;
+    }
+
+    void applyMasterKey(ManagedVault& vault) const {
+        if (has_master_key_) {
+            vault.master_key = master_key_;
+            vault.use_master_key = true;
+        }
+    }
+
+    std::shared_ptr<ManagedVault> loadUpperVault(const fs_std::path& data_dir,
+                                                 std::string_view upper) {
         auto vault = std::make_shared<ManagedVault>();
+        applyMasterKey(*vault);
         vault->file_path = data_dir / (std::string(upper) + ".k");
         vault->wal_path  = data_dir / (std::string(upper) + ".w");
         vault->upper_name = std::string(upper);
 
         if (fs_std::exists(vault->file_path)) {
-            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string())) {
+            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string(), masterKeyPtr())) {
+                vault->load_failed = true;
                 std::cerr << "[vorkd] Warning: failed to load " << vault->file_path
                           << ", starting with an empty upper layer.\n";
                 vault->db.clear();
@@ -138,7 +159,9 @@ private:
 
     static bool saveManaged(ManagedVault& vault, bool force) {
         if (!force && !vault.dirty.load(std::memory_order_acquire)) return true;
-        if (fs::KFileVault::saveDB(vault.db, vault.file_path.string())) {
+        const storage::MasterKey* key =
+            vault.use_master_key ? &vault.master_key : nullptr;
+        if (fs::KFileVault::saveDB(vault.db, vault.file_path.string(), key)) {
             vault.wal.truncate();
             vault.dirty.store(false, std::memory_order_release);
             return true;
@@ -149,13 +172,26 @@ private:
     }
 
 public:
-    explicit VaultManager(fs_std::path data_dir) : data_dir_(std::move(data_dir)) {
+    explicit VaultManager(fs_std::path data_dir,
+                          const storage::MasterKey* master_key = nullptr)
+        : data_dir_(std::move(data_dir)) {
+        if (master_key != nullptr && master_key->isSet()) {
+            master_key_ = *master_key;
+            has_master_key_ = true;
+        }
         std::error_code ec;
         fs_std::create_directories(data_dir_, ec);
         fs_std::permissions(data_dir_,
                             fs_std::perms::owner_all | fs_std::perms::group_read | fs_std::perms::group_exec,
                             fs_std::perm_options::replace, ec);
     }
+
+    ~VaultManager() { master_key_.clear(); }
+
+    [[nodiscard]] const storage::MasterKey* masterKey() const noexcept {
+        return masterKeyPtr();
+    }
+    [[nodiscard]] const fs_std::path& dataDir() const noexcept { return data_dir_; }
 
     // Gets (or loads/rebuilds .k + .w on demand) the vault for an identity and name
     [[nodiscard]] std::shared_ptr<ManagedVault> getOrCreate(std::string_view subject,
@@ -177,13 +213,15 @@ public:
         if (nameReservedLocked(internal_key, internal_key)) return nullptr;
 
         auto vault = std::make_shared<ManagedVault>();
+        applyMasterKey(*vault);
         vault->file_path = data_dir_ / (internal_key + ".k");
         vault->wal_path  = data_dir_ / (internal_key + ".w");
         vault->view_name = internal_key;
         vault->upper_name = internal_key;
 
         if (fs_std::exists(vault->file_path)) {
-            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string())) {
+            if (!fs::KFileVault::loadDB(vault->db, vault->file_path.string(), masterKeyPtr())) {
+                vault->load_failed = true;
                 std::cerr << "[vorkd] Warning: failed to load " << vault->file_path
                           << ", starting with an empty vault.\n";
             } else {
@@ -230,7 +268,7 @@ public:
             return false;
         }
         auto base_db = std::make_shared<VorDB>();
-        if (!fs::KFileVault::loadDB(*base_db, base_path.string())) {
+        if (!fs::KFileVault::loadDB(*base_db, base_path.string(), masterKeyPtr())) {
             std::cerr << "[vorkd] Overlay mount failed: cannot load base vault: " << base_path << "\n";
             return false;
         }
@@ -306,19 +344,23 @@ public:
 
         if (target == base) {
             // Controlled promotion: replace base atomically, then clear upper.
-            if (!fs::KFileVault::saveDB(merged, (data_dir_ / base).string())) return false;
+            if (!fs::KFileVault::saveDB(merged, (data_dir_ / base).string(), masterKeyPtr())) return false;
             std::error_code wal_ec;
             fs_std::remove(data_dir_ / (base + ".w"), wal_ec);
             replaceDbContents(merged, *vault.base);
             vault.db.clear();
-            if (!fs::KFileVault::saveDB(vault.db, vault.file_path.string())) return false;
+            const storage::MasterKey* upper_key =
+                vault.use_master_key ? &vault.master_key : masterKeyPtr();
+            if (!fs::KFileVault::saveDB(vault.db, vault.file_path.string(), upper_key)) return false;
             if (!vault.wal.truncate()) return false;
             vault.dirty.store(false, std::memory_order_release);
             return true;
         }
 
         if (target == upper) {
-            if (!fs::KFileVault::saveDB(merged, vault.file_path.string())) return false;
+            const storage::MasterKey* upper_key =
+                vault.use_master_key ? &vault.master_key : masterKeyPtr();
+            if (!fs::KFileVault::saveDB(merged, vault.file_path.string(), upper_key)) return false;
             replaceDbContents(merged, vault.db);
             if (!vault.wal.truncate()) return false;
             // Detach: the view now resolves directly to the standalone upper layer.
@@ -333,7 +375,201 @@ public:
         if (!isValidVaultName(target)) return false;
         if (vaults_.contains(target)) return false;
         if (nameReservedLocked(target, view)) return false;
-        return fs::KFileVault::saveDB(merged, (data_dir_ / target).string());
+        return fs::KFileVault::saveDB(merged, (data_dir_ / target).string(), masterKeyPtr());
+    }
+
+    [[nodiscard]] std::string vaultName(const ManagedVault& vault) const {
+        return vault.view_name.empty() ? vault.upper_name : vault.view_name;
+    }
+
+    // Builds a standalone, optionally encrypted .k byte stream from live state.
+    // Takes only the DB shared lock for a regular vault so readers are never
+    // blocked by an online backup.
+    bool snapshotVault(ManagedVault& vault,
+                       std::vector<uint8_t>& payload,
+                       std::string* error = nullptr) {
+        std::vector<uint8_t> inner;
+        if (vault.isOverlay()) {
+            std::lock_guard guard(vault.op_mtx);
+            VorDB merged;
+            vault.overlay->materialize(merged);
+            inner = merged.packDB();
+        } else {
+            inner = vault.db.packDB();
+        }
+        if (vault.use_master_key && vault.master_key.isSet()) {
+            return storage::sealVaultPayload(inner, vault.master_key, payload, error);
+        }
+        payload = std::move(inner);
+        return true;
+    }
+
+    bool backupVault(ManagedVault& vault,
+                     const std::string& output_path,
+                     storage::BackupResult& out,
+                     std::string* error = nullptr) {
+        std::vector<uint8_t> payload;
+        if (!snapshotVault(vault, payload, error)) {
+            out = storage::BackupResult{};
+            out.vault = vaultName(vault);
+            out.error = error && !error->empty() ? *error : "vault snapshot failed";
+            return false;
+        }
+        std::string target = output_path;
+        if (target.empty()) {
+            const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+            std::filesystem::path backup_dir = data_dir_ / "backups";
+            target = (backup_dir / (vaultName(vault) + "-backup-" +
+                                    std::to_string(now_ns) + ".k")).string();
+        }
+        storage::BackupOptions options;
+        options.output_path = target;
+        const storage::MasterKey* key =
+            vault.use_master_key ? &vault.master_key : nullptr;
+        return storage::writeBackupPayload(
+            std::span<const uint8_t>(payload.data(), payload.size()),
+            vaultName(vault), target, key, out, options, error);
+    }
+
+    bool verifyVault(ManagedVault& vault,
+                     const std::string& path,
+                     storage::VerifyResult& out,
+                     std::string* error = nullptr) {
+        if (vault.load_failed) {
+            out = storage::VerifyResult{};
+            out.path = path.empty() ? vault.file_path.string() : path;
+            out.vault = vaultName(vault);
+            out.error = "active vault could not be decrypted with the configured master key";
+            if (error) *error = out.error;
+            return false;
+        }
+        if (!path.empty()) {
+            const storage::MasterKey* key =
+                vault.use_master_key ? &vault.master_key : masterKeyPtr();
+            return storage::verifyBackupFile(path, key, out, error);
+        }
+        std::vector<uint8_t> payload;
+        if (!snapshotVault(vault, payload, error)) {
+            out = storage::VerifyResult{};
+            out.path = vault.file_path.string();
+            out.vault = vaultName(vault);
+            out.error = error && !error->empty() ? *error : "vault snapshot failed";
+            return false;
+        }
+        const storage::MasterKey* key =
+            vault.use_master_key ? &vault.master_key : nullptr;
+        const bool ok = storage::verifyVaultBytes(
+            std::span<const uint8_t>(payload.data(), payload.size()), key, out, error);
+        out.path = vault.file_path.string();
+        out.vault = vaultName(vault);
+        if (out.created_at.empty()) {
+            const auto now = std::chrono::system_clock::now().time_since_epoch();
+            out.created_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+            out.created_at = storage::formatTimestampUtc(out.created_at_ns);
+        }
+        return ok;
+    }
+
+    bool rekeyVault(ManagedVault& vault,
+                    std::string_view new_key_text,
+                    const std::string& safety_backup,
+                    std::string_view old_key_text,
+                    storage::RekeyResult& out,
+                    std::string* error = nullptr) {
+        out = storage::RekeyResult{};
+        out.vault = vaultName(vault);
+        out.path = vault.file_path.string();
+        auto fail = [&](std::string msg) {
+            out.ok = false;
+            out.error = msg;
+            if (error) *error = msg;
+            return false;
+        };
+
+        if (vault.isOverlay()) return fail("cannot rekey an overlay view");
+        auto new_key = storage::parseMasterKey(new_key_text);
+        if (!new_key || !new_key->isSet()) return fail("new master key is empty or invalid");
+        if (!old_key_text.empty()) {
+            auto old_key = storage::parseMasterKey(old_key_text);
+            if (!old_key) return fail("old master key is invalid");
+            if (!vault.use_master_key ||
+                !storage::constantTimeEqual(*old_key, vault.master_key)) {
+                return fail("old master key does not match the active vault key");
+            }
+        }
+        if (vault.use_master_key && storage::constantTimeEqual(*new_key, vault.master_key)) {
+            return fail("new master key must differ from the current key");
+        }
+
+        std::lock_guard guard(vault.op_mtx);
+        std::vector<uint8_t> inner = vault.db.packDB();
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+
+        if (!safety_backup.empty()) {
+            std::string backup_path = safety_backup;
+            if (backup_path == "true" || backup_path == "auto" || backup_path == "1") {
+                backup_path = (data_dir_ / "backups" /
+                               (vaultName(vault) + "-pre-rekey-" +
+                                std::to_string(now_ns) + ".k")).string();
+            }
+            std::vector<uint8_t> old_payload;
+            const storage::MasterKey* old_key_ptr = nullptr;
+            if (vault.use_master_key && vault.master_key.isSet()) {
+                if (!storage::sealVaultPayload(inner, vault.master_key, old_payload, error)) {
+                    return fail(error && !error->empty() ? *error : "safety backup failed");
+                }
+                old_key_ptr = &vault.master_key;
+            } else {
+                old_payload = inner;
+            }
+            storage::BackupOptions backup_options;
+            backup_options.output_path = backup_path;
+            storage::BackupResult br;
+            if (!storage::writeBackupPayload(
+                    std::span<const uint8_t>(old_payload.data(), old_payload.size()),
+                    vaultName(vault), backup_path, old_key_ptr, br, backup_options, error)) {
+                out.error = br.error.empty() ? "safety backup failed" : br.error;
+                if (error && error->empty()) *error = out.error;
+                return false;
+            }
+            out.safety_backup_created = true;
+            out.safety_backup_path = br.path;
+            out.safety_backup_manifest_path = br.manifest_path;
+        }
+
+        std::vector<uint8_t> sealed;
+        if (!storage::sealVaultPayload(inner, *new_key, sealed, error)) {
+            return fail(error && !error->empty() ? *error : "failed to re-encrypt vault");
+        }
+        storage::VerifyResult staged;
+        std::string staged_error;
+        if (!storage::replaceVaultFileVerified(vault.file_path, sealed, *new_key,
+                                               staged, &staged_error)) {
+            return fail(staged_error.empty() ? "rekey verification failed" : staged_error);
+        }
+        const bool wal_ok = vault.wal.truncate();
+        vault.master_key = *new_key;
+        vault.use_master_key = true;
+        vault.load_failed = false;
+        vault.dirty.store(false, std::memory_order_release);
+        new_key->clear();
+
+        out.ok = true;
+        out.new_fingerprint = storage::masterKeyFingerprint(vault.master_key);
+        out.size_bytes = sealed.size();
+        out.table_count = staged.table_count;
+        out.key_count = staged.key_count;
+        out.tombstone_count = staged.tombstone_count;
+        out.created_at_ns = now_ns;
+        out.created_at = storage::formatTimestampUtc(now_ns);
+        if (!wal_ok) {
+            std::cerr << "[vorkd] Warning: vault rekeyed but WAL truncate failed\n";
+        }
+        return true;
     }
 
     // Persists only modified vaults (dirty == true) to disk and compacts their .w
@@ -748,6 +984,42 @@ bool sendResponse(platform::SocketHandle fd, uint8_t version, OpCode status, uin
     return true;
 }
 
+std::string routeMetricName(RouteCode route) {
+    const auto op = route.toOpCode();
+    if (!op) return "UNKNOWN";
+    switch (*op) {
+        case OpCode::PING: return "PING";
+        case OpCode::PUT: return "PUT";
+        case OpCode::GET: return "GET";
+        case OpCode::ERASE: return "DEL";
+        case OpCode::CONTAINS: return "CONTAINS";
+        case OpCode::KEYS: return "KEYS";
+        case OpCode::SIZE: return "SIZE";
+        case OpCode::SCAN_PREFIX:
+        case OpCode::SCAN_RANGE:
+        case OpCode::LAST_N: return "SCAN";
+        case OpCode::PURGE_TTL: return "PURGE_TTL";
+        case OpCode::CREATE_TABLE: return "CREATE_TABLE";
+        case OpCode::DROP_TABLE: return "DROP_TABLE";
+        case OpCode::HAS_TABLE: return "HAS_TABLE";
+        case OpCode::TABLES: return "TABLES";
+        case OpCode::CLEAR_VAULT: return "CLEAR_VAULT";
+        case OpCode::SAVE_NOW: return "SAVE_NOW";
+        case OpCode::TELEMETRY: return "TELEMETRY";
+        case OpCode::MOUNT_OVERLAY: return "OVERLAY_MOUNT";
+        case OpCode::UNMOUNT_OVERLAY: return "OVERLAY_UNMOUNT";
+        case OpCode::MERGE_OVERLAY: return "OVERLAY_MERGE";
+        case OpCode::OVERLAY_STATUS: return "OVERLAY_STATUS";
+        case OpCode::CLUSTER_STATUS: return "CLUSTER_STATUS";
+        case OpCode::CLUSTER_SYNC: return "CLUSTER_SYNC";
+        case OpCode::VAULT_BACKUP: return "BACKUP";
+        case OpCode::VAULT_BACKUP_VERIFY: return "BACKUP_VERIFY";
+        case OpCode::VAULT_REKEY: return "REKEY";
+        case OpCode::METRICS: return "METRICS";
+        default: return "UNKNOWN";
+    }
+}
+
 struct RequestContext {
     platform::SocketHandle fd;
     uint8_t version;
@@ -760,8 +1032,21 @@ struct RequestContext {
     BufferWriter& writer;
     std::shared_ptr<ManagedVault> vault;
     ClusterService* cluster{nullptr};
+    std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+    mutable bool replied{false};
 
     void reply(OpCode status, std::vector<uint8_t> payload = {}) const {
+        if (!replied) {
+            replied = true;
+            const auto elapsed_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started).count();
+            const std::uint64_t us = elapsed_ns <= 0
+                                         ? 1
+                                         : static_cast<std::uint64_t>((elapsed_ns + 999) / 1000);
+            core::MetricsRegistry::global().observe(routeMetricName(route), us,
+                                                    status == OpCode::OK);
+        }
         sendResponse(fd, version, status, sequence_id, payload);
     }
 
@@ -814,6 +1099,26 @@ void handlePing(RequestContext& ctx) {
 }
 
 void handleTelemetry(RequestContext& ctx) {
+    if (ctx.route.mode() == RouteMode::String) {
+        const auto metrics = core::MetricsRegistry::global().snapshotAll();
+        ctx.writer.writeU32(static_cast<uint32_t>(metrics.size()));
+        for (const auto& [name, m] : metrics) {
+            ctx.writer.writeString(name);
+            ctx.writer.writeU64(m.requests);
+            ctx.writer.writeU64(m.errors);
+            ctx.writer.writeU64(m.mean_us);
+            ctx.writer.writeU64(m.p50_us);
+            ctx.writer.writeU64(m.p95_us);
+            ctx.writer.writeU64(m.p99_us);
+            ctx.writer.writeU64(m.max_us);
+        }
+        ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+        return;
+    }
+    if (ctx.route.mode() != RouteMode::Auto) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
     auto tm = VorDB::ramSecurityStatus();
     ctx.writer.writeU64(static_cast<uint64_t>(tm.page_size_bytes));
     ctx.writer.writeU64(tm.mlock_locked_blocks);
@@ -1360,6 +1665,108 @@ void handleSaveNow(RequestContext& ctx) {
     ctx.reply(ok ? OpCode::OK : OpCode::ERR_INTERNAL);
 }
 
+void handleVaultBackup(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::String) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+    std::string output_path;
+    if (!ctx.reader.readString(output_path)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    storage::BackupResult result;
+    std::string error;
+    const bool ok = ctx.manager.backupVault(*ctx.vault, output_path, result, &error);
+    if (!ok && result.error.empty()) result.error = error;
+    result.vault = ctx.manager.vaultName(*ctx.vault);
+    ctx.writer.writeString(storage::renderBackupJson(result));
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleVaultBackupVerify(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::String) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    std::string vault_name;
+    if (!ctx.reader.readString(vault_name)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!ctx.authorize(vault_name)) {
+        ctx.reply(OpCode::ERR_ACCESS);
+        return;
+    }
+    ctx.vault = ctx.manager.getOrCreate(ctx.subject, vault_name);
+    if (!ctx.vault) {
+        ctx.reply(OpCode::ERR_ACCESS);
+        return;
+    }
+    std::string path;
+    if (!ctx.reader.readString(path)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    storage::VerifyResult result;
+    std::string error;
+    (void)ctx.manager.verifyVault(*ctx.vault, path, result, &error);
+    if (result.error.empty() && !error.empty()) result.error = error;
+    ctx.writer.writeString(storage::renderVerifyJson(result));
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleVaultRekey(RequestContext& ctx) {
+    if (ctx.route.mode() != RouteMode::String) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    if (!readVaultAuthorized(ctx)) return;
+    std::string new_key, safety_backup, old_key;
+    if (!ctx.reader.readString(new_key) || !ctx.reader.readString(safety_backup) ||
+        !ctx.reader.readString(old_key)) {
+        ctx.reply(OpCode::ERR_INVALID);
+        return;
+    }
+    storage::RekeyResult result;
+    std::string error;
+    const bool ok = ctx.manager.rekeyVault(*ctx.vault, new_key, safety_backup,
+                                           old_key, result, &error);
+    if (!ok && result.error.empty()) result.error = error;
+    result.vault = ctx.manager.vaultName(*ctx.vault);
+    ctx.writer.writeString(storage::renderRekeyJson(result));
+    ctx.reply(OpCode::OK, std::move(ctx.writer).extract());
+}
+
+void handleAdminWrite(RequestContext& ctx) {
+    if (ctx.route.mode() == RouteMode::Auto) {
+        handleSaveNow(ctx);
+    } else if (ctx.route.mode() == RouteMode::String) {
+        handleVaultBackup(ctx);
+    } else {
+        ctx.reply(OpCode::ERR_INVALID);
+    }
+}
+
+void handleAdminRead(RequestContext& ctx) {
+    if (ctx.route.mode() == RouteMode::String) {
+        handleVaultBackupVerify(ctx);
+    } else {
+        ctx.reply(OpCode::ERR_INVALID);
+    }
+}
+
+void handleAdminMerge(RequestContext& ctx) {
+    if (ctx.route.mode() == RouteMode::Auto) {
+        handleClusterSync(ctx);
+    } else if (ctx.route.mode() == RouteMode::String) {
+        handleVaultRekey(ctx);
+    } else {
+        ctx.reply(OpCode::ERR_INVALID);
+    }
+}
+
 using HandlerFn = void (*)(RequestContext&);
 using DispatchMatrix = std::array<std::array<HandlerFn, 8>, 8>;
 
@@ -1397,10 +1804,11 @@ const DispatchMatrix kDispatchTable = []() {
     matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Merge)] = &handleOverlayMerge;
     matrix[routeIndex(RouteDomain::Overlay)][routeIndex(RouteVerb::Stats)] = &handleOverlayStatus;
 
-    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Write)] = &handleSaveNow;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Read)] = &handleAdminRead;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Write)] = &handleAdminWrite;
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Delete)] = &handleClearVault;
     matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Stats)] = &handleClusterStatus;
-    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Merge)] = &handleClusterSync;
+    matrix[routeIndex(RouteDomain::Admin)][routeIndex(RouteVerb::Merge)] = &handleAdminMerge;
     return matrix;
 }();
 
@@ -1442,6 +1850,7 @@ void handleClient(platform::SocketHandle client_fd, VaultManager& manager,
         BufferWriter writer;
         RequestContext ctx{client_fd, header.version, header.sequence_id, client_subject,
                            acl, manager, header.route, reader, writer, nullptr, &cluster};
+        ctx.started = std::chrono::steady_clock::now();
         const auto fields = header.route.fields();
         kDispatchTable[routeIndex(fields.domain)][routeIndex(fields.verb)](ctx);
     }
@@ -1501,6 +1910,7 @@ int main(int argc, char* argv[]) {
     std::string socket_path = paths.socket.string();
     std::string data_dir = paths.data_dir.string();
     std::string acl_path;
+    std::string master_key_file;
     std::vector<std::string> overlay_specs;
     int save_interval_sec = 15;
 
@@ -1512,6 +1922,8 @@ int main(int argc, char* argv[]) {
             data_dir = argv[++i];
         } else if (arg == "--acl-file" && i + 1 < argc) {
             acl_path = argv[++i];
+        } else if (arg == "--master-key-file" && i + 1 < argc) {
+            master_key_file = argv[++i];
         } else if (arg == "--overlay" && i + 1 < argc) {
             overlay_specs.emplace_back(argv[++i]);
         } else if (arg == "--save-interval" && i + 1 < argc) {
@@ -1532,6 +1944,34 @@ int main(int argc, char* argv[]) {
         if (!cluster::ClusterConfig::fromEnvironment(cluster_config, &cluster_error)) {
             std::cerr << "[vorkd] invalid cluster configuration: " << cluster_error << "\n";
             return 1;
+        }
+    }
+
+    std::optional<storage::MasterKey> master_key;
+    {
+        std::string key_text;
+        if (master_key_file.empty()) {
+            if (const char* env_file = platform::env_value("VORK_MASTER_KEY_FILE",
+                                                           "KLIB_MASTER_KEY_FILE");
+                env_file && *env_file) {
+                master_key_file = env_file;
+            }
+        }
+        if (!master_key_file.empty()) {
+            std::string key_error;
+            master_key = storage::loadMasterKeyFile(master_key_file, &key_error);
+            if (!master_key) {
+                std::cerr << "[vorkd] invalid master key file: " << key_error << "\n";
+                return 1;
+            }
+        } else if (const char* env_key = platform::env_value("VORK_MASTER_KEY",
+                                                             "KLIB_MASTER_KEY");
+                   env_key && *env_key) {
+            master_key = storage::parseMasterKey(env_key);
+            if (!master_key) {
+                std::cerr << "[vorkd] invalid VORK_MASTER_KEY\n";
+                return 1;
+            }
         }
     }
 
@@ -1564,7 +2004,12 @@ int main(int argc, char* argv[]) {
     }
     const platform::SocketHandle server_fd = *server;
 
-    VaultManager manager(data_dir);
+    VaultManager manager(data_dir, master_key ? &*master_key : nullptr);
+    if (master_key) {
+        const std::string fp = storage::masterKeyFingerprint(*master_key);
+        std::cout << "[vorkd] Master key active (fingerprint " << fp.substr(0, 16)
+                  << "...)\n";
+    }
     for (const auto& spec : overlay_specs) {
         std::vector<std::string> parts;
         std::size_t start = 0;

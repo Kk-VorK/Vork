@@ -29,6 +29,21 @@ struct OverlayInfo {
     std::string base;
 };
 
+struct RemoteMetric {
+    std::string name;
+    uint64_t requests{0};
+    uint64_t errors{0};
+    uint64_t mean_us{0};
+    uint64_t p50_us{0};
+    uint64_t p95_us{0};
+    uint64_t p99_us{0};
+    uint64_t max_us{0};
+};
+
+struct RemoteMetrics {
+    std::vector<RemoteMetric> ipc;
+};
+
 // Thread-safe proxy client to communicate with vorkd over a Unix Domain Socket.
 // Mirrors the VorDB interface exactly so applications stay transport-agnostic.
 class VorClient {
@@ -321,6 +336,101 @@ public:
             uint64_t targeted = 0;
             if (!r.readU64(targeted)) return false;
             *targeted_peers = targeted;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // Verified backups, verification and hot master-key rotation
+    // ------------------------------------------------------------------------
+    // All three return the daemon's JSON result document in `json_out`.
+    // `true` means the operation was executed and the JSON was received; check
+    // `"ok":true` inside the document for the vault-level outcome.
+    bool backup(std::string& json_out, const std::string& output_path = {}) {
+        BufferWriter w;
+        w.writeString(vault_);
+        w.writeString(output_path);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        last_error_.clear();
+        if (!transact(routes::VaultBackup, std::move(w).extract(), resp_op, resp)) {
+            last_error_ = "backup_ipc_failed";
+            return false;
+        }
+        if (resp_op != OpCode::OK) {
+            last_error_ = (resp_op == OpCode::ERR_ACCESS) ? "access_denied"
+                                                          : "backup_failed";
+            return false;
+        }
+        BufferReader r(resp);
+        return r.readString(json_out);
+    }
+
+    bool backupVerify(std::string& json_out, const std::string& path = {}) {
+        BufferWriter w;
+        w.writeString(vault_);
+        w.writeString(path);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        last_error_.clear();
+        if (!transact(routes::VaultBackupVerify, std::move(w).extract(), resp_op, resp)) {
+            last_error_ = "backup_verify_ipc_failed";
+            return false;
+        }
+        if (resp_op != OpCode::OK) {
+            last_error_ = (resp_op == OpCode::ERR_ACCESS) ? "access_denied"
+                                                          : "backup_verify_failed";
+            return false;
+        }
+        BufferReader r(resp);
+        return r.readString(json_out);
+    }
+
+    bool rekey(std::string& json_out,
+               const std::string& new_key,
+               const std::string& old_key = {},
+               const std::string& safety_backup = {}) {
+        BufferWriter w;
+        w.writeString(vault_);
+        w.writeString(new_key);
+        w.writeString(safety_backup);
+        w.writeString(old_key);
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        last_error_.clear();
+        if (!transact(routes::VaultRekey, std::move(w).extract(), resp_op, resp)) {
+            last_error_ = "rekey_ipc_failed";
+            return false;
+        }
+        if (resp_op != OpCode::OK) {
+            last_error_ = (resp_op == OpCode::ERR_ACCESS) ? "access_denied"
+                                                          : "rekey_failed";
+            return false;
+        }
+        BufferReader r(resp);
+        return r.readString(json_out);
+    }
+
+    [[nodiscard]] bool metrics(RemoteMetrics& out) {
+        OpCode resp_op{};
+        std::vector<uint8_t> resp;
+        out.ipc.clear();
+        if (!transact(routes::Metrics, {}, resp_op, resp) || resp_op != OpCode::OK) {
+            return false;
+        }
+        BufferReader r(resp);
+        uint32_t count = 0;
+        if (!r.readU32(count) || count > 4096) return false;
+        out.ipc.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            RemoteMetric m;
+            if (!r.readString(m.name) || !r.readU64(m.requests) ||
+                !r.readU64(m.errors) || !r.readU64(m.mean_us) ||
+                !r.readU64(m.p50_us) || !r.readU64(m.p95_us) ||
+                !r.readU64(m.p99_us) || !r.readU64(m.max_us)) {
+                return false;
+            }
+            out.ipc.push_back(std::move(m));
         }
         return true;
     }

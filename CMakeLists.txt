@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(vork VERSION 3.1.0 LANGUAGES CXX)
+project(vork VERSION 3.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -116,16 +116,47 @@ add_library(vork_cluster STATIC
 target_link_libraries(vork_cluster PUBLIC vork_net Threads::Threads)
 
 # ==============================================================================
+# LAYER 1.7: Verified backups, master-key vault envelopes and metrics
+# ==============================================================================
+add_library(vork_storage STATIC
+    src/storage/backup.cpp
+    src/core/metrics.cpp
+)
+target_link_libraries(vork_storage PUBLIC vork_net Threads::Threads)
+set_target_properties(vork_storage vork_net vork_cluster PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+set(VORK_RAYLIB_ENABLED OFF)
+if(VORK_ENABLE_MATH AND VORK_ENABLE_VISUALIZERS)
+    find_package(raylib QUIET)
+    if(TARGET raylib)
+        set(VORK_RAYLIB_ENABLED ON)
+    elseif(TARGET raylib::raylib)
+        set(VORK_RAYLIB_ENABLED ON)
+    endif()
+endif()
+
+# ==============================================================================
 # LAYER 2: Nuclear Membrane (IPC daemon and multicall CLI)
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vorkd.cpp")
     add_executable(vorkd src/vorkd.cpp)
-    target_link_libraries(vorkd PRIVATE vork_net vork_cluster Threads::Threads)
+    target_link_libraries(vorkd PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vork_cli.cpp")
     add_executable(vork-cli src/vork_cli.cpp)
-    target_link_libraries(vork-cli PRIVATE vork_net vork_cluster Threads::Threads)
+    target_link_libraries(vork-cli PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
+if(VORK_RAYLIB_ENABLED)
+    if(TARGET raylib)
+        target_link_libraries(vork-cli PRIVATE raylib)
+    elseif(TARGET raylib::raylib)
+        target_link_libraries(vork-cli PRIVATE raylib::raylib)
+    endif()
+    target_compile_definitions(vork-cli PRIVATE VORK_ENABLE_RAYLIB=1)
+endif()
+if(VORK_ENABLE_MATH)
+    target_compile_definitions(vork-cli PRIVATE VORK_ENABLE_MATH=1)
+endif()
 endif()
 
 # ==============================================================================
@@ -133,12 +164,12 @@ endif()
 # ==============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/redis.cpp")
     add_executable(vork-redis src/redis.cpp)
-    target_link_libraries(vork-redis PRIVATE vork_net vork_cluster Threads::Threads)
+    target_link_libraries(vork-redis PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/http.cpp")
     add_executable(vork-http src/http.cpp)
-    target_link_libraries(vork-http PRIVATE vork_net vork_cluster Threads::Threads)
+    target_link_libraries(vork-http PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
 endif()
 
 # ==============================================================================
@@ -150,7 +181,7 @@ pybind11_add_module(vork MODULE
     py/math.cpp
     py/sys.cpp
 )
-target_link_libraries(vork PRIVATE vork_net vork_cluster Threads::Threads)
+target_link_libraries(vork PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
 if(VORK_ENABLE_MATH)
     target_compile_definitions(vork PRIVATE VORK_ENABLE_MATH=1)
 endif()
@@ -165,7 +196,7 @@ install(TARGETS vorkd vork-cli vork-redis vork-http
 # BusyBox-compatible aliases plus the legacy k-cli name point at vork-cli.
 set(VORK_CLI_ALIASES
     k-get k-put k-del k-scan k-keys k-tables k-stats k-ping k-save
-    k-config k-inspect k-overlay k-last k-cli
+    k-config k-inspect k-overlay k-last k-cli k-visualize k-backup k-vault
 )
 foreach(alias IN LISTS VORK_CLI_ALIASES)
     install(CODE "
@@ -224,8 +255,9 @@ add_executable(vork_tests
     tests/test_platform.cpp
     tests/test_net.cpp
     tests/test_cluster.cpp
+    tests/test_ops_backups.cpp
 )
-target_link_libraries(vork_tests PRIVATE vork_net vork_cluster Threads::Threads)
+target_link_libraries(vork_tests PRIVATE vork_storage vork_net vork_cluster Threads::Threads)
 target_compile_definitions(vork_tests PRIVATE
     VORK_BIN_VORKD="$<TARGET_FILE:vorkd>"
     VORK_BIN_VORK_CLI="$<TARGET_FILE:vork-cli>"
@@ -247,6 +279,8 @@ add_test(NAME vork_platform COMMAND vork_tests platform)
 add_test(NAME vork_net      COMMAND vork_tests net)
 add_test(NAME vork_cluster  COMMAND vork_tests cluster)
 set_tests_properties(vork_cluster PROPERTIES TIMEOUT 120)
+add_test(NAME vork_ops_backups COMMAND vork_tests ops)
+set_tests_properties(vork_ops_backups PROPERTIES TIMEOUT 180)
 add_test(NAME vork_migrate
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vork_migrate.py

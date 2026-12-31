@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are applied to the latest `v3.x` release line. The current
-supported release is **Vork v3.1.0** (formerly `klib`).
+supported release is **Vork v3.2.0** (formerly `klib`).
 
 ## Reporting a vulnerability
 
@@ -35,9 +35,11 @@ We will acknowledge reports as soon as possible and coordinate disclosure.
 
 ### Encryption vs. obfuscation: `.x`, RAM and `.k`
 
-- RAM payloads, `.k` vault envelopes and sealed `.x` configuration files use
-  XOR obfuscation with an FNV-1a integrity checksum. **This is not
-  authenticated encryption (AEAD).** It provides obfuscation and accidental
+- RAM payloads, unkeyed `.k` vault envelopes and sealed `.x` configuration
+  files use XOR obfuscation with an FNV-1a integrity checksum. **This is not
+  authenticated encryption (AEAD).** Keyed vaults (`VORDB004`, enabled with a
+  master key or hot rekey) instead use HKDF-SHA256 and ChaCha20-Poly1305 with
+  the header authenticated as AAD. XOR obfuscation provides obfuscation and accidental
   corruption detection, not confidentiality or authentication against an
   active attacker with file or memory access.
 - `VORCFG01` (`.x`) files are sealed with a format-level XOR stream and FNV-1a

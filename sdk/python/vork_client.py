@@ -1,5 +1,5 @@
 """
-vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.1.0)
+vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.2.0)
 Zero external dependencies (Python 3.11+ standard library only).
 """
 
@@ -392,6 +392,35 @@ class VorkClient:
             return bool(self._request("DELETE", f"/v1/overlay/{v}").get("unmounted", False))
         except VorkNotFoundError:
             return False
+
+    # --- Verified backups, key rotation and latency metrics ---
+    def backup(self, path: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if path:
+            body["path"] = path
+        return self._request("POST", "/v1/admin/backup", body=body)
+
+    def backup_verify(self, path: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if path:
+            body["path"] = path
+        return self._request("POST", "/v1/admin/backup/verify", body=body)
+
+    def rekey(
+        self,
+        new_key: str,
+        old_key: str = "",
+        safety_backup: str = "",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"new_key": new_key}
+        if old_key:
+            body["old_key"] = old_key
+        if safety_backup:
+            body["safety_backup"] = safety_backup
+        return self._request("POST", "/v1/admin/rekey", body=body)
+
+    def metrics(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/metrics")
 
     def merge_overlay(self, view: str, target: str = "") -> OverlayMergeResult:
         v = urllib.parse.quote(view, safe="")

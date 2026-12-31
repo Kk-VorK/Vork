@@ -393,6 +393,27 @@ class PythonSdkTests(unittest.TestCase):
 
         self.assertTrue(client.drop_table(table))
 
+        # Verified backups, hot rekey and latency metrics.
+        backup_path = str(svc.tmp / f"{vault}_backup.k")
+        backup = client.backup(backup_path)
+        self.assertTrue(backup["ok"])
+        self.assertTrue(Path(backup["path"]).exists())
+        self.assertTrue(Path(backup["manifest_path"]).exists())
+        verified = client.backup_verify(backup_path)
+        self.assertTrue(verified["ok"])
+        self.assertTrue(verified["manifest_ok"])
+        metrics = client.metrics()
+        self.assertTrue(metrics["ok"])
+        self.assertIn("ipc", metrics)
+        self.assertIn("http", metrics)
+        self.assertIsInstance(metrics["ipc"], dict)
+        new_key = "ab" * 32
+        safety_path = str(svc.tmp / f"{vault}_safety.k")
+        rekey = client.rekey(new_key, safety_backup=safety_path)
+        self.assertTrue(rekey["ok"])
+        self.assertEqual(len(rekey["new_fingerprint"]), 64)
+        self.assertTrue(Path(safety_path).exists())
+
     def test_authentication_errors_and_token_resolution(self) -> None:
         svc = self.services
         with self.assertRaises(VorkAuthError):

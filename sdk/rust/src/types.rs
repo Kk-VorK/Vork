@@ -305,6 +305,27 @@ pub struct OverlayStatus {
     pub base: String,
 }
 
+/// One metric entry from GET /v1/metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LatencyMetric {
+    pub requests: u64,
+    pub errors: u64,
+    pub mean_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// Latency metrics snapshot from GET /v1/metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetricsSnapshot {
+    pub ok: bool,
+    pub format: String,
+    pub ipc: Vec<(String, LatencyMetric)>,
+    pub http: Vec<(String, LatencyMetric)>,
+}
+
 /// Result of POST /v1/overlay/{view}/merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayMergeResult {

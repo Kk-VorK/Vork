@@ -263,4 +263,23 @@ func TestClientIntegration(t *testing.T) {
 			t.Fatalf("ClusterSync: %v", err)
 		}
 	}
+
+	backupPath := fmt.Sprintf("%s/vork_sdk_go_%d_%s.k", os.TempDir(), pid, vault)
+	backup, err := client.Backup(backupPath)
+	if err != nil || !backup.OK || backup.Path == "" || backup.ManifestPath == "" {
+		t.Fatalf("Backup = %+v, %v", backup, err)
+	}
+	verify, err := client.BackupVerify(backupPath)
+	if err != nil || !verify.OK || !verify.ManifestOK {
+		t.Fatalf("BackupVerify = %+v, %v", verify, err)
+	}
+	metrics, err := client.Metrics()
+	if err != nil || !metrics.OK || metrics.IPC == nil || metrics.HTTP == nil {
+		t.Fatalf("Metrics = %+v, %v", metrics, err)
+	}
+	safetyPath := fmt.Sprintf("%s/vork_sdk_go_%d_%s_safety.k", os.TempDir(), pid, vault)
+	rekey, err := client.Rekey("efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef", "", safetyPath)
+	if err != nil || !rekey.OK || len(rekey.NewFingerprint) != 64 {
+		t.Fatalf("Rekey = %+v, %v", rekey, err)
+	}
 }

@@ -1,5 +1,5 @@
 // src/http.cpp
-// Version: v3.1.0 — REST/JSON Plasma Membrane + Web Observability Panel
+// Version: v3.2.0 — REST/JSON Plasma Membrane + Web Observability Panel
 // Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
@@ -31,6 +31,7 @@
 #include <variant>
 #include <vector>
 
+#include "vork/core/metrics.hpp"
 #include "vork/core/platform.hpp"
 #include "vork/fs/acl.hpp"
 #include "vork/fs/config.hpp"
@@ -140,6 +141,154 @@ std::string json_escape(std::string_view s) {
         }
     }
     return out;
+}
+
+std::vector<std::string> split_path(std::string_view path);
+
+std::string httpMetricRoute(std::string_view path) {
+    const auto parts = split_path(path);
+    if (parts.size() >= 2 && parts[0] == "v1") {
+        if (parts[1] == "kv") return "/v1/kv/*";
+        if (parts[1] == "cluster") return "/v1/cluster/*";
+        if (parts[1] == "overlay") return "/v1/overlay/*";
+        if (parts[1] == "admin") return "/v1/admin/*";
+        return "/v1/" + parts[1];
+    }
+    if (parts.empty()) return "/";
+    return "/" + parts[0];
+}
+
+void recordHttpMetric(std::string_view route, int status,
+                      std::chrono::steady_clock::time_point started) {
+    const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - started).count();
+    const std::uint64_t us = elapsed_ns <= 0
+                                 ? 1
+                                 : static_cast<std::uint64_t>((elapsed_ns + 999) / 1000);
+    vork::core::MetricsRegistry::global().observe(
+        httpMetricRoute(route), us, status >= 200 && status < 400);
+}
+
+std::string jsonEscapeMetric(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
+std::string prometheusLabelEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\' || c == '"') out.push_back('\\');
+        if (c == '\n') { out += "\\n"; continue; }
+        out.push_back(c);
+    }
+    return out;
+}
+
+template <typename MetricLike>
+std::string metricObjectJson(const MetricLike& m) {
+    std::ostringstream oss;
+    oss << "{\"requests\":" << m.requests
+        << ",\"errors\":" << m.errors
+        << ",\"mean_us\":" << m.mean_us
+        << ",\"p50_us\":" << m.p50_us
+        << ",\"p95_us\":" << m.p95_us
+        << ",\"p99_us\":" << m.p99_us
+        << ",\"max_us\":" << m.max_us << "}";
+    return oss.str();
+}
+
+std::string buildMetricsJson(const std::vector<vork::ipc::RemoteMetric>& ipc,
+                             const std::map<std::string, vork::core::MetricSnapshot>& http) {
+    std::ostringstream oss;
+    oss << "{\"ok\":true,\"format\":\"vork.metrics/v1\",\"ipc\":{";
+    bool first = true;
+    for (const auto& m : ipc) {
+        if (!first) oss << ",";
+        first = false;
+        oss << "\"" << jsonEscapeMetric(m.name) << "\":" << metricObjectJson(m);
+    }
+    oss << "},\"http\":{";
+    first = true;
+    for (const auto& [name, m] : http) {
+        if (!first) oss << ",";
+        first = false;
+        oss << "\"" << jsonEscapeMetric(name) << "\":" << metricObjectJson(m);
+    }
+    oss << "}}";
+    return oss.str();
+}
+
+std::string buildMetricsPrometheus(
+    const std::vector<vork::ipc::RemoteMetric>& ipc,
+    const std::map<std::string, vork::core::MetricSnapshot>& http) {
+    std::ostringstream oss;
+    oss << "# HELP vork_ipc_requests_total Total IPC requests processed by vorkd\n"
+        << "# TYPE vork_ipc_requests_total counter\n";
+    for (const auto& m : ipc) {
+        oss << "vork_ipc_requests_total{operation=\"" << prometheusLabelEscape(m.name)
+            << "\"} " << m.requests << "\n";
+    }
+    oss << "# HELP vork_ipc_errors_total Total IPC requests returning a non-OK status\n"
+        << "# TYPE vork_ipc_errors_total counter\n";
+    for (const auto& m : ipc) {
+        oss << "vork_ipc_errors_total{operation=\"" << prometheusLabelEscape(m.name)
+            << "\"} " << m.errors << "\n";
+    }
+    oss << "# HELP vork_ipc_request_duration_microseconds IPC request latency in microseconds\n"
+        << "# TYPE vork_ipc_request_duration_microseconds gauge\n";
+    for (const auto& m : ipc) {
+        const std::string op = prometheusLabelEscape(m.name);
+        oss << "vork_ipc_request_duration_microseconds{operation=\"" << op
+            << "\",quantile=\"mean\"} " << m.mean_us << "\n"
+            << "vork_ipc_request_duration_microseconds{operation=\"" << op
+            << "\",quantile=\"0.5\"} " << m.p50_us << "\n"
+            << "vork_ipc_request_duration_microseconds{operation=\"" << op
+            << "\",quantile=\"0.95\"} " << m.p95_us << "\n"
+            << "vork_ipc_request_duration_microseconds{operation=\"" << op
+            << "\",quantile=\"0.99\"} " << m.p99_us << "\n"
+            << "vork_ipc_request_duration_microseconds{operation=\"" << op
+            << "\",quantile=\"max\"} " << m.max_us << "\n";
+    }
+    oss << "# HELP vork_http_requests_total Total HTTP requests handled by vork-http\n"
+        << "# TYPE vork_http_requests_total counter\n";
+    for (const auto& [name, m] : http) {
+        oss << "vork_http_requests_total{route=\"" << prometheusLabelEscape(name)
+            << "\"} " << m.requests << "\n";
+    }
+    oss << "# HELP vork_http_errors_total Total HTTP requests returning 4xx/5xx\n"
+        << "# TYPE vork_http_errors_total counter\n";
+    for (const auto& [name, m] : http) {
+        oss << "vork_http_errors_total{route=\"" << prometheusLabelEscape(name)
+            << "\"} " << m.errors << "\n";
+    }
+    oss << "# HELP vork_http_request_duration_microseconds HTTP request latency in microseconds\n"
+        << "# TYPE vork_http_request_duration_microseconds gauge\n";
+    for (const auto& [name, m] : http) {
+        const std::string route = prometheusLabelEscape(name);
+        oss << "vork_http_request_duration_microseconds{route=\"" << route
+            << "\",quantile=\"mean\"} " << m.mean_us << "\n"
+            << "vork_http_request_duration_microseconds{route=\"" << route
+            << "\",quantile=\"0.5\"} " << m.p50_us << "\n"
+            << "vork_http_request_duration_microseconds{route=\"" << route
+            << "\",quantile=\"0.95\"} " << m.p95_us << "\n"
+            << "vork_http_request_duration_microseconds{route=\"" << route
+            << "\",quantile=\"0.99\"} " << m.p99_us << "\n"
+            << "vork_http_request_duration_microseconds{route=\"" << route
+            << "\",quantile=\"max\"} " << m.max_us << "\n";
+    }
+    return oss.str();
 }
 
 // ============================================================================
@@ -1135,7 +1284,9 @@ private:
             return;
         }
 
+        const auto metric_start = std::chrono::steady_clock::now();
         HttpResponse res = route_request(req);
+        recordHttpMetric(req.path, res.status, metric_start);
         if (req.method == "HEAD") res.body.clear();
         send_response(client_fd, res);
         platform::close_socket(client_fd);
@@ -1321,7 +1472,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"vork-http\",\"version\":\"3.1.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"vork-http\",\"version\":\"3.2.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats
@@ -1339,6 +1490,105 @@ private:
                 << "\"active_vaults\":" << tel.active_vaults << ","
                 << "\"total_records\":" << client.totalRecords() << "}";
             return {200, "OK", "application/json", oss.str()};
+        }
+
+        // GET /v1/metrics -> JSON or Prometheus format latency metrics
+        if (method == "GET" && parts.size() == 2 && parts[0] == "v1" && parts[1] == "metrics") {
+            vork::ipc::RemoteMetrics ipc;
+            if (!client.metrics(ipc)) {
+                return {502, "Bad Gateway", "application/json",
+                        R"({"ok":false,"error":"metrics_failed"})"};
+            }
+            const auto http = vork::core::MetricsRegistry::global().snapshotAll();
+            const auto format = req.query.contains("format") ? req.query.at("format") : "json";
+            if (format == "prometheus" || format == "prom") {
+                return {200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                        buildMetricsPrometheus(ipc.ipc, http)};
+            }
+            return {200, "OK", "application/json", buildMetricsJson(ipc.ipc, http)};
+        }
+
+        // POST /v1/admin/backup -> atomic .k backup + manifest
+        if (method == "POST" && parts.size() == 3 && parts[0] == "v1" &&
+            parts[1] == "admin" && parts[2] == "backup") {
+            std::string output_path;
+            if (auto raw = extract_json_value_raw(req.body, "path")) {
+                if (*raw != "null") output_path = trim(*raw);
+            } else if (auto raw = extract_json_value_raw(req.body, "output")) {
+                if (*raw != "null") output_path = trim(*raw);
+            }
+            std::string json;
+            if (!client.backup(json, output_path)) {
+                return {502, "Bad Gateway", "application/json",
+                        "{\"ok\":false,\"error\":\"" +
+                            json_escape(client.lastError().empty() ? "backup_failed"
+                                                                   : client.lastError()) +
+                            "\"}"};
+            }
+            const bool ok = json.rfind("{\"ok\":true", 0) == 0;
+            return {ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json", json};
+        }
+
+        // POST /v1/admin/backup/verify -> online/offline verification
+        if (method == "POST" && parts.size() == 4 && parts[0] == "v1" &&
+            parts[1] == "admin" && parts[2] == "backup" && parts[3] == "verify") {
+            std::string path;
+            if (auto raw = extract_json_value_raw(req.body, "path")) {
+                if (*raw != "null") path = trim(*raw);
+            } else if (auto raw = extract_json_value_raw(req.body, "file")) {
+                if (*raw != "null") path = trim(*raw);
+            }
+            std::string json;
+            if (!client.backupVerify(json, path)) {
+                return {502, "Bad Gateway", "application/json",
+                        "{\"ok\":false,\"error\":\"" +
+                            json_escape(client.lastError().empty() ? "backup_verify_failed"
+                                                                   : client.lastError()) +
+                            "\"}"};
+            }
+            const bool ok = json.rfind("{\"ok\":true", 0) == 0;
+            return {ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json", json};
+        }
+
+        // POST /v1/admin/rekey -> hot master-key rotation
+        if (method == "POST" && parts.size() == 3 && parts[0] == "v1" &&
+            parts[1] == "admin" && parts[2] == "rekey") {
+            std::string new_key;
+            if (auto raw = extract_json_value_raw(req.body, "new_key")) {
+                if (*raw != "null") new_key = trim(*raw);
+            }
+            if (new_key.empty()) {
+                if (auto raw = extract_json_value_raw(req.body, "new_master_key")) {
+                    if (*raw != "null") new_key = trim(*raw);
+                }
+            }
+            if (new_key.empty()) {
+                if (auto raw = extract_json_value_raw(req.body, "key")) {
+                    if (*raw != "null") new_key = trim(*raw);
+                }
+            }
+            if (new_key.empty()) {
+                return {400, "Bad Request", "application/json",
+                        R"({"ok":false,"error":"missing_new_key"})"};
+            }
+            std::string old_key;
+            if (auto raw = extract_json_value_raw(req.body, "old_key")) {
+                if (*raw != "null") old_key = trim(*raw);
+            }
+            std::string safety_backup;
+            if (auto raw = extract_json_value_raw(req.body, "safety_backup")) {
+                if (*raw != "null" && *raw != "false") safety_backup = trim(*raw);
+            }
+            std::string json;
+            if (!client.rekey(json, new_key, old_key, safety_backup)) {
+                return {502, "Bad Gateway", "application/json",
+                        "{\"ok\":false,\"error\":\"" +
+                            json_escape(client.lastError().empty() ? "rekey_failed"
+                                                                   : client.lastError()) +
+                            "\"}"};
+            }
+            const bool ok = json.rfind("{\"ok\":true", 0) == 0;
+            return {ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json", json};
         }
 
         // GET /v1/cluster/status -> authenticated cluster membership view

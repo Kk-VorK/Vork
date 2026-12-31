@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::error::VorkError;
 use crate::json::Value;
 use crate::types::{
-    CellValue, ClusterPeer, ClusterStatus, HardwareSnapshot, MemoryTelemetry, OverlayMergeResult,
-    OverlayStatus, PutResult, QueryRecord,
+    CellValue, ClusterPeer, ClusterStatus, HardwareSnapshot, LatencyMetric, MemoryTelemetry,
+    MetricsSnapshot, OverlayMergeResult, OverlayStatus, PutResult, QueryRecord,
 };
 use crate::{DEFAULT_BASE_URL, DEFAULT_TOKEN_FILE, VERSION};
 
@@ -678,6 +678,74 @@ impl VorkClient {
             Err(VorkError::NotFound(_)) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    // --- Verified backups, key rotation and latency metrics ---
+
+    pub fn backup(&self, path: &str) -> Result<Value, VorkError> {
+        let body = if path.is_empty() {
+            Value::object_from(vec![])
+        } else {
+            Value::object_from(vec![("path", Value::String(path.to_string()))])
+        };
+        self.request("POST", "/v1/admin/backup", &[], Some(&body))
+    }
+
+    pub fn backup_verify(&self, path: &str) -> Result<Value, VorkError> {
+        let body = if path.is_empty() {
+            Value::object_from(vec![])
+        } else {
+            Value::object_from(vec![("path", Value::String(path.to_string()))])
+        };
+        self.request("POST", "/v1/admin/backup/verify", &[], Some(&body))
+    }
+
+    pub fn rekey(
+        &self,
+        new_key: &str,
+        old_key: &str,
+        safety_backup: &str,
+    ) -> Result<Value, VorkError> {
+        let mut fields: Vec<(&str, Value)> =
+            vec![("new_key", Value::String(new_key.to_string()))];
+        if !old_key.is_empty() {
+            fields.push(("old_key", Value::String(old_key.to_string())));
+        }
+        if !safety_backup.is_empty() {
+            fields.push(("safety_backup", Value::String(safety_backup.to_string())));
+        }
+        let body = Value::object_from(fields);
+        self.request("POST", "/v1/admin/rekey", &[], Some(&body))
+    }
+
+    pub fn metrics(&self) -> Result<MetricsSnapshot, VorkError> {
+        let res = self.request("GET", "/v1/metrics", &[], None)?;
+        let parse_section = |key: &str| -> Vec<(String, LatencyMetric)> {
+            let mut out = Vec::new();
+            if let Some(Value::Object(map)) = res.get(key) {
+                for (name, value) in map {
+                    out.push((
+                        name.clone(),
+                        LatencyMetric {
+                            requests: field_u64(value, "requests"),
+                            errors: field_u64(value, "errors"),
+                            mean_us: field_u64(value, "mean_us"),
+                            p50_us: field_u64(value, "p50_us"),
+                            p95_us: field_u64(value, "p95_us"),
+                            p99_us: field_u64(value, "p99_us"),
+                            max_us: field_u64(value, "max_us"),
+                        },
+                    ));
+                }
+            }
+            out
+        };
+        Ok(MetricsSnapshot {
+            ok: field_bool(&res, "ok"),
+            format: field_str(&res, "format").unwrap_or_default(),
+            ipc: parse_section("ipc"),
+            http: parse_section("http"),
+        })
     }
 
     pub fn merge_overlay(

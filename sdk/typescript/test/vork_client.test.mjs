@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 
 import {
   VorkAuthError,
@@ -141,4 +143,19 @@ test("client and store roundtrip through vork-http", { skip }, async () => {
   if (TEST_CLUSTER) {
     assert.equal(typeof (await client.cluster_sync()), "number");
   }
+
+  const backupPath = path.join(os.tmpdir(), `vork_sdk_ts_${process.pid}_${TEST_VAULT}.k`);
+  const backup = await client.backup(backupPath);
+  assert.equal(backup.ok, true);
+  const verify = await client.backup_verify(backupPath);
+  assert.equal(verify.ok, true);
+  assert.equal(verify.manifest_ok, true);
+  const metrics = await client.metrics();
+  assert.equal(metrics.ok, true);
+  assert.equal(typeof metrics.ipc, "object");
+  assert.equal(typeof metrics.http, "object");
+  const safetyPath = path.join(os.tmpdir(), `vork_sdk_ts_${process.pid}_${TEST_VAULT}_safety.k`);
+  const rekey = await client.rekey("cd".repeat(32), "", safetyPath);
+  assert.equal(rekey.ok, true);
+  assert.equal(rekey.new_fingerprint.length, 64);
 });

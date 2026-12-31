@@ -1,6 +1,6 @@
 # vork — Eukaryotic Cellular Architecture, VorDB Engine and `vorkd` Daemon
 
-**Version:** `v3.1.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
+**Version:** `v3.2.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
 
 `Vork` (formerly `klib`) is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries and the core native module compile with zero external C++ dependencies; building requires **Python 3** and **pybind11**, while **Eigen3** is optional and only needed for the math analyzer and visualizer support when `VORK_ENABLE_MATH=ON` (see section 4).
 
@@ -10,16 +10,16 @@
 
 The architecture organizes the system into three concentric layers inspired by a **eukaryotic cell** and by the geometry of an inner bipyramid with an enclosing cube:
 
-| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.1.0`) |
+| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.2.0`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present), composable overlay views (`OverlayDB`), cold read-only inspector and sealed `VORCFG01` (`.x`) configuration. | **100% CLOSED** |
-| **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `vorkd`, `VorClient`, `vork-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/vorkd/vortex.sock`, `0660` permissions), `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` binary routing protocol (`KIPC0001` translated at ingress via a 512-byte constexpr lookup table), $O(1)$ `8×8` dispatch matrix, namespace shared by the socket group + optional granular per-UID bitmask ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect` and `overlay` commands. | **100% CLOSED** |
+| **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/`, `storage/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present; `VORDB004` master-key envelope), composable overlay views (`OverlayDB`), cold read-only inspector, sealed `VORCFG01` (`.x`) configuration, verified backups, hot key rotation and per-operation latency metrics. | **100% CLOSED** |
+| **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `vorkd`, `VorClient`, `vork-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/vorkd/vortex.sock`, `0660` permissions), `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` binary routing protocol (`KIPC0001` translated at ingress via a 512-byte constexpr lookup table), $O(1)$ `8×8` dispatch matrix, namespace shared by the socket group + optional granular per-UID bitmask ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect`, `overlay`, `backup`, `vault rekey`, `stats --latency` and `visualize` commands. | **100% CLOSED** |
 | **Layer 1.5** | **Gap Junction Network**<br>*(Inter-Node Boundary)* | `net/`, `cluster/`, `vorkd` cluster service | Mutually authenticated encrypted TCP transport (`X25519` + pre-shared cluster key, HKDF-SHA256 directional keys, `ChaCha20-Poly1305` frames with authenticated headers and replay protection), encrypted membership/gossip, deterministic HLC/LWW replication, anti-entropy digest sync with tombstone retention, optional majority/quorum writes and cluster diagnostics (`CLUSTER_STATUS`, CLI and HTTP). | **100% CLOSED** |
-| **Layer 3** | **Plasma Membrane**<br>*(External Boundary)* | `vork-redis` (`src/redis.cpp`), `vork-http` (`src/http.cpp`), `sdk/python/` (`vork_sdk`), `sdk/typescript/`, `sdk/go/`, `sdk/rust/` | RESP2 gateway with optional AUTH and strict limits, typed REST/JSON API (`R3`, `Moment`, `bytes`) with a protected web panel and CSP headers, and zero-dependency Python, TypeScript/JavaScript, Go and Rust SDKs over `vork-http` (including cluster and overlay administration). | **100% CLOSED** |
+| **Layer 3** | **Plasma Membrane**<br>*(External Boundary)* | `vork-redis` (`src/redis.cpp`), `vork-http` (`src/http.cpp`), `sdk/python/` (`vork_sdk`), `sdk/typescript/`, `sdk/go/`, `sdk/rust/` | RESP2 gateway with optional AUTH and strict limits, typed REST/JSON API (`R3`, `Moment`, `bytes`) with a protected web panel and CSP headers, Prometheus/JSON latency metrics, and zero-dependency Python, TypeScript/JavaScript, Go and Rust SDKs over `vork-http` (including cluster, overlay, backup, rekey and metrics administration). | **100% CLOSED** |
 
 ---
 
-## 2. Consolidated Evolution (`v1.0.0` → `v3.1.0`)
+## 2. Consolidated Evolution (`v1.0.0` → `v3.2.0`)
 
 * **`v1.0.0` – `v2.1.0` (Layers 1 and 2 Completed):** Multi-table `VorDB` engine with `std::shared_mutex`, binary `VORWAL01` journal with `fdatasync()`, atomic `VORDB002` format (`.k`), `vorkd` daemon with `0660` socket and optional granular ACL (`--acl-file`), and `vork-cli` suite.
 * **`v2.2.0` (Layer 3 Opens — RESP Bridge):** `vork-redis` binary (`src/redis.cpp`) in pure C++23 with RESP2 protocol support for standard Redis ecosystem clients.
@@ -34,6 +34,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v2.10.0` (Vork Rebrand, Optional Math and MIT License):** The project identity, C++ namespace, headers, binaries (`vorkd`, `vork-cli`, `vork-http`, `vork-redis`), Python module (`vork`), SDK (`vork_sdk`), deployment assets and documentation are rebranded from `klib` to **Vork** under the MIT License ("Vork Contributors"). Eigen3 is now optional behind `-DVORK_ENABLE_MATH=ON` (default `OFF`), so the core binaries, Python module and 13 default CTest suites build with zero external C++ dependencies. Legacy compatibility is preserved: `k-*` BusyBox aliases and the `k-cli` symlink point to `vork-cli`, the deprecated `klib_sdk` Python shim re-exports `vork_sdk`, `KLIB_*` environment variables and the `klib_session` cookie / `x-klib-vault` header remain accepted as fallbacks, and the `PONG_KLIBD_V2` wire greeting, `klib.snapshot/v1` snapshot format and all on-disk layouts are unchanged.
 * **`v3.0.0` (Encrypted Clustering and Anti-Entropy Resilience):** Added the dependency-free `vork::net` encrypted node transport (`X25519` + pre-shared key handshake, HKDF-SHA256 directional session keys, ChaCha20-Poly1305 frames with authenticated headers and sequence replay protection) and the `vork::cluster` layer (SWIM-style membership, LWW HLC replication, tombstone-retaining anti-entropy digest synchronization on reconnect/periodically/on demand, optional majority/quorum writes with ACK timeouts, and diagnostics metrics). `CLUSTER_STATUS`, `vork-cli cluster status|sync`, `GET /v1/cluster/status` and authenticated `POST /v1/cluster/sync` expose the cluster state; CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
 * **`v3.1.0` (Zero-Dependency Multi-Language SDKs):** Added TypeScript/JavaScript (Node 18+ ESM with `.d.ts` declarations and no build step), Go (standard library only) and Rust (`std` only, built-in JSON and plain HTTP/1.1) SDKs over `vork-http`, each providing `VorkClient` and `VorkStore` parity with Python: typed KV/Moment/R3/bytes operations, prefix/range/last queries, purge/delete, row queries and TTL cache with in-RAM fallback. Python, TypeScript/JS, Go and Rust SDKs expose `cluster_status`/`cluster_sync` plus overlay status/mount/unmount/merge over the v3.0 HTTP surface. CTest now runs 16 suites (adding `vork_sdks`, which starts `vorkd` + `vork-http` and runs all available SDK test suites).
+* **`v3.2.0` (Verified Backups, Key Rotation and Latency Metrics):** Added `include/vork/storage/` and `vork_storage` with atomic verified `.k` backups (`VAULT_BACKUP` / `vork-cli backup create` / authenticated `POST /v1/admin/backup`) and adjacent `VORKBKP1` SHA-256 manifests, online/offline verification (`VAULT_BACKUP_VERIFY` / `vork-cli backup verify` / `POST /v1/admin/backup/verify`) detecting corruption, truncation and wrong-key decrypt failures without touching active vaults, the `VORDB004` ChaCha20-Poly1305 master-key envelope with HKDF-SHA256, hot atomic rekey (`VAULT_REKEY` / `vork-cli vault rekey` / `POST /v1/admin/rekey`) with optional safety backup and WAL compaction, and lock-free latency reservoirs (`include/vork/core/metrics.hpp`) reporting per-IPC-operation and per-HTTP-route requests, errors, mean, p50, p95, p99 and max in microseconds via `vork-cli stats --latency`, `GET /v1/metrics` JSON and `?format=prometheus`. Added `include/vork/core/visualize.hpp` and the `k-visualize` / `vork-cli visualize` remote node viewer (Raylib GUI with math+raylib; clear ASCII fallback otherwise). SDKs gained `backup`, `backup_verify`, `rekey` and `metrics`; CTest now runs 17 suites (adding `vork_ops_backups`).
 
 ---
 
@@ -42,15 +43,16 @@ The architecture organizes the system into three concentric layers inspired by a
 ```text
 vork/
 ├── CMakeLists.txt                  # Unified C++23 build (vorkd, vork-cli, vork-redis, vork-http, vork.so, vork_tests)
-├── README.md                       # Main documentation v3.1.0
+├── README.md                       # Main documentation v3.2.0
 ├── ROADMAP.md                      # Roadmap and consolidated milestones
 ├── LICENSE                         # MIT License (Vork Contributors)
 ├── CONTRIBUTING.md                 # Development, compatibility and PR guidelines
 ├── SECURITY.md                     # Security policy and threat model
 ├── include/vork/
-│   ├── core/                       # vor.hpp, memguard.hpp, platform.hpp, time.hpp, traits.hpp, viewers
+│   ├── core/                       # vor.hpp, memguard.hpp, platform.hpp, time.hpp, traits.hpp, metrics.hpp, visualize.hpp, viewers
 │   ├── db/                         # vordb.hpp, overlay.hpp, wal.hpp, index.hpp
-│   ├── fs/                         # vault.hpp (VORDB002/VORDB003), config.hpp (VORCFG01), inspector.hpp
+│   ├── fs/                         # vault.hpp (VORDB002/VORDB003/VORDB004), config.hpp (VORCFG01), inspector.hpp
+│   ├── storage/                    # master_key.hpp (VORDB004 envelope), backup.hpp (backups/manifests/verify)
 │   ├── net/                        # secure_channel.hpp (X25519/ChaCha20-Poly1305), node_transport.hpp
 │   ├── cluster/                    # types.hpp, membership.hpp, replicator.hpp (anti-entropy/quorum)
 │   ├── ipc/                        # protocol.hpp (KIPC0002/Routing), client.hpp (VorClient)
@@ -154,7 +156,7 @@ The deployment assets add zero bytes to the C++ binaries. The multi-stage image 
 
 ```bash
 # Build the multi-binary OCI image (non-root UID/GID 10001)
-docker build -f deploy/docker/Dockerfile -t vork:3.1.0 .
+docker build -f deploy/docker/Dockerfile -t vork:3.2.0 .
 
 # Or run the full stack: vorkd + vork-http + vork-redis on an internal network
 VORK_HTTP_TOKEN="$(openssl rand -hex 32)" \
@@ -194,7 +196,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
   * Without `--acl-file`, any client with access to the socket can operate on any vault.
 * ACL and token files may be plain text or sealed `VORCFG01` (`.x`) artifacts. Detection is by the `VORCFG01` magic; `vork-cli config compile` seals a file (`0600`) and `vork-cli config show` validates and displays it. Corrupted or malformed sealed files fail closed on startup (`vorkd`, `vork-http`, `vork-redis`) instead of falling back to plain text.
 * On disk, vaults are stored as `<vault>.k` (`VORDB002`, or `VORDB003` when overlay tombstones/table modes are present) and `<vault>.w` (`VORWAL01`) **without UID prefixes**; `vorkd` ignores the UID when constructing the internal file name. Overlay `base` files are loaded read-only, never modified or saved, and never get a base `.w` created; only explicit controlled promotion (`MERGE_OVERLAY` targeting `base`) atomically replaces the base snapshot.
-* "Encryption" of RAM and `.k` files is XOR obfuscation with a session key plus FNV-1a integrity: it is not authenticated cryptographic encryption. The `KIPC0002` IPC protocol packs the 9-bit `RouteCode` (`[Domain|Verb|Mode]`, upper 7 bits reserved for protocol flags) in a 16-byte header and still accepts legacy `KIPC0001` frames through the constexpr 512-byte translation table (responses mirror the client version). It validates a maximum 32 MiB payload, 15 s timeouts and up to 128 concurrent clients.
+* RAM payloads and unkeyed `.k` files use XOR obfuscation with a session key plus FNV-1a integrity (obfuscation, not authenticated encryption). With a master key configured (`vorkd --master-key-file`, `VORK_MASTER_KEY`, `VORK_MASTER_KEY_FILE` or rekey), `.k` files are written as `VORDB004` envelopes: a random salt derives a key with HKDF-SHA256 and the inner `.k` payload is sealed with ChaCha20-Poly1305 over the authenticated header (wrong keys and tampering are rejected). The `KIPC0002` IPC protocol packs the 9-bit `RouteCode` (`[Domain|Verb|Mode]`, upper 7 bits reserved for protocol flags) in a 16-byte header and still accepts legacy `KIPC0001` frames through the constexpr 512-byte translation table (responses mirror the client version). It validates a maximum 32 MiB payload, 15 s timeouts and up to 128 concurrent clients.
 
 ### Encrypted Inter-Node Transport and Clustering (v3.0.0)
 
@@ -222,7 +224,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
 
 ### A. REST/JSON API (`vork-http` on `127.0.0.1:8085`)
 
-`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.1.0`).
+`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.2.0`).
 
 ```bash
 export VORK_HTTP_TOKEN=$(grep '^VORK_HTTP_TOKEN=' /etc/vorkd/http.token | cut -d= -f2)
@@ -250,6 +252,31 @@ curl -s -X PUT -H "Authorization: Bearer $VORK_HTTP_TOKEN" \
 With a sealed per-token ACL (`vork-http --acl-file /etc/vorkd/acl.x` or `VORK_ACL_FILE=/etc/vorkd/acl.x`), create `acl.conf` lines such as `$ADMIN_TOKEN:prod:rw` and `$READONLY_TOKEN:staging:ro`, compile them with `vork-cli config compile acl.conf --kind acl -o /etc/vorkd/acl.x`, and pass `?vault=prod` (or `?vault=staging`) on requests. ACL mode starts without `VORK_HTTP_TOKEN`; send `SIGHUP` or replace `acl.x` to reload rules live. A read-only token can run `GET`/`HEAD` but receives `403 read_only` on writes, and a vault denied by the token's pattern receives `403 forbidden_vault`.
 
 Overlay administration is available under `/v1/overlay/{view}` (`POST` with `{"upper":"...","base":"..."}` to mount, `GET` for status, `DELETE` to unmount) and `POST /v1/overlay/{view}/merge` (optional `{"target":"..."}`; empty target promotes into the upper vault and detaches, `base` performs controlled promotion, or a new name writes a standalone snapshot).
+
+Verified backup, key rotation and metrics settings are exposed to authenticated administrators:
+
+```bash
+# Create a consistent backup + VORKBKP1 manifest without stopping vorkd
+curl -s -X POST -H "Authorization: Bearer $VORK_HTTP_TOKEN" \
+  -d '{"path":"/var/backups/vork/prod-2026.k"}' \
+  http://127.0.0.1:8085/v1/admin/backup
+
+# Verify a backup (online or via vork-cli backup verify <file.k>)
+curl -s -X POST -H "Authorization: Bearer $VORK_HTTP_TOKEN" \
+  -d '{"path":"/var/backups/vork/prod-2026.k"}' \
+  http://127.0.0.1:8085/v1/admin/backup/verify
+
+# Hot rotate the master key with an optional safety backup
+curl -s -X POST -H "Authorization: Bearer $VORK_HTTP_TOKEN" \
+  -d '{"new_key":"<64-hex or secret>","old_key":"<optional old key>","safety_backup":true}' \
+  http://127.0.0.1:8085/v1/admin/rekey
+
+# Per-operation and per-route latency metrics (JSON or Prometheus)
+curl -s -H "Authorization: Bearer $VORK_HTTP_TOKEN" http://127.0.0.1:8085/v1/metrics
+curl -s -H "Authorization: Bearer $VORK_HTTP_TOKEN" \
+  "http://127.0.0.1:8085/v1/metrics?format=prometheus"
+```
+
 
 ```bash
 # Mount an overlay view, write through it, inspect it, then merge it
@@ -298,7 +325,7 @@ The source tree also ships self-contained SDKs over the same `vork-http` REST/JS
 * **Go (`sdk/go/`)** — Go module `git.casa.kk/Cpp/klib/sdk/go` using only the standard library (`net/http`, `encoding/json`), with `NewClient`, `NewStore` and functional options (`WithToken`, `WithVault`, `WithPrefix`, `WithRange`, `WithLast`). Exported methods use PascalCase (`Put`, `Get`, `ClusterStatus`, `ClusterSync`, `MountOverlay`, `MergeOverlay`, ...).
 * **Rust (`sdk/rust/`)** — Cargo crate `vork-sdk` using only `std` (custom HTTP/1.1 client over `std::net::TcpStream` and built-in JSON parser/serializer; plain `http://`, TLS out of scope). Exposes `VorkClient`, `VorkStore`, `CellValue` and `Value` with snake_case methods.
 
-All three mirror the Python SDK surface: typed values (`i64`, `f64`, `bool`, `string`, `R3`, `Moment`, `bytes`), tables, prefix/range/last scans, purge, delete, save, row queries, TTL cache with in-RAM fallback, plus v3.0/v3.1 cluster diagnostics (`cluster_status`, `cluster_sync`) and overlay administration (`overlay_status`, `mount_overlay`, `unmount_overlay`, `merge_overlay`). See each SDK's `README.md` for examples and `tests/test_sdks.py` for integration coverage; the `vork_sdks` CTest runs Node, Go and Rust tests when those toolchains are on `PATH` (set `VORK_SDK_REQUIRE_ALL=1` in CI to fail when a toolchain is missing).
+All three mirror the Python SDK surface: typed values (`i64`, `f64`, `bool`, `string`, `R3`, `Moment`, `bytes`), tables, prefix/range/last scans, purge, delete, save, row queries, TTL cache with in-RAM fallback, plus cluster diagnostics (`cluster_status`, `cluster_sync`), overlay administration (`overlay_status`, `mount_overlay`, `unmount_overlay`, `merge_overlay`), verified backups and rekey (`backup`, `backup_verify`, `rekey`) and latency metrics (`metrics`). See each SDK's `README.md` for examples and `tests/test_sdks.py` for integration coverage; the `vork_sdks` CTest runs Node, Go and Rust tests when those toolchains are on `PATH` (set `VORK_SDK_REQUIRE_ALL=1` in CI to fail when a toolchain is missing).
 
 #### Portable snapshots and Redis migration (`vork_migrate`)
 
@@ -322,7 +349,7 @@ As installed package `vork_sdk`, the same helpers are available as `from vork_sd
 
 ### D. CLI Tool (`vork-cli` / `k-*` aliases)
 
-`vork-cli` is the primary CLI binary. BusyBox-style aliases (`k-ping`, `k-stats`, `k-put`, `k-get`, `k-del`, `k-scan`, `k-last`, `k-tables`, `k-keys`, `k-save`, `k-config`, `k-inspect`, `k-overlay`) and the legacy `k-cli` symlink all invoke it.
+`vork-cli` is the primary CLI binary. BusyBox-style aliases (`k-ping`, `k-stats`, `k-put`, `k-get`, `k-del`, `k-scan`, `k-last`, `k-tables`, `k-keys`, `k-save`, `k-config`, `k-inspect`, `k-overlay`, `k-backup`, `k-vault`, `k-visualize`) and the legacy `k-cli` symlink all invoke it.
 
 ```bash
 k-ping
@@ -346,6 +373,19 @@ vork-cli overlay unmount prod_view
 # Cluster diagnostics and manual anti-entropy trigger
 vork-cli cluster status
 vork-cli cluster sync
+
+# Verified backups, offline verification, hot key rotation and latency stats
+k-backup create --vault prod --out /var/backups/prod.k
+k-backup verify /var/backups/prod.k --master-key-file /etc/vorkd/master.key
+vork-cli backup verify --online --vault prod
+k-vault rekey --vault prod --new-key-file /etc/vorkd/new.key --safety-backup
+k-stats --latency
+k-stats --latency --json
+
+# Remote viewer (Raylib GUI when built with VORK_ENABLE_MATH + raylib, ASCII fallback otherwise)
+k-visualize --url http://127.0.0.1:8085 --token "$VORK_HTTP_TOKEN"
+k-visualize --nodes http://node1:8085,http://node2:8085 --once
+k-visualize --sock /run/vorkd/vortex.sock --once
 ```
 
 `vorkd` can also mount overlays at startup with `--overlay <view>:<upper>:<base>` (or shorthand `--overlay <upper>:<base>`). Overlay key/table tombstones and table modes are stored in `VORDB003` upper snapshots and replayed from `VORWAL01` (`TOMBSTONE_KEY` `0x05`, `TOMBSTONE_TABLE` `0x06`, `CREATE_TABLE` `0x07`, `CLEAR_OVERLAY` `0x08`); merged snapshots are clean `VORDB002` vaults.
@@ -363,7 +403,8 @@ See `ROADMAP.md` for details.
 * **Completed — `v2.10.0`:** Vork rebrand, MIT License (`Vork Contributors`), contributor/security policies, `klib_sdk` compatibility shim, `k-cli` compatibility symlink, cross-platform GitHub Actions CI and unified `v2.10.0` release metadata.
 * **Completed — `v3.0.0`:** encrypted inter-node transport (`vork/net`: X25519 + PSK, HKDF-SHA256, ChaCha20-Poly1305 frames), encrypted membership/gossip and LWW replication (`vork/cluster`), anti-entropy digest convergence with tombstone retention, optional majority/quorum writes with ACK timeouts, extended cluster diagnostics and `vork-cli cluster sync` / `POST /v1/cluster/sync`. CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
 * **Completed — `v3.1.0`:** zero-dependency TypeScript/JavaScript, Go and Rust SDKs over `vork-http` with Python SDK parity (`VorkClient`/`VorkStore`, typed values, queries, cache), cluster and overlay APIs, `vork_sdks` CTest integration and SDK source installation. CTest now runs 16 suites (adding `vork_sdks`).
-* **`v3.1.0+` (future):** advanced operations and verified vault backups.
+* **Completed — `v3.2.0`:** verified `.k` backups with `VORKBKP1` SHA-256 manifests, online/offline verification, `VORDB004` ChaCha20-Poly1305 master-key envelope, atomic hot rekey with optional safety backup, per-IPC-operation and per-HTTP-route latency metrics exposed via CLI/JSON/Prometheus, `k-visualize` remote viewer with headless ASCII fallback, SDK parity and the `vork_ops_backups` CTest suite (17 suites total).
+* **`v3.2.0+` (future):** further distributed operations and observability extensions.
 
 ---
 

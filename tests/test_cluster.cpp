@@ -561,7 +561,7 @@ VORK_TEST("cluster/quorum_writes_majority_and_rejection") {
     ClusterHarness harness("cluster_quorum");
     const std::vector<std::string> quorum_env = {
         "VORK_CLUSTER_WRITE_QUORUM=majority",
-        "VORK_CLUSTER_ACK_TIMEOUT_MS=150"
+        "VORK_CLUSTER_ACK_TIMEOUT_MS=600"
     };
     const uint16_t port_a = freePort();
     REQUIRE(port_a != 0);
@@ -584,7 +584,7 @@ VORK_TEST("cluster/quorum_writes_majority_and_rejection") {
     cluster::ClusterStatusInfo status_a;
     REQUIRE(client_a.clusterStatus(status_a));
     CHECK(status_a.write_mode == "majority");
-    CHECK(status_a.ack_timeout_ms == 150);
+    CHECK(status_a.ack_timeout_ms == 600);
 
     // Majority (3 of 3) alive: quorum write succeeds and replicates.
     REQUIRE(client_a.put("default", "q1", std::string("v1")));

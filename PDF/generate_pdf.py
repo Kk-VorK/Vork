@@ -26,7 +26,7 @@ html = """<!DOCTYPE html>
 
 <div class="header">
   <h1>Vork · C++23 Architecture, VorCore and VorDB</h1>
-  <div class="sub">Version v3.0.0 · Raspberry Pi 5 (Debian Trixie ARM64) · C++23 / POSIX / pybind11</div>
+  <div class="sub">Version v3.1.0 · Raspberry Pi 5 (Debian Trixie ARM64) · C++23 / POSIX / pybind11</div>
 </div>
 
 <h2>1. Consolidated Milestones</h2>

@@ -172,20 +172,26 @@ class VorkStore:
     # --- TTL Cache with Automatic In-RAM Fallback ---
 
     def get_cache(self, key: str, ttl_seconds: int = 900, table: str = "cache") -> Any:
-        """Reads a cached object while checking its age using vork timestamp_ns."""
+        """Reads a cached object while checking its age (TTL in seconds)."""
         now = time.time()
         ram_entry = self._ram_fallback.get((table, key))
         if ram_entry and (now - ram_entry["ts"] < ttl_seconds):
             return ram_entry["data"]
+        if ttl_seconds <= 0:
+            return None
 
         try:
             t = urllib.parse.quote(table, safe="")
             k = urllib.parse.quote(key, safe="")
             res = self.client._request("GET", f"/v1/kv/{t}/{k}")
-            ts_ns = int(res.get("timestamp_ns", 0))
-            if ts_ns and (time.time_ns() - ts_ns) > (ttl_seconds * 1_000_000_000):
-                return None
-            data = json.loads(res["value"]) if isinstance(res["value"], str) else res["value"]
+            raw = json.loads(res["value"]) if isinstance(res["value"], str) else res["value"]
+            data = raw
+            if isinstance(raw, dict) and isinstance(raw.get("_vork_cache"), dict):
+                meta = raw["_vork_cache"]
+                ts_ns = int(meta.get("timestamp_ns", 0) or 0)
+                if ts_ns and (time.time_ns() - ts_ns) > (ttl_seconds * 1_000_000_000):
+                    return None
+                data = meta.get("data")
             self._ram_fallback[(table, key)] = {"ts": now, "data": data}
             return data
         except Exception:
@@ -193,10 +199,12 @@ class VorkStore:
 
     def set_cache(self, key: str, data: Any, table: str = "cache") -> None:
         """Stores any JSON structure in the persistent cache and updates the RAM backup."""
+        now_ns = time.time_ns()
         self._ram_fallback[(table, key)] = {"ts": time.time(), "data": data}
         try:
             self.ensure_table(table)
-            serialized = json.dumps(data, ensure_ascii=False, default=str)
+            envelope = {"_vork_cache": {"timestamp_ns": now_ns, "data": data}}
+            serialized = json.dumps(envelope, ensure_ascii=False, default=str)
             self.client.put(table, key, serialized, type_hint="string")
         except Exception:
             pass

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(vork VERSION 3.0.0 LANGUAGES CXX)
+project(vork VERSION 3.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -195,6 +195,16 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/sdk/legacy/klib_sdk/"
     FILES_MATCHING PATTERN "*.py"
 )
 
+# Portable zero-dependency SDK sources for TypeScript/JS, Go and Rust.
+install(DIRECTORY
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/typescript"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/go"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/rust"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/vork/sdk"
+    PATTERN "target" EXCLUDE
+    PATTERN "Cargo.lock" EXCLUDE
+)
+
 # ==============================================================================
 # CTest UNIT TESTS (C++23, custom runner with no external dependencies)
 # ==============================================================================
@@ -244,6 +254,13 @@ add_test(NAME vork_migrate
         $<TARGET_FILE:vork-http>
 )
 set_tests_properties(vork_migrate PROPERTIES TIMEOUT 120)
+add_test(NAME vork_sdks
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sdks.py
+        $<TARGET_FILE:vorkd>
+        $<TARGET_FILE:vork-http>
+)
+set_tests_properties(vork_sdks PROPERTIES TIMEOUT 600)
 
 # ==============================================================================
 # OPTIONAL MATH HEADER COMPILE CHECK (requires VORK_ENABLE_MATH=ON)

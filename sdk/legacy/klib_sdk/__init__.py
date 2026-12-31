@@ -16,17 +16,21 @@ warnings.warn(
 )
 
 from vork_sdk import (
+    ClusterPeer,
+    ClusterStatus,
     HardwareSnapshot,
+    MemoryTelemetry,
+    MigrationError,
+    OverlayMergeResult,
+    OverlayStatus,
+    QueryRecord,
+    RedisError,
+    SnapshotRecord,
     VorkAuthError as KlibAuthError,
     VorkClient as KlibClient,
     VorkError as KlibError,
     VorkNotFoundError as KlibNotFoundError,
     VorkStore as KlibStore,
-    MemoryTelemetry,
-    MigrationError,
-    QueryRecord,
-    RedisError,
-    SnapshotRecord,
     export_vault,
     import_redis,
     import_snapshot,
@@ -35,6 +39,8 @@ from vork_sdk import (
 )
 
 __all__ = [
+    "ClusterPeer",
+    "ClusterStatus",
     "HardwareSnapshot",
     "KlibAuthError",
     "KlibClient",
@@ -43,6 +49,8 @@ __all__ = [
     "KlibStore",
     "MemoryTelemetry",
     "MigrationError",
+    "OverlayMergeResult",
+    "OverlayStatus",
     "QueryRecord",
     "RedisError",
     "SnapshotRecord",

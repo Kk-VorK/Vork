@@ -32,6 +32,23 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Set up Node.js (Linux SDK tests)
+        if: runner.os == 'Linux' && matrix.math == 'OFF'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Go (Linux SDK tests)
+        if: runner.os == 'Linux' && matrix.math == 'OFF'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Set up Rust (Linux SDK tests)
+        if: runner.os == 'Linux' && matrix.math == 'OFF'
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Setup MSVC (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -119,7 +136,11 @@ jobs:
 
       - name: Run test suite
         shell: bash
-        run: ctest --test-dir "build-${{ matrix.math }}" -C Release --output-on-failure
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.math }}" = "OFF" ]; then
+            export VORK_SDK_REQUIRE_ALL=1
+          fi
+          ctest --test-dir "build-${{ matrix.math }}" -C Release --output-on-failure
 
       - name: Verify Python module (POSIX)
         if: runner.os != 'Windows'

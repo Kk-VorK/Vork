@@ -1,5 +1,5 @@
 """
-vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.0.0)
+vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.1.0)
 Zero external dependencies (Python 3.11+ standard library only).
 """
 
@@ -68,6 +68,58 @@ class HardwareSnapshot:
     uptime: str
 
 
+@dataclass(slots=True, frozen=True)
+class ClusterPeer:
+    node_id: str
+    address: str
+    state: str
+    incarnation: int
+    last_seen_ms_ago: int
+
+
+@dataclass(slots=True, frozen=True)
+class ClusterStatus:
+    enabled: bool
+    node_id: str
+    bind_address: str
+    advertise_address: str
+    heartbeat_ms: int
+    suspect_timeout_ms: int
+    dead_timeout_ms: int
+    alive_peers: int
+    suspect_peers: int
+    dead_peers: int
+    queued_messages: int
+    dropped_messages: int
+    applied_mutations: int
+    ignored_mutations: int
+    mutations_sent: int
+    mutations_received: int
+    conflicts_resolved: int
+    anti_entropy_syncs: int
+    replication_lag_ms: int
+    tracked_keys: int
+    write_mode: str
+    ack_timeout_ms: int
+    peers: tuple[ClusterPeer, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class OverlayStatus:
+    mounted: bool
+    view: str
+    upper: str
+    base: str
+
+
+@dataclass(slots=True, frozen=True)
+class OverlayMergeResult:
+    merged: bool
+    view: str
+    target: str
+    records: int
+
+
 class VorkClient:
     """Typed client to communicate with vork-http without external dependencies."""
 
@@ -133,7 +185,11 @@ class VorkClient:
         except urllib.error.HTTPError as exc:
             raw_err = exc.read().decode("utf-8", errors="replace")
             try:
-                err_msg = json.loads(raw_err).get("error", raw_err)
+                err_body = json.loads(raw_err)
+                err_msg = err_body.get("error", raw_err)
+                detail = err_body.get("detail")
+                if detail:
+                    err_msg = f"{err_msg}: {detail}"
             except Exception:
                 err_msg = raw_err or exc.reason
             if exc.code == 401:
@@ -265,3 +321,85 @@ class VorkClient:
         t = urllib.parse.quote(table, safe="")
         res = self._request("POST", f"/v1/kv/{t}/purge", body={"before_ns": before_ns})
         return int(res.get("purged", 0))
+
+    # --- Cluster Diagnostics and Anti-Entropy ---
+    def cluster_status(self) -> ClusterStatus:
+        d = self._request("GET", "/v1/cluster/status")
+        peers = tuple(
+            ClusterPeer(
+                node_id=str(p["node_id"]),
+                address=str(p["address"]),
+                state=str(p["state"]),
+                incarnation=int(p.get("incarnation", 0)),
+                last_seen_ms_ago=int(p.get("last_seen_ms_ago", 0)),
+            )
+            for p in d.get("peers", [])
+        )
+        return ClusterStatus(
+            enabled=bool(d.get("enabled", False)),
+            node_id=str(d.get("node_id", "")),
+            bind_address=str(d.get("bind_address", "")),
+            advertise_address=str(d.get("advertise_address", "")),
+            heartbeat_ms=int(d.get("heartbeat_ms", 0)),
+            suspect_timeout_ms=int(d.get("suspect_timeout_ms", 0)),
+            dead_timeout_ms=int(d.get("dead_timeout_ms", 0)),
+            alive_peers=int(d.get("alive_peers", 0)),
+            suspect_peers=int(d.get("suspect_peers", 0)),
+            dead_peers=int(d.get("dead_peers", 0)),
+            queued_messages=int(d.get("queued_messages", 0)),
+            dropped_messages=int(d.get("dropped_messages", 0)),
+            applied_mutations=int(d.get("applied_mutations", 0)),
+            ignored_mutations=int(d.get("ignored_mutations", 0)),
+            mutations_sent=int(d.get("mutations_sent", 0)),
+            mutations_received=int(d.get("mutations_received", 0)),
+            conflicts_resolved=int(d.get("conflicts_resolved", 0)),
+            anti_entropy_syncs=int(d.get("anti_entropy_syncs", 0)),
+            replication_lag_ms=int(d.get("replication_lag_ms", 0)),
+            tracked_keys=int(d.get("tracked_keys", 0)),
+            write_mode=str(d.get("write_mode", "")),
+            ack_timeout_ms=int(d.get("ack_timeout_ms", 0)),
+            peers=peers,
+        )
+
+    def cluster_sync(self) -> int:
+        res = self._request("POST", "/v1/cluster/sync")
+        return int(res.get("targeted_peers", 0))
+
+    # --- Overlay Administration ---
+    def overlay_status(self, view: str) -> OverlayStatus:
+        v = urllib.parse.quote(view, safe="")
+        d = self._request("GET", f"/v1/overlay/{v}")
+        return OverlayStatus(
+            mounted=bool(d.get("mounted", False)),
+            view=str(d.get("view", "")),
+            upper=str(d.get("upper", "")),
+            base=str(d.get("base", "")),
+        )
+
+    def mount_overlay(self, view: str, upper: str, base: str) -> OverlayStatus:
+        v = urllib.parse.quote(view, safe="")
+        d = self._request("POST", f"/v1/overlay/{v}", body={"upper": upper, "base": base})
+        return OverlayStatus(
+            mounted=bool(d.get("mounted", False)),
+            view=str(d.get("view", "")),
+            upper=str(d.get("upper", "")),
+            base=str(d.get("base", "")),
+        )
+
+    def unmount_overlay(self, view: str) -> bool:
+        v = urllib.parse.quote(view, safe="")
+        try:
+            return bool(self._request("DELETE", f"/v1/overlay/{v}").get("unmounted", False))
+        except VorkNotFoundError:
+            return False
+
+    def merge_overlay(self, view: str, target: str = "") -> OverlayMergeResult:
+        v = urllib.parse.quote(view, safe="")
+        body = {"target": target} if target else {}
+        d = self._request("POST", f"/v1/overlay/{v}/merge", body=body)
+        return OverlayMergeResult(
+            merged=bool(d.get("merged", False)),
+            view=str(d.get("view", "")),
+            target=str(d.get("target", "")),
+            records=int(d.get("records", 0)),
+        )

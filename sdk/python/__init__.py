@@ -8,13 +8,17 @@ functions (JSON/NDJSON snapshots and Redis RESP import).
 from __future__ import annotations
 
 from .vork_client import (
+    ClusterPeer,
+    ClusterStatus,
     HardwareSnapshot,
+    MemoryTelemetry,
+    OverlayMergeResult,
+    OverlayStatus,
+    QueryRecord,
     VorkAuthError,
     VorkClient,
     VorkError,
     VorkNotFoundError,
-    MemoryTelemetry,
-    QueryRecord,
 )
 from .vork_migrate import (
     MigrationError,
@@ -29,7 +33,11 @@ from .vork_migrate import (
 from .vork_store import VorkStore
 
 __all__ = [
+    "ClusterPeer",
+    "ClusterStatus",
     "HardwareSnapshot",
+    "OverlayMergeResult",
+    "OverlayStatus",
     "VorkAuthError",
     "VorkClient",
     "VorkError",

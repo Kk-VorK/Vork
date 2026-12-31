@@ -1,6 +1,6 @@
 # vork — Eukaryotic Cellular Architecture, VorDB Engine and `vorkd` Daemon
 
-**Version:** `v3.0.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
+**Version:** `v3.1.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
 
 `Vork` (formerly `klib`) is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries and the core native module compile with zero external C++ dependencies; building requires **Python 3** and **pybind11**, while **Eigen3** is optional and only needed for the math analyzer and visualizer support when `VORK_ENABLE_MATH=ON` (see section 4).
 
@@ -10,16 +10,16 @@
 
 The architecture organizes the system into three concentric layers inspired by a **eukaryotic cell** and by the geometry of an inner bipyramid with an enclosing cube:
 
-| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.0.0`) |
+| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.1.0`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present), composable overlay views (`OverlayDB`), cold read-only inspector and sealed `VORCFG01` (`.x`) configuration. | **100% CLOSED** |
 | **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `vorkd`, `VorClient`, `vork-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/vorkd/vortex.sock`, `0660` permissions), `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` binary routing protocol (`KIPC0001` translated at ingress via a 512-byte constexpr lookup table), $O(1)$ `8×8` dispatch matrix, namespace shared by the socket group + optional granular per-UID bitmask ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect` and `overlay` commands. | **100% CLOSED** |
 | **Layer 1.5** | **Gap Junction Network**<br>*(Inter-Node Boundary)* | `net/`, `cluster/`, `vorkd` cluster service | Mutually authenticated encrypted TCP transport (`X25519` + pre-shared cluster key, HKDF-SHA256 directional keys, `ChaCha20-Poly1305` frames with authenticated headers and replay protection), encrypted membership/gossip, deterministic HLC/LWW replication, anti-entropy digest sync with tombstone retention, optional majority/quorum writes and cluster diagnostics (`CLUSTER_STATUS`, CLI and HTTP). | **100% CLOSED** |
-| **Layer 3** | **Plasma Membrane**<br>*(External Boundary)* | `vork-redis` (`src/redis.cpp`), `vork-http` (`src/http.cpp`), `sdk/python/` (`vork_sdk`) | RESP2 gateway with optional AUTH and strict limits, typed REST/JSON API (`R3`, `Moment`, `bytes`) with a protected web panel and CSP headers, and a self-contained Python SDK. | **100% CLOSED** |
+| **Layer 3** | **Plasma Membrane**<br>*(External Boundary)* | `vork-redis` (`src/redis.cpp`), `vork-http` (`src/http.cpp`), `sdk/python/` (`vork_sdk`), `sdk/typescript/`, `sdk/go/`, `sdk/rust/` | RESP2 gateway with optional AUTH and strict limits, typed REST/JSON API (`R3`, `Moment`, `bytes`) with a protected web panel and CSP headers, and zero-dependency Python, TypeScript/JavaScript, Go and Rust SDKs over `vork-http` (including cluster and overlay administration). | **100% CLOSED** |
 
 ---
 
-## 2. Consolidated Evolution (`v1.0.0` → `v3.0.0`)
+## 2. Consolidated Evolution (`v1.0.0` → `v3.1.0`)
 
 * **`v1.0.0` – `v2.1.0` (Layers 1 and 2 Completed):** Multi-table `VorDB` engine with `std::shared_mutex`, binary `VORWAL01` journal with `fdatasync()`, atomic `VORDB002` format (`.k`), `vorkd` daemon with `0660` socket and optional granular ACL (`--acl-file`), and `vork-cli` suite.
 * **`v2.2.0` (Layer 3 Opens — RESP Bridge):** `vork-redis` binary (`src/redis.cpp`) in pure C++23 with RESP2 protocol support for standard Redis ecosystem clients.
@@ -33,6 +33,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v2.9.0` (KIPC0002 3×3-Bit Binary Routing Protocol):** `RouteCode` packs a 9-bit `[Domain|Verb|Mode]` route (`uint16_t`, upper 7 bits reserved for protocol flags) with constexpr encode/decode helpers, `RouteCode::fromOpCode`/`toOpCode`, and a 256-entry (512-byte) constexpr `KIPC0001` opcode-to-route lookup table. The 16-byte `KIPC0002` header carries the 16-bit route directly while the daemon mirrors legacy `KIPC0001` responses for old clients. `vorkd` replaces its monolithic opcode switch with an $O(1)$ `8×8` `[domain][verb]` handler matrix and bitmask `VaultAcl` write checks driven by `RouteCode::isWrite()` (`Write`/`Delete`/`Merge`). `VorClient` and `vork-cli` resolve commands to `RouteCode` before socket I/O. CTest now runs 13 suites (adding `vork_routing`).
 * **`v2.10.0` (Vork Rebrand, Optional Math and MIT License):** The project identity, C++ namespace, headers, binaries (`vorkd`, `vork-cli`, `vork-http`, `vork-redis`), Python module (`vork`), SDK (`vork_sdk`), deployment assets and documentation are rebranded from `klib` to **Vork** under the MIT License ("Vork Contributors"). Eigen3 is now optional behind `-DVORK_ENABLE_MATH=ON` (default `OFF`), so the core binaries, Python module and 13 default CTest suites build with zero external C++ dependencies. Legacy compatibility is preserved: `k-*` BusyBox aliases and the `k-cli` symlink point to `vork-cli`, the deprecated `klib_sdk` Python shim re-exports `vork_sdk`, `KLIB_*` environment variables and the `klib_session` cookie / `x-klib-vault` header remain accepted as fallbacks, and the `PONG_KLIBD_V2` wire greeting, `klib.snapshot/v1` snapshot format and all on-disk layouts are unchanged.
 * **`v3.0.0` (Encrypted Clustering and Anti-Entropy Resilience):** Added the dependency-free `vork::net` encrypted node transport (`X25519` + pre-shared key handshake, HKDF-SHA256 directional session keys, ChaCha20-Poly1305 frames with authenticated headers and sequence replay protection) and the `vork::cluster` layer (SWIM-style membership, LWW HLC replication, tombstone-retaining anti-entropy digest synchronization on reconnect/periodically/on demand, optional majority/quorum writes with ACK timeouts, and diagnostics metrics). `CLUSTER_STATUS`, `vork-cli cluster status|sync`, `GET /v1/cluster/status` and authenticated `POST /v1/cluster/sync` expose the cluster state; CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
+* **`v3.1.0` (Zero-Dependency Multi-Language SDKs):** Added TypeScript/JavaScript (Node 18+ ESM with `.d.ts` declarations and no build step), Go (standard library only) and Rust (`std` only, built-in JSON and plain HTTP/1.1) SDKs over `vork-http`, each providing `VorkClient` and `VorkStore` parity with Python: typed KV/Moment/R3/bytes operations, prefix/range/last queries, purge/delete, row queries and TTL cache with in-RAM fallback. Python, TypeScript/JS, Go and Rust SDKs expose `cluster_status`/`cluster_sync` plus overlay status/mount/unmount/merge over the v3.0 HTTP surface. CTest now runs 16 suites (adding `vork_sdks`, which starts `vorkd` + `vork-http` and runs all available SDK test suites).
 
 ---
 
@@ -41,7 +42,7 @@ The architecture organizes the system into three concentric layers inspired by a
 ```text
 vork/
 ├── CMakeLists.txt                  # Unified C++23 build (vorkd, vork-cli, vork-redis, vork-http, vork.so, vork_tests)
-├── README.md                       # Main documentation v3.0.0
+├── README.md                       # Main documentation v3.1.0
 ├── ROADMAP.md                      # Roadmap and consolidated milestones
 ├── LICENSE                         # MIT License (Vork Contributors)
 ├── CONTRIBUTING.md                 # Development, compatibility and PR guidelines
@@ -68,6 +69,9 @@ vork/
 │   │   ├── vork_client.py          # Self-contained Python SDK (zero external dependencies)
 │   │   ├── vork_store.py           # High-level layer (JSON tables, TTL cache)
 │   │   └── vork_migrate.py         # JSON/NDJSON vault snapshots and RESP Redis import tool
+│   ├── typescript/                 # Zero-dependency Node 18+ ESM SDK with TypeScript declarations
+│   ├── go/                         # Zero-dependency Go SDK (standard library only)
+│   ├── rust/                       # Zero-dependency Rust SDK (std only, built-in JSON/HTTP)
 │   └── legacy/klib_sdk/            # Deprecated compatibility shim for klib_sdk imports
 ├── deploy/
 │   ├── docker/
@@ -77,7 +81,7 @@ vork/
 │   │   └── vork-healthcheck.sh     # Authenticated GET /v1/health probe
 │   └── k8s/
 │       └── statefulset.yaml        # StatefulSet + PVC + Service (single-node/edge)
-├── tests/                          # CTest suite (15 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate)
+├── tests/                          # CTest suite (16 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate, sdks)
 ├── systemd/
 │   ├── vorkd.service               # systemd service for the IPC core
 │   ├── vork-http.service           # systemd service for the HTTP Plasma Membrane
@@ -105,7 +109,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=O
   -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=OFF
 cmake --build build -j$(nproc)
 
-# 2. Run the complete suite (15 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate)
+# 2. Run the complete suite (16 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate, sdks)
 ctest --test-dir build --output-on-failure
 
 # 3. Verify the native module before installing
@@ -116,7 +120,7 @@ cmake -S . -B build-math -DCMAKE_BUILD_TYPE=Release \
   -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=ON
 cmake --build build-math -j$(nproc) --target vorkd vork-cli vork-http vork-redis vork_tests vork_math_headers_check
 cmake --build build-math -j$(nproc) --target vork
-ctest --test-dir build-math --output-on-failure  # 14 suites (adds vork_math_headers)
+ctest --test-dir build-math --output-on-failure  # 17 suites (adds vork_math_headers)
 PYTHONPATH=build-math python3 -c "import vork"
 ```
 
@@ -129,7 +133,7 @@ PYTHONPATH=build-math python3 -c "import vork"
 sudo cmake --install build
 ```
 
-Installation uses absolute paths: binaries in `/usr/local/bin`, native module `vork.so` in `${Python3_SITEARCH}`, the Python SDK as package `vork_sdk` in `${Python3_SITELIB}/vork_sdk` (so it does not shadow `vork.so`, because on Debian `SITEARCH` and `SITELIB` are equal) and the deprecated `klib_sdk` compatibility shim in `${Python3_SITELIB}/klib_sdk`. The installer also creates the BusyBox aliases (`k-get`, `k-put`, `k-del`, `k-scan`, `k-keys`, `k-tables`, `k-stats`, `k-ping`, `k-save`, `k-config`, `k-inspect`, `k-overlay`, `k-last`) plus the legacy `k-cli` symlink, all pointing at `vork-cli`. For packaging/testing under another prefix use `DESTDIR` (for example `DESTDIR=/tmp/stage cmake --install build`); `--prefix` does not relocate those absolute paths.
+Installation uses absolute paths: binaries in `/usr/local/bin`, native module `vork.so` in `${Python3_SITEARCH}`, the Python SDK as package `vork_sdk` in `${Python3_SITELIB}/vork_sdk` (so it does not shadow `vork.so`, because on Debian `SITEARCH` and `SITELIB` are equal), the deprecated `klib_sdk` compatibility shim in `${Python3_SITELIB}/klib_sdk` and the portable TypeScript/JS, Go and Rust SDK sources under `${CMAKE_INSTALL_DATADIR}/vork/sdk` (for example `/usr/local/share/vork/sdk`) so they can be copied or imported into other projects. The installer also creates the BusyBox aliases (`k-get`, `k-put`, `k-del`, `k-scan`, `k-keys`, `k-tables`, `k-stats`, `k-ping`, `k-save`, `k-config`, `k-inspect`, `k-overlay`, `k-last`) plus the legacy `k-cli` symlink, all pointing at `vork-cli`. For packaging/testing under another prefix use `DESTDIR` (for example `DESTDIR=/tmp/stage cmake --install build`); `--prefix` does not relocate those absolute paths.
 
 ```bash
 # Generate HTTP boundary token (256 bits)
@@ -150,7 +154,7 @@ The deployment assets add zero bytes to the C++ binaries. The multi-stage image 
 
 ```bash
 # Build the multi-binary OCI image (non-root UID/GID 10001)
-docker build -f deploy/docker/Dockerfile -t vork:3.0.0 .
+docker build -f deploy/docker/Dockerfile -t vork:3.1.0 .
 
 # Or run the full stack: vorkd + vork-http + vork-redis on an internal network
 VORK_HTTP_TOKEN="$(openssl rand -hex 32)" \
@@ -218,7 +222,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
 
 ### A. REST/JSON API (`vork-http` on `127.0.0.1:8085`)
 
-`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.0.0`).
+`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.1.0`).
 
 ```bash
 export VORK_HTTP_TOKEN=$(grep '^VORK_HTTP_TOKEN=' /etc/vorkd/http.token | cut -d= -f2)
@@ -270,7 +274,7 @@ redis-cli -a "$VORK_REDIS_TOKEN" -p 6379 SET my_key value
 redis-cli -a "$VORK_REDIS_TOKEN" -p 6379 GET my_key
 ```
 
-### C. Python SDK (`vork_sdk`) and native module (`vork`)
+### C. SDKs (`vork_sdk`: Python, TypeScript/JS, Go, Rust) and native module (`vork`)
 
 After `cmake --install`, the SDK is imported as package `vork_sdk` (it is also available from the source tree under `sdk/python/`). `VorkClient` speaks HTTP to `vork-http`, not IPC or native bindings. The deprecated `klib_sdk` package is installed as a compatibility shim that re-exports the same API under the legacy `KlibClient` / `KlibStore` / `KlibError` names and emits a `DeprecationWarning`:
 
@@ -285,6 +289,16 @@ cli.save()
 ```
 
 The native module `vork.so` exposes the C++ utilities from `math`, `sys` and `core` via `pybind11` (`import vork` with `PYTHONPATH=build` before installing, or from *site-packages* after installing). The spatial math bindings (`R2`, `R3`, `Tau`, `SpacetimePoint`) are always available; the Eigen3-powered field analyzer bindings (`VectorField*`, `CriticalPoint*`, `FieldAnalyzer*`) are registered when built with `-DVORK_ENABLE_MATH=ON`.
+
+#### Zero-dependency SDKs for TypeScript/JS, Go and Rust
+
+The source tree also ships self-contained SDKs over the same `vork-http` REST/JSON API, installed under `${CMAKE_INSTALL_DATADIR}/vork/sdk` and usable directly from `sdk/`:
+
+* **TypeScript/JavaScript (`sdk/typescript/`)** — Node.js 18+ ESM JavaScript with TypeScript declarations (`src/index.d.ts`), no build step or npm dependencies. Import `VorkClient` and `VorkStore` from `src/index.js`; configure via `VORK_HTTP_URL`, `VORK_HTTP_TOKEN` and `VORK_VAULT` (legacy `KLIB_*` fallbacks accepted); tokens resolve from options, environment, then the token file (default `/etc/vorkd/http.token`, `VORK_HTTP_TOKEN=...` format).
+* **Go (`sdk/go/`)** — Go module `git.casa.kk/Cpp/klib/sdk/go` using only the standard library (`net/http`, `encoding/json`), with `NewClient`, `NewStore` and functional options (`WithToken`, `WithVault`, `WithPrefix`, `WithRange`, `WithLast`). Exported methods use PascalCase (`Put`, `Get`, `ClusterStatus`, `ClusterSync`, `MountOverlay`, `MergeOverlay`, ...).
+* **Rust (`sdk/rust/`)** — Cargo crate `vork-sdk` using only `std` (custom HTTP/1.1 client over `std::net::TcpStream` and built-in JSON parser/serializer; plain `http://`, TLS out of scope). Exposes `VorkClient`, `VorkStore`, `CellValue` and `Value` with snake_case methods.
+
+All three mirror the Python SDK surface: typed values (`i64`, `f64`, `bool`, `string`, `R3`, `Moment`, `bytes`), tables, prefix/range/last scans, purge, delete, save, row queries, TTL cache with in-RAM fallback, plus v3.0/v3.1 cluster diagnostics (`cluster_status`, `cluster_sync`) and overlay administration (`overlay_status`, `mount_overlay`, `unmount_overlay`, `merge_overlay`). See each SDK's `README.md` for examples and `tests/test_sdks.py` for integration coverage; the `vork_sdks` CTest runs Node, Go and Rust tests when those toolchains are on `PATH` (set `VORK_SDK_REQUIRE_ALL=1` in CI to fail when a toolchain is missing).
 
 #### Portable snapshots and Redis migration (`vork_migrate`)
 
@@ -348,7 +362,8 @@ See `ROADMAP.md` for details.
 * **Completed — `v2.9.0`:** `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` `RouteCode` routing, 512-byte constexpr `KIPC0001` compatibility table, $O(1)$ `8×8` dispatch matrix and bitmask ACL write checks; CTest now runs 13 suites (adding `vork_routing`).
 * **Completed — `v2.10.0`:** Vork rebrand, MIT License (`Vork Contributors`), contributor/security policies, `klib_sdk` compatibility shim, `k-cli` compatibility symlink, cross-platform GitHub Actions CI and unified `v2.10.0` release metadata.
 * **Completed — `v3.0.0`:** encrypted inter-node transport (`vork/net`: X25519 + PSK, HKDF-SHA256, ChaCha20-Poly1305 frames), encrypted membership/gossip and LWW replication (`vork/cluster`), anti-entropy digest convergence with tombstone retention, optional majority/quorum writes with ACK timeouts, extended cluster diagnostics and `vork-cli cluster sync` / `POST /v1/cluster/sync`. CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
-* **`v3.0.0+` (future):** multi-language SDKs/translators, advanced operations and verified vault backups.
+* **Completed — `v3.1.0`:** zero-dependency TypeScript/JavaScript, Go and Rust SDKs over `vork-http` with Python SDK parity (`VorkClient`/`VorkStore`, typed values, queries, cache), cluster and overlay APIs, `vork_sdks` CTest integration and SDK source installation. CTest now runs 16 suites (adding `vork_sdks`).
+* **`v3.1.0+` (future):** advanced operations and verified vault backups.
 
 ---
 

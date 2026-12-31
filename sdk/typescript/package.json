@@ -1,0 +1,25 @@
+{
+  "name": "vork-sdk",
+  "version": "3.1.0",
+  "description": "Zero-dependency TypeScript/JavaScript SDK for the vork-http REST/JSON bridge",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

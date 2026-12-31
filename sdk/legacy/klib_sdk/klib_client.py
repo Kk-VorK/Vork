@@ -11,8 +11,12 @@ warnings.warn(
 )
 
 from vork_sdk.vork_client import (
+    ClusterPeer,
+    ClusterStatus,
     HardwareSnapshot,
     MemoryTelemetry,
+    OverlayMergeResult,
+    OverlayStatus,
     QueryRecord,
     VorkAuthError as KlibAuthError,
     VorkClient as KlibClient,
@@ -21,11 +25,15 @@ from vork_sdk.vork_client import (
 )
 
 __all__ = [
+    "ClusterPeer",
+    "ClusterStatus",
     "HardwareSnapshot",
     "KlibAuthError",
     "KlibClient",
     "KlibError",
     "KlibNotFoundError",
     "MemoryTelemetry",
+    "OverlayMergeResult",
+    "OverlayStatus",
     "QueryRecord",
 ]

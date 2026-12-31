@@ -3,7 +3,7 @@
 > **Three-Layer Cellular Architecture:**
 > * **Layer 1 — Nucleus / DNA (`core/`, `math/`, `sys/`, `db/`, `fs/`):** Processing validated at Customs, XOR obfuscation in RAM, POSIX memory locking (`mlock` / `MADV_DONTDUMP`), ordered tables and WAL durability (`.w`).
 > * **Layer 2 — Nuclear Membrane (`ipc/`, `vorkd`, `vork-cli`):** Binary IPC pore (`KIPC0002` `3×3-bit` `[Domain|Verb|Mode]` routing with `KIPC0001` ingress compatibility) over a *Unix Domain Socket* with `0660` permissions (namespace shared by the socket group) and optional granular per-`UID` control via `--acl-file` and `SO_PEERCRED`; BusyBox-style console management (`k-*`).
-> * **Layer 3 — Plasma Membrane (`vork-redis`, `vork-http`, `sdk/python/`, `pybind11` bindings):** Adapters to standard external protocols (`RESP/Redis`, `HTTP/REST`), hardened web panel, `vork_sdk` Python SDK and native `vork.so` module.
+> * **Layer 3 — Plasma Membrane (`vork-redis`, `vork-http`, `sdk/python/`, `sdk/typescript/`, `sdk/go/`, `sdk/rust/`, `pybind11` bindings):** Adapters to standard external protocols (`RESP/Redis`, `HTTP/REST`), hardened web panel, `vork_sdk` SDKs for Python, TypeScript/JS, Go and Rust, and native `vork.so` module.
 
 ---
 
@@ -111,8 +111,16 @@
 
 ---
 
+### `v3.1.0` — Zero-Dependency Multi-Language SDKs
+- **TypeScript/JavaScript SDK (`sdk/typescript/`):** Node.js 18+ ESM client and store with zero dependencies, no build step, TypeScript declarations (`src/index.d.ts`), `fetch`-based HTTP transport and `node:test` unit/integration tests.
+- **Go SDK (`sdk/go/`):** Standard-library-only module (`git.casa.kk/Cpp/klib/sdk/go`) with `NewClient`/`NewStore`, functional options and PascalCase methods (`Put`, `Get`, `ScanPrefix`, `LastN`, `PurgeBefore`, `ClusterStatus`, `ClusterSync`, `MountOverlay`, `MergeOverlay`, ...).
+- **Rust SDK (`sdk/rust/`):** `std`-only crate (`vork-sdk`) with a built-in JSON parser/serializer, plain HTTP/1.1 client over `TcpStream` (TLS out of scope), `VorkClient`/`VorkStore` and snake_case API.
+- **Python SDK Parity and v3.0 Surface:** Python `VorkClient` gains `cluster_status`, `cluster_sync`, `overlay_status`, `mount_overlay`, `unmount_overlay` and `merge_overlay` plus typed `ClusterPeer`, `ClusterStatus`, `OverlayStatus` and `OverlayMergeResult`; error messages include JSON `detail` from `vork-http`. All SDKs share the typed value model, table/KV operations, prefix/range/last queries, purge/delete, row queries and TTL cache with in-RAM fallback, and all normalise cache entries through a timestamped envelope so TTL checks use server-side vork timestamps.
+- **Tests, CI and Packaging:** Added `vork_sdks` CTest (`tests/test_sdks.py`) launching cluster-enabled `vorkd` + `vork-http`, exercising the Python SDK and running Node, Go and Rust suites when toolchains are available (`VORK_SDK_REQUIRE_ALL=1` to enforce). SDK sources install under `${CMAKE_INSTALL_DATADIR}/vork/sdk`; CI provisions Node, Go and Rust on Linux and requires all SDK toolchains. Unified version `3.1.0` across CMake, `/v1/health`, documentation, deployment manifests and SDK packages.
+
+---
+
 ## Upcoming Stages
 
-### `v3.0.0+` — Distributed Exterior (Future)
-- **Translators (Multi-Language SDKs):** Layer 3 expansion to `TypeScript/JS`, `Rust` and `Go` over `vork-http`.
+### `v3.1.0+` — Distributed Exterior (Future)
 - **Advanced Operations and Backups:** Verified rotation/export of `.k` vaults and per-endpoint latency metrics.

@@ -1,5 +1,5 @@
 // src/http.cpp
-// Version: v3.0.0 — REST/JSON Plasma Membrane + Web Observability Panel
+// Version: v3.1.0 — REST/JSON Plasma Membrane + Web Observability Panel
 // Pure C++23 (zero external dependencies) | Raspberry Pi 5 (ARM64) | Debian 13 (Trixie)
 
 #include <algorithm>
@@ -1321,7 +1321,7 @@ private:
             bool alive = client.ping();
             return {alive ? 200 : 503, alive ? "OK" : "Service Unavailable", "application/json",
                     std::string("{\"ok\":") + (alive ? "true" : "false") +
-                    ",\"service\":\"vork-http\",\"version\":\"3.0.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
+                    ",\"service\":\"vork-http\",\"version\":\"3.1.0\",\"vault\":\"" + json_escape(vault) + "\"}"};
         }
 
         // GET /v1/stats

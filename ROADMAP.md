@@ -129,5 +129,15 @@
 
 ## Upcoming Stages
 
+### `v3.2.1` — Hot-Path and Storage Cleanup (Planned)
+- **Zero-copy hot paths:** Extend `std::span` ingestion beyond binary cells to backup, replication and HTTP payload paths to reduce temporary allocations.
+- **Tombstone purge:** Add bounded tombstone compaction for cluster replication and overlay upper vaults while preserving anti-entropy safety.
+- **Warning cleanup:** Keep GCC/Clang `-Wall -Wextra -Wpedantic` and MSVC `/W4` builds clean across all targets.
+
+### `v3.3.0` — Witness Nodes, Prefix Filters and Encrypted WAL (Planned)
+- **Witness role:** Read-only cluster member that participates in quorum/anti-entropy health without storing replicated vault data (`VORK_NODE_ROLE=witness`).
+- **Prefix filters:** `VORK_CLUSTER_SYNC_PREFIXES` restricts replication/anti-entropy digests to selected key prefixes for multi-tenant clusters.
+- **Encrypted WAL (`VORWAL02`):** Authenticated ChaCha20-Poly1305 WAL frames using the `VORDB004` master key/HKDF-SHA256, retaining `VORWAL01` read compatibility for migration.
+
 ### `v3.2.0+` — Distributed Exterior (Future)
 - **Further Operations:** Extended observability, backup retention policies and additional distributed administration workflows.

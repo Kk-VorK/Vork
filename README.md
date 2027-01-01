@@ -83,12 +83,12 @@ vork/
 │   │   └── vork-healthcheck.sh     # Authenticated GET /v1/health probe
 │   └── k8s/
 │       └── statefulset.yaml        # StatefulSet + PVC + Service (single-node/edge)
-├── tests/                          # CTest suite (16 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate, sdks)
+├── tests/                          # CTest suite (17 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, ops, migrate, sdks)
 ├── systemd/
 │   ├── vorkd.service               # systemd service for the IPC core
 │   ├── vork-http.service           # systemd service for the HTTP Plasma Membrane
 │   └── vork-redis.service          # systemd service for the RESP bridge
-└── PDF/                            # Versioned technical architecture documentation
+└── PDF/                            # Versioned technical PDFs (generate_pdf.py -> Vork_Arquitectura_v3.2.0.pdf)
 ```
 
 ---
@@ -101,6 +101,7 @@ vork/
 * **Python 3.13** (`Interpreter` and `Development`) and **pybind11**: required to configure the project, even when only building the C++ binaries.
 * **Threads** (POSIX) for the daemon, bridges and tests.
 * **Eigen3 ≥ 3.4 (optional):** only enabled with `-DVORK_ENABLE_MATH=ON` (default `OFF`); `find_package(Eigen3 3.4 REQUIRED NO_MODULE)` and linking `Eigen3::Eigen` into `vork_headers` happen only in that mode. `-DVORK_ENABLE_VISUALIZERS=ON` automatically enables `VORK_ENABLE_MATH` for Raylib visualizer support. With `VORK_ENABLE_MATH=OFF`, `include/vork/math/analysis.hpp` is not compiled, the math analyzer bindings are omitted from `vork.so`, and `vorkd`, `vork-cli`, `vork-http`, `vork-redis`, `vork_tests` and `vork.so` build with zero external C++ dependencies.
+* **Self-contained cryptography:** `vork::net` implements SHA-256, HMAC-SHA256, HKDF-SHA256, X25519 and ChaCha20-Poly1305 in C++23 with no OpenSSL/libsodium dependency. `VORK_CRYPTO_BACKEND=BUILTIN` is the default (and only) backend in v3.0.0-v3.2.0; the cache variable is the extension point for future compile-time backends.
 * Layer 1/2 headers are *header-only* under `include/vork/`.
 
 ### Build and tests
@@ -111,7 +112,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=O
   -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=OFF
 cmake --build build -j$(nproc)
 
-# 2. Run the complete suite (16 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, migrate, sdks)
+# 2. Run the complete suite (17 suites: vor, vordb, wal, vault, config, inspector, ipc, routing, overlay, http, security, platform, net, cluster, ops, migrate, sdks)
 ctest --test-dir build --output-on-failure
 
 # 3. Verify the native module before installing
@@ -122,7 +123,7 @@ cmake -S . -B build-math -DCMAKE_BUILD_TYPE=Release \
   -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=ON
 cmake --build build-math -j$(nproc) --target vorkd vork-cli vork-http vork-redis vork_tests vork_math_headers_check
 cmake --build build-math -j$(nproc) --target vork
-ctest --test-dir build-math --output-on-failure  # 17 suites (adds vork_math_headers)
+ctest --test-dir build-math --output-on-failure  # 18 suites (adds vork_math_headers)
 PYTHONPATH=build-math python3 -c "import vork"
 ```
 
@@ -209,6 +210,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
   * `VORK_CLUSTER_SYNC_INTERVAL_MS` (5000) controls periodic anti-entropy; `VORK_CLUSTER_TOMBSTONE_TTL_MS` (86400000) controls tombstone retention.
   * `VORK_CLUSTER_WRITE_QUORUM` = `async` (default), `majority` or `quorum`; `VORK_CLUSTER_ACK_TIMEOUT_MS` (2000) bounds the majority wait.
 * **Diagnostics and control:** `CLUSTER_STATUS` / `vork-cli cluster status` / authenticated `GET /v1/cluster/status` report peers, queued/dropped messages and the metrics `mutations_sent`, `mutations_received`, `conflicts_resolved`, `anti_entropy_syncs`, `replication_lag_ms`, `tracked_keys` plus `write_mode` and `ack_timeout_ms`. `vork-cli cluster sync` and authenticated `POST /v1/cluster/sync` trigger an immediate anti-entropy round.
+* **Production hardening (v3.2.0):** Store the 32-byte vault master key in a `0600` file owned by the `vorkd` user and reference it with `--master-key-file /etc/vorkd/master.key` or `VORK_MASTER_KEY_FILE=/etc/vorkd/master.key` so saves use the authenticated `VORDB004` envelope. Bind cluster and gateway listeners to specific interfaces (`VORK_CLUSTER_BIND=<node-ip>:7946`, `VORK_CLUSTER_ADVERTISE=<node-ip>:7946`, `vork-http --host <bind-ip>`, `vork-redis --host <bind-ip>`) and keep `VORK_CLUSTER_KEY`, HTTP tokens and ACL `.x` files out of world-readable paths. Rotate keys online with `vork-cli vault rekey` and keep a verified backup + `VORKBKP1` manifest before maintenance.
 
 ### Layer 3 — HTTP and Redis
 
@@ -404,6 +406,8 @@ See `ROADMAP.md` for details.
 * **Completed — `v3.0.0`:** encrypted inter-node transport (`vork/net`: X25519 + PSK, HKDF-SHA256, ChaCha20-Poly1305 frames), encrypted membership/gossip and LWW replication (`vork/cluster`), anti-entropy digest convergence with tombstone retention, optional majority/quorum writes with ACK timeouts, extended cluster diagnostics and `vork-cli cluster sync` / `POST /v1/cluster/sync`. CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
 * **Completed — `v3.1.0`:** zero-dependency TypeScript/JavaScript, Go and Rust SDKs over `vork-http` with Python SDK parity (`VorkClient`/`VorkStore`, typed values, queries, cache), cluster and overlay APIs, `vork_sdks` CTest integration and SDK source installation. CTest now runs 16 suites (adding `vork_sdks`).
 * **Completed — `v3.2.0`:** verified `.k` backups with `VORKBKP1` SHA-256 manifests, online/offline verification, `VORDB004` ChaCha20-Poly1305 master-key envelope, atomic hot rekey with optional safety backup, per-IPC-operation and per-HTTP-route latency metrics exposed via CLI/JSON/Prometheus, `k-visualize` remote viewer with headless ASCII fallback, SDK parity and the `vork_ops_backups` CTest suite (17 suites total).
+* **`v3.2.1` (planned):** zero-copy hot paths, tombstone purge/compaction and warning cleanup.
+* **`v3.3.0` (planned):** witness role without replicated data, `VORK_CLUSTER_SYNC_PREFIXES` prefix filters and encrypted WAL (`VORWAL02`).
 * **`v3.2.0+` (future):** further distributed operations and observability extensions.
 
 ---

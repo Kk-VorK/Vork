@@ -62,20 +62,19 @@ inline void store32_be(std::uint8_t* out, std::uint32_t v) noexcept {
     std::span<const std::uint8_t> header,
     std::span<const std::uint8_t> body,
     std::size_t payload_len,
-    std::vector<std::uint8_t>& payload) noexcept {
-    if (body.size() != payload_len + kFrameTagSize) return false;
+    std::span<std::uint8_t> payload) noexcept {
+    if (body.size() != payload_len + kFrameTagSize || payload.size() != payload_len) {
+        return false;
+    }
 
     std::array<std::uint8_t, kChaCha20NonceSize> nonce{};
     store64_be(nonce.data() + 4, sequence);
 
-    payload.resize(payload_len);
-    const bool ok = chacha20_poly1305_decrypt(
+    return chacha20_poly1305_decrypt(
         key, nonce, header,
         body.subspan(0, payload_len),
         body.subspan(payload_len, kFrameTagSize),
-        std::span<std::uint8_t>(payload.data(), payload.size()));
-    if (!ok) payload.clear();
-    return ok;
+        payload);
 }
 
 } // namespace
@@ -341,25 +340,30 @@ bool SecureChannel::sendFrame(std::span<const std::uint8_t> payload,
     }
 
     const std::uint64_t sequence = tx_seq_;
-    std::vector<std::uint8_t> frame(kFrameHeaderSize + payload.size() + kFrameTagSize);
+    const std::size_t frame_size =
+        kFrameHeaderSize + payload.size() + kFrameTagSize;
+    tx_frame_.resize(frame_size);
+    std::uint8_t* const frame = tx_frame_.data();
 
-    std::memcpy(frame.data(), kFrameMagic.data(), kFrameMagic.size());
-    store64_be(frame.data() + 4, sequence);
-    store32_be(frame.data() + 12, static_cast<std::uint32_t>(payload.size()));
+    std::memcpy(frame, kFrameMagic.data(), kFrameMagic.size());
+    store64_be(frame + 4, sequence);
+    store32_be(frame + 12, static_cast<std::uint32_t>(payload.size()));
 
     std::array<std::uint8_t, kChaCha20NonceSize> nonce{};
     store64_be(nonce.data() + 4, sequence);
 
-    const std::span<const std::uint8_t> header(frame.data(), kFrameHeaderSize);
+    const std::span<const std::uint8_t> header(frame, kFrameHeaderSize);
     const std::span<std::uint8_t> ciphertext(
-        frame.data() + kFrameHeaderSize, payload.size());
+        frame + kFrameHeaderSize, payload.size());
     const std::span<std::uint8_t> tag(
-        frame.data() + kFrameHeaderSize + payload.size(), kFrameTagSize);
+        frame + kFrameHeaderSize + payload.size(), kFrameTagSize);
 
     if (!chacha20_poly1305_encrypt(tx_key_, nonce, header, payload, ciphertext, tag)) {
+        tx_frame_.clear();
         return fail(ec, NetErrc::crypto_failure);
     }
-    if (!stream_->writeAll(frame)) {
+    if (!stream_->writeAll(std::span<const std::uint8_t>(tx_frame_.data(), frame_size))) {
+        tx_frame_.clear();
         return fail(ec, NetErrc::io_error);
     }
     tx_seq_ = sequence + 1;
@@ -398,12 +402,22 @@ bool SecureChannel::recvFrame(std::vector<std::uint8_t>& payload,
         return fail(ec, NetErrc::frame_too_large);
     }
 
-    std::vector<std::uint8_t> body(static_cast<std::size_t>(length) + kFrameTagSize);
-    if (!stream_->readExact(body)) {
+    rx_body_.resize(static_cast<std::size_t>(length) + kFrameTagSize);
+    if (!stream_->readExact(
+            std::span<std::uint8_t>(rx_body_.data(), rx_body_.size()))) {
+        rx_body_.clear();
         return fail(ec, NetErrc::io_error);
     }
 
-    if (!decryptFrameBody(rx_key_, sequence, header, body, length, payload)) {
+    payload.resize(length);
+    const bool decrypted = decryptFrameBody(
+        rx_key_, sequence, header,
+        std::span<const std::uint8_t>(rx_body_.data(), rx_body_.size()),
+        length,
+        std::span<std::uint8_t>(payload.data(), payload.size()));
+    rx_body_.clear();
+    if (!decrypted) {
+        payload.clear();
         return fail(ec, NetErrc::authentication_failed);
     }
     rx_seq_ = sequence + 1;

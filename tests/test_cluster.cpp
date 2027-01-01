@@ -2,9 +2,11 @@
 #include "test_process.hpp"
 #include "test_temp.hpp"
 
+#include "vork/cluster/replicator.hpp"
 #include "vork/cluster/types.hpp"
 #include "vork/core/platform.hpp"
 #include "vork/ipc/client.hpp"
+#include "vork/ipc/protocol.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -634,4 +636,89 @@ VORK_TEST("cluster/quorum_writes_majority_and_rejection") {
     }, 6000));
     CHECK(!client_a.put("default", "q3", std::string("v3")));
     CHECK(client_a.lastError().find("quorum") != std::string::npos);
+}
+
+VORK_TEST("cluster/tombstone_ttl_pruning_and_resurrection_guard") {
+    int applied = 0;
+    std::string applied_key;
+    cluster::Replicator replicator(
+        "node-a",
+        cluster::WriteMode::Async,
+        100ms,
+        120ms,
+        [&](const cluster::ReplicaMutation& mutation) {
+            ++applied;
+            applied_key = mutation.key;
+            return true;
+        },
+        [] { return std::vector<std::string>{}; },
+        [](std::string_view, std::span<const std::uint8_t>) { return true; });
+
+    REQUIRE(replicator.recordLocalPut("default", "default", "ephemeral",
+                                      VorCell{std::string("live")}));
+    REQUIRE(replicator.recordLocalErase("default", "default", "ephemeral"));
+    REQUIRE(replicator.trackedKeys() == 1); // erase tombstone retained
+
+    // Build a remote PUT with an older HLC version: while the tombstone is
+    // unexpired it must suppress resurrection.
+    const auto makeStalePut = [&]() {
+        ipc::BufferWriter w;
+        w.writeU8(0x40); // kMsgMutation
+        w.writeU64(0);   // ack id (no ACK expected from this peer)
+        w.writeU8(static_cast<std::uint8_t>(cluster::ReplicaOp::Put));
+        w.writeString("default");
+        w.writeString("default");
+        w.writeString("ephemeral");
+        w.writeU64(1); // older physical_ns than local HLC
+        w.writeU32(0);
+        w.writeString("peer");
+        w.writeCell(VorCell{std::string("stale-resurrect")});
+        return std::move(w).extract();
+    };
+    const auto stale_frame = makeStalePut();
+
+    CHECK(replicator.handleFrame("node-b", stale_frame));
+    CHECK(applied == 0);
+    CHECK(replicator.trackedKeys() == 1);
+
+    // Periodic anti-entropy cycle before TTL keeps the tombstone.
+    (void)replicator.triggerAntiEntropy();
+    CHECK(replicator.trackedKeys() == 1);
+
+    // Once TTL passes, the periodic cycle prunes the tombstone even with no
+    // alive peers configured.
+    REQUIRE(waitFor([&] {
+        (void)replicator.triggerAntiEntropy();
+        return replicator.trackedKeys() == 0;
+    }, 2000));
+
+    // With the tombstone pruned, the older PUT is now applied normally.
+    CHECK(replicator.handleFrame("node-b", stale_frame));
+    CHECK(applied == 1);
+    CHECK(applied_key == "ephemeral");
+    CHECK(replicator.trackedKeys() == 1);
+}
+
+VORK_TEST("cluster/tombstone_ttl_env_pruned_by_periodic_cycle") {
+    ClusterHarness harness("cluster_tombstone_env");
+    TestNode* node = harness.startNode(
+        "node-tomb", "", kClusterKeyA, 0,
+        {"VORK_CLUSTER_TOMBSTONE_TTL_MS=1000",
+         "VORK_CLUSTER_SYNC_INTERVAL_MS=100"});
+    REQUIRE(node != nullptr);
+    VorClient client("default", node->socket.string());
+    REQUIRE(waitFor([&] { return client.ping(); }, 4000));
+
+    REQUIRE(client.put("default", "ephemeral", std::string("live")));
+    REQUIRE(client.erase("default", "ephemeral"));
+    cluster::ClusterStatusInfo status;
+    REQUIRE(waitFor([&] {
+        return client.clusterStatus(status) && status.tracked_keys == 1;
+    }, 2000));
+
+    // The periodic sync cycle prunes the expired tombstone even though this
+    // single-node cluster has no alive peers to replicate to.
+    REQUIRE(waitFor([&] {
+        return client.clusterStatus(status) && status.tracked_keys == 0;
+    }, 6000));
 }

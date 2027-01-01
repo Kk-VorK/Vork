@@ -1,4 +1,4 @@
-# Vork TypeScript/JavaScript SDK (`vork-sdk` 3.2.0)
+# Vork TypeScript/JavaScript SDK (`vork-sdk` 3.2.1)
 
 Zero-dependency ESM client and high-level store for the `vork-http` REST/JSON
 bridge. Requires Node.js 18+ (uses the built-in `fetch` and `node:fs` APIs) and

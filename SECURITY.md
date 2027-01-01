@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are applied to the latest `v3.x` release line. The current
-supported release is **Vork v3.2.0** (formerly `klib`).
+supported release is **Vork v3.2.1** (formerly `klib`).
 
 ## Reporting a vulnerability
 
@@ -46,7 +46,7 @@ We will acknowledge reports as soon as possible and coordinate disclosure.
   checksum, written atomically with `0600` permissions, and corrupt `.x` files
   fail closed at startup. They must still be protected with filesystem
   permissions and secrets management.
-- In v3.2.0, `VORDB004` master-key envelopes provide authenticated encryption
+- In v3.2.1, `VORDB004` master-key envelopes provide authenticated encryption
   for `.k` vaults when `--master-key-file` / `VORK_MASTER_KEY_FILE` /
   `VORK_MASTER_KEY` is configured (or after `vault rekey`), and the encrypted
   inter-node transport (`vork::net`) uses X25519 + HKDF-SHA256 +

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate the versioned technical architecture PDF for Vork v3.2.0.
+"""Generate the versioned technical architecture PDF for Vork v3.2.1.
 
 The document covers the consolidated architecture and, in detail, the v3.0.0
-to v3.2.0 additions: encrypted inter-node transport, cluster membership and
+to v3.2.1 additions: encrypted inter-node transport, cluster membership and
 anti-entropy replication, zero-dependency SDKs, verified backups, VORDB004
-master-key envelopes and hot rekey, latency metrics and k-visualize.
+master-key envelopes and hot rekey, latency metrics and k-visualize, plus the
+v3.2.1 hot-path copy reduction, locked-scope cleanup and tombstone pruning.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ def build_html() -> str:
   @page {
     size: A4;
     margin: 16mm 15mm 17mm 15mm;
-    @bottom-center { content: "Vork v3.2.0 · Technical Architecture"; font-size: 8pt; color: #64748b; }
+    @bottom-center { content: "Vork v3.2.1 · Technical Architecture"; font-size: 8pt; color: #64748b; }
   }
   body { font-family: sans-serif; color: #1e293b; line-height: 1.38; font-size: 9.4pt; }
   .header { border-bottom: 3px solid #0284c7; padding-bottom: 10px; margin-bottom: 14px; }
@@ -55,24 +56,25 @@ def build_html() -> str:
 <body>
 
 <div class="header">
-  <h1>Vork · Technical Architecture v3.2.0</h1>
+  <h1>Vork · Technical Architecture v3.2.1</h1>
   <div class="sub">C++23 · Zero external C++ crypto dependencies · Raspberry Pi 5 / Debian 13 (ARM64) · Python 3.13 · MIT License</div>
 </div>
 
 <h2>1. Executive Summary and Cellular Layers</h2>
 <p><strong>Vork</strong> (formerly <code>klib</code>) is a hardened in-memory storage, verified persistence, encrypted inter-node clustering and local/remote gateway ecosystem. Since v3.0.0 it closes the distributed gap-junction layer while preserving the zero-dependency core and on-disk/wire compatibility.</p>
 <table>
-  <tr><th>Layer</th><th>Modules / Binaries</th><th>Responsibility (v3.2.0)</th><th>Status</th></tr>
+  <tr><th>Layer</th><th>Modules / Binaries</th><th>Responsibility (v3.2.1)</th><th>Status</th></tr>
   <tr><td><strong>Layer 1</strong><br>Cell Nucleus</td><td><code>core/</code>, <code>math/</code>, <code>sys/</code>, <code>db/</code>, <code>fs/</code>, <code>storage/</code></td><td><code>VorDB</code> multi-table engine, <code>mlock</code>/<code>MADV_DONTDUMP</code>, <code>VORWAL01</code>, <code>VORDB002</code>/<code>VORDB003</code>/<code>VORDB004</code> vaults, overlays, <code>VORCFG01</code> sealed configs, cold inspector, verified backups, hot rekey, latency metrics.</td><td class="ok">CLOSED</td></tr>
   <tr><td><strong>Layer 2</strong><br>Nuclear Membrane</td><td><code>ipc/</code>, <code>vorkd</code>, <code>VorClient</code>, <code>vork-cli</code></td><td>Unix socket IPC with <code>KIPC0002</code> 3×3-bit <code>[Domain|Verb|Mode]</code> routing, <code>KIPC0001</code> ingress translation, <code>8×8</code> O(1) dispatch, bitmask UID ACL, BusyBox <code>k-*</code> CLI.</td><td class="ok">CLOSED</td></tr>
   <tr><td><strong>Layer 1.5</strong><br>Gap Junction Network</td><td><code>net/</code>, <code>cluster/</code>, <code>vorkd</code> cluster service</td><td>Mutually authenticated X25519 + PSK encrypted TCP transport, ChaCha20-Poly1305 frames, SWIM-style membership over HLC/LWW replication, anti-entropy digest sync with tombstones, optional majority/quorum writes.</td><td class="ok">CLOSED</td></tr>
   <tr><td><strong>Layer 3</strong><br>Plasma Membrane</td><td><code>vork-http</code>, <code>vork-redis</code>, Python/TypeScript/Go/Rust SDKs, <code>vork.so</code></td><td>REST/JSON with CSP/ACL/session auth, RESP2 bridge with optional AUTH, Prometheus/JSON metrics, zero-dependency SDKs, <code>pybind11</code> module.</td><td class="ok">CLOSED</td></tr>
 </table>
 
-<h2>2. Evolution v3.0.0 → v3.2.0</h2>
+<h2>2. Evolution v3.0.0 → v3.2.1</h2>
 <div class="card"><strong>v3.0.0 — Encrypted clustering and resilience.</strong> Added <code>vork::net</code> (self-contained crypto + secure channel + TCP transport) and <code>vork::cluster</code> (SWIM membership, HLC/LWW replication, anti-entropy, quorum writes). CTest: 15 suites.</div>
 <div class="card"><strong>v3.1.0 — Multi-language SDKs.</strong> Added zero-dependency TypeScript/JS (Node 18+ ESM + <code>.d.ts</code>), Go (stdlib only) and Rust (<code>std</code> only) SDKs over <code>vork-http</code> with Python parity and cluster/overlay parity. CTest: 16 suites.</div>
 <div class="card"><strong>v3.2.0 — Verified backups, key rotation, metrics, visualizer.</strong> Added <code>vork_storage</code> with <code>VORKBKP1</code> manifests and online/offline verification, the <code>VORDB004</code> ChaCha20-Poly1305 envelope with hot atomic rekey, p50/p95/p99 per-operation/per-route latency metrics (JSON + Prometheus) and <code>k-visualize</code>. CTest: 17 suites.</div>
+<div class="card"><strong>v3.2.1 — Hot-path cleanup, tombstone pruning, warning audit.</strong> Reusable <code>SecureChannel</code> framing buffers, <code>std::span</code>/<code>std::string_view</code> replication and backup parsing paths, snapshotting/encryption and cluster quorum dispatch outside vault locks, periodic pruning of expired replication tombstones on anti-entropy cycles even without peers, and warning-free GCC/Clang <code>-Wall -Wextra -Wpedantic</code> builds. CTest: 17 suites (with new tombstone TTL regression cases).</div>
 
 <h2>3. Encrypted Inter-Node Transport (v3.0.0)</h2>
 <p>The transport lives in <code>include/vork/net/</code> and <code>src/net/</code> and is implemented in pure C++23 without OpenSSL or libsodium. Build option <code>VORK_CRYPTO_BACKEND=BUILTIN</code> (default) is the compile-time extension point for future backends.</p>
@@ -105,7 +107,7 @@ client_proof = HMAC-SHA256(client_proof_key, transcript || server_proof)</pre>
 <ul>
   <li><strong>Membership:</strong> HELLO/GOSSIP SWIM-style heartbeats with <code>ALIVE</code>/<code>SUSPECT</code>/<code>DEAD</code> transitions and configurable heartbeat/suspect/dead timers.</li>
   <li><strong>Replication:</strong> deterministic LWW ordering keyed by hybrid logical clock <code>(physical_ns, logical, node_id)</code>; peer reconnect and periodic anti-entropy exchanges compact key/version digests and synchronizes missed PUT/UPDATE/DEL mutations.</li>
-  <li><strong>Tombstones:</strong> deletion tombstones are retained for <code>VORK_CLUSTER_TOMBSTONE_TTL_MS</code> (24 h default) so stale partitions cannot resurrect deleted keys; cleanup is bounded.</li>
+  <li><strong>Tombstones:</strong> deletion tombstones are retained for <code>VORK_CLUSTER_TOMBSTONE_TTL_MS</code> (24 h default) so stale partitions cannot resurrect deleted keys; periodic anti-entropy cycles prune expired tombstones even when no peers are alive, while unexpired tombstones continue suppressing stale resurrections.</li>
   <li><strong>Quorum writes:</strong> <code>VORK_CLUSTER_WRITE_QUORUM=async|majority|quorum</code> with <code>VORK_CLUSTER_ACK_TIMEOUT_MS</code>; failures return <code>cluster write quorum not reached</code>.</li>
 </ul>
 <table>
@@ -128,7 +130,7 @@ client_proof = HMAC-SHA256(client_proof_key, transcript || server_proof)</pre>
 </table>
 <p>All SDKs normalise cache entries with server timestamps and mirror the HTTP surface: KV/r3/moment/bytes, tables, prefix/range/last scans, purge/delete, save, row queries, TTL cache with in-RAM fallback, cluster status/sync, overlay status/mount/unmount/merge, backup/backup-verify/rekey and metrics. <code>tests/test_sdks.py</code> launches cluster-enabled <code>vorkd</code> + <code>vork-http</code> and runs each available toolchain.</p>
 
-<h2>6. Verified Backups, Master-Key Envelopes and Metrics (v3.2.0)</h2>
+<h2>6. Verified Backups, Master-Key Envelopes and Metrics (v3.2.0-v3.2.1)</h2>
 <h3>Verified .k backups and VORKBKP1 manifests</h3>
 <ul>
   <li>Atomic backup creation through <code>VAULT_BACKUP</code> / <code>vork-cli backup create</code> / authenticated <code>POST /v1/admin/backup</code>, writing an adjacent <code>&lt;file&gt;.k.manifest.json</code> (<code>VORKBKP1</code>).</li>
@@ -181,18 +183,18 @@ client_proof = HMAC-SHA256(client_proof_key, transcript || server_proof)</pre>
   <tr><td><code>vor</code>, <code>vordb</code>, <code>wal</code>, <code>vault</code></td><td>Core geometry/traits, multi-table engine, WAL replay/durability, .k formats and overlays.</td></tr>
   <tr><td><code>config</code>, <code>inspector</code></td><td>Sealed <code>VORCFG01</code> and cold inspector for .k/.w.</td></tr>
   <tr><td><code>ipc</code>, <code>routing</code>, <code>overlay</code>, <code>http</code>, <code>security</code></td><td>KIPC v1/v2 route matrix and ACL, overlay lifecycle/merge, HTTP hardening, token/ACL fail-closed behavior.</td></tr>
-  <tr><td><code>platform</code>, <code>net</code>, <code>cluster</code></td><td>Cross-platform primitives, RFC crypto vectors + secure channel tamper/replay, encrypted membership/replication/anti-entropy/quorum.</td></tr>
+  <tr><td><code>platform</code>, <code>net</code>, <code>cluster</code></td><td>Cross-platform primitives, RFC crypto vectors + secure channel tamper/replay, encrypted membership/replication/anti-entropy/quorum, tombstone TTL pruning and resurrection guards.</td></tr>
   <tr><td><code>ops</code> (<code>vork_ops_backups</code>)</td><td>Hot backup under concurrent writes, corrupt/truncated/wrong-key verification, rekey old-key rejection/new-key reload, metrics percentiles and CLI latency.</td></tr>
   <tr><td><code>vork_migrate</code>, <code>vork_sdks</code></td><td>JSON/NDJSON snapshots + RESP import; Python/Node/Go/Rust SDK integration against live daemon + HTTP bridge.</td></tr>
   <tr><td><code>vork_math_headers</code> (optional math mode)</td><td>Compiles every <code>include/vork/math/**/*.hpp</code> header with Eigen3.</td></tr>
 </table>
 <p class="small">Default build command: <code>cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DVORK_ENABLE_NATIVE_OPT=OFF -DVORK_ENABLE_MATH=OFF</code>; verification: <code>ctest --test-dir build --output-on-failure</code> (17 default suites, 18 with <code>VORK_ENABLE_MATH=ON</code>).</p>
 
-<h2>10. Roadmap After v3.2.0</h2>
+<h2>10. Roadmap After v3.2.1</h2>
 <table>
   <tr><th>Release</th><th>Planned scope</th><th>Status</th></tr>
-  <tr><td><code>v3.2.1</code></td><td>Zero-copy hot paths (backup/replication/HTTP spans), bounded tombstone purge/compaction, warning cleanup across GCC/Clang/MSVC.</td><td class="plan">Planned</td></tr>
   <tr><td><code>v3.3.0</code></td><td>Witness node role without replicated data, <code>VORK_CLUSTER_SYNC_PREFIXES</code> replication filters, authenticated encrypted WAL (<code>VORWAL02</code>) with <code>VORDB004</code> key/HKDF and <code>VORWAL01</code> migration compatibility.</td><td class="plan">Planned</td></tr>
+  <tr><td><code>v3.2.1+</code></td><td>Further distributed operations, observability extensions and backup retention policies.</td><td class="plan">Future</td></tr>
 </table>
 
 </body>
@@ -202,7 +204,7 @@ client_proof = HMAC-SHA256(client_proof_key, transcript || server_proof)</pre>
 
 def main() -> int:
     out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else (
-        Path(__file__).resolve().parent / "Vork_Arquitectura_v3.2.0.pdf"
+        Path(__file__).resolve().parent / "Vork_Arquitectura_v3.2.1.pdf"
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     document = weasyprint.HTML(string=build_html())

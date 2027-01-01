@@ -79,7 +79,7 @@ spec:
             defaultMode: 0440
       containers:
         - name: vorkd
-          image: vork:3.2.0
+          image: vork:3.2.1
           imagePullPolicy: IfNotPresent
           command: ["vorkd"]
           env:
@@ -125,7 +125,7 @@ spec:
               cpu: 500m
               memory: 256Mi
         - name: vork-http
-          image: vork:3.2.0
+          image: vork:3.2.1
           imagePullPolicy: IfNotPresent
           command: ["vork-http"]
           env:
@@ -171,7 +171,7 @@ spec:
               cpu: 500m
               memory: 256Mi
         - name: vork-redis
-          image: vork:3.2.0
+          image: vork:3.2.1
           imagePullPolicy: IfNotPresent
           command: ["vork-redis"]
           env:

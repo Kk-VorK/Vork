@@ -62,7 +62,7 @@ RUN chmod 0755 /usr/local/bin/vork-entrypoint /usr/local/bin/vork-healthcheck \
     done
 
 LABEL org.opencontainers.image.title="vork" \
-      org.opencontainers.image.version="3.2.0" \
+      org.opencontainers.image.version="3.2.1" \
       org.opencontainers.image.description="vorkd, vork-http, vork-redis and vork-cli"
 
 WORKDIR /var/lib/vorkd

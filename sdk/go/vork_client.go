@@ -23,7 +23,7 @@ const (
 	// DefaultTokenFile is the default Bearer token file.
 	DefaultTokenFile = "/etc/vorkd/http.token"
 	// Version is the SDK version.
-	Version = "3.2.0"
+	Version = "3.2.1"
 )
 
 // VorkError is the base error returned by the SDK.

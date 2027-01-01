@@ -1,6 +1,6 @@
 # vork — Eukaryotic Cellular Architecture, VorDB Engine and `vorkd` Daemon
 
-**Version:** `v3.2.0` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
+**Version:** `v3.2.1` · **Platform:** Raspberry Pi 5 (ARM64) · **OS:** Debian 13 (Trixie) · **Standard:** C++23 / POSIX / Python 3.13 · **License:** MIT
 
 `Vork` (formerly `klib`) is an ecosystem for hardened in-memory storage, atomic persistence and inter-process communication (IPC / REST / RESP) written in **C++23** on POSIX. The service binaries and the core native module compile with zero external C++ dependencies; building requires **Python 3** and **pybind11**, while **Eigen3** is optional and only needed for the math analyzer and visualizer support when `VORK_ENABLE_MATH=ON` (see section 4).
 
@@ -10,7 +10,7 @@
 
 The architecture organizes the system into three concentric layers inspired by a **eukaryotic cell** and by the geometry of an inner bipyramid with an enclosing cube:
 
-| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.2.0`) |
+| Layer | Cellular Analogy | Modules and Binaries | Technical Responsibility | Status (`v3.2.1`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Layer 1** | **Cell Nucleus**<br>*(Center 0,0,0 and Bipyramid)* | `core/`, `math/`, `sys/`, `db/`, `fs/`, `storage/` | `VorCompatible` customs check, XOR obfuscation in RAM, `mlock` pages (16 KiB) + `MADV_DONTDUMP`, Big-Endian tables, `VORWAL01` WAL with overlay tombstone operations, `.k` vaults (`VORDB002`; `VORDB003` when overlay metadata is present; `VORDB004` master-key envelope), composable overlay views (`OverlayDB`), cold read-only inspector, sealed `VORCFG01` (`.x`) configuration, verified backups, hot key rotation and per-operation latency metrics. | **100% CLOSED** |
 | **Layer 2** | **Nuclear Membrane**<br>*(Local IPC Boundary)* | `ipc/`, `vorkd`, `VorClient`, `vork-cli` (`k-*`) | Resident daemon over a *Unix Domain Socket* (`/run/vorkd/vortex.sock`, `0660` permissions), `KIPC0002` 3×3-bit `[Domain|Verb|Mode]` binary routing protocol (`KIPC0001` translated at ingress via a 512-byte constexpr lookup table), $O(1)$ `8×8` dispatch matrix, namespace shared by the socket group + optional granular per-UID bitmask ACL (`SO_PEERCRED` + `--acl-file`, plain or sealed `.x`), startup/administrative overlay vaults (`--overlay`, `MOUNT_OVERLAY`, `UNMOUNT_OVERLAY`, `MERGE_OVERLAY`) and BusyBox-style CLI suite with `config`, `inspect`, `overlay`, `backup`, `vault rekey`, `stats --latency` and `visualize` commands. | **100% CLOSED** |
@@ -19,7 +19,7 @@ The architecture organizes the system into three concentric layers inspired by a
 
 ---
 
-## 2. Consolidated Evolution (`v1.0.0` → `v3.2.0`)
+## 2. Consolidated Evolution (`v1.0.0` → `v3.2.1`)
 
 * **`v1.0.0` – `v2.1.0` (Layers 1 and 2 Completed):** Multi-table `VorDB` engine with `std::shared_mutex`, binary `VORWAL01` journal with `fdatasync()`, atomic `VORDB002` format (`.k`), `vorkd` daemon with `0660` socket and optional granular ACL (`--acl-file`), and `vork-cli` suite.
 * **`v2.2.0` (Layer 3 Opens — RESP Bridge):** `vork-redis` binary (`src/redis.cpp`) in pure C++23 with RESP2 protocol support for standard Redis ecosystem clients.
@@ -35,6 +35,7 @@ The architecture organizes the system into three concentric layers inspired by a
 * **`v3.0.0` (Encrypted Clustering and Anti-Entropy Resilience):** Added the dependency-free `vork::net` encrypted node transport (`X25519` + pre-shared key handshake, HKDF-SHA256 directional session keys, ChaCha20-Poly1305 frames with authenticated headers and sequence replay protection) and the `vork::cluster` layer (SWIM-style membership, LWW HLC replication, tombstone-retaining anti-entropy digest synchronization on reconnect/periodically/on demand, optional majority/quorum writes with ACK timeouts, and diagnostics metrics). `CLUSTER_STATUS`, `vork-cli cluster status|sync`, `GET /v1/cluster/status` and authenticated `POST /v1/cluster/sync` expose the cluster state; CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
 * **`v3.1.0` (Zero-Dependency Multi-Language SDKs):** Added TypeScript/JavaScript (Node 18+ ESM with `.d.ts` declarations and no build step), Go (standard library only) and Rust (`std` only, built-in JSON and plain HTTP/1.1) SDKs over `vork-http`, each providing `VorkClient` and `VorkStore` parity with Python: typed KV/Moment/R3/bytes operations, prefix/range/last queries, purge/delete, row queries and TTL cache with in-RAM fallback. Python, TypeScript/JS, Go and Rust SDKs expose `cluster_status`/`cluster_sync` plus overlay status/mount/unmount/merge over the v3.0 HTTP surface. CTest now runs 16 suites (adding `vork_sdks`, which starts `vorkd` + `vork-http` and runs all available SDK test suites).
 * **`v3.2.0` (Verified Backups, Key Rotation and Latency Metrics):** Added `include/vork/storage/` and `vork_storage` with atomic verified `.k` backups (`VAULT_BACKUP` / `vork-cli backup create` / authenticated `POST /v1/admin/backup`) and adjacent `VORKBKP1` SHA-256 manifests, online/offline verification (`VAULT_BACKUP_VERIFY` / `vork-cli backup verify` / `POST /v1/admin/backup/verify`) detecting corruption, truncation and wrong-key decrypt failures without touching active vaults, the `VORDB004` ChaCha20-Poly1305 master-key envelope with HKDF-SHA256, hot atomic rekey (`VAULT_REKEY` / `vork-cli vault rekey` / `POST /v1/admin/rekey`) with optional safety backup and WAL compaction, and lock-free latency reservoirs (`include/vork/core/metrics.hpp`) reporting per-IPC-operation and per-HTTP-route requests, errors, mean, p50, p95, p99 and max in microseconds via `vork-cli stats --latency`, `GET /v1/metrics` JSON and `?format=prometheus`. Added `include/vork/core/visualize.hpp` and the `k-visualize` / `vork-cli visualize` remote node viewer (Raylib GUI with math+raylib; clear ASCII fallback otherwise). SDKs gained `backup`, `backup_verify`, `rekey` and `metrics`; CTest now runs 17 suites (adding `vork_ops_backups`).
+* **`v3.2.1` (Hot-Path Cleanup, Tombstone Pruning and Warning Audit):** Reduced per-frame and per-message copies across `SecureChannel`, `Replicator`, backup verification and `vorkd` (reusable framing buffers, `std::span`/`std::string_view` views over encoded and manifest bytes, snapshotting/encryption outside vault locks, and cluster staging/dispatch split so quorum waits no longer hold `op_mtx`). Periodic anti-entropy cycles now prune in-memory replication tombstones older than `VORK_CLUSTER_TOMBSTONE_TTL_MS` even with no alive peers, preserving anti-resurrection within the TTL window. GCC/Clang `-Wall -Wextra -Wpedantic` builds are warning-free across the v3.x sources; CTest remains at 17 suites with new tombstone TTL pruning and resurrection-guard cases.
 
 ---
 
@@ -43,7 +44,7 @@ The architecture organizes the system into three concentric layers inspired by a
 ```text
 vork/
 ├── CMakeLists.txt                  # Unified C++23 build (vorkd, vork-cli, vork-redis, vork-http, vork.so, vork_tests)
-├── README.md                       # Main documentation v3.2.0
+├── README.md                       # Main documentation v3.2.1
 ├── ROADMAP.md                      # Roadmap and consolidated milestones
 ├── LICENSE                         # MIT License (Vork Contributors)
 ├── CONTRIBUTING.md                 # Development, compatibility and PR guidelines
@@ -88,7 +89,7 @@ vork/
 │   ├── vorkd.service               # systemd service for the IPC core
 │   ├── vork-http.service           # systemd service for the HTTP Plasma Membrane
 │   └── vork-redis.service          # systemd service for the RESP bridge
-└── PDF/                            # Versioned technical PDFs (generate_pdf.py -> Vork_Arquitectura_v3.2.0.pdf)
+└── PDF/                            # Versioned technical PDFs (generate_pdf.py -> Vork_Arquitectura_v3.2.1.pdf)
 ```
 
 ---
@@ -101,7 +102,7 @@ vork/
 * **Python 3.13** (`Interpreter` and `Development`) and **pybind11**: required to configure the project, even when only building the C++ binaries.
 * **Threads** (POSIX) for the daemon, bridges and tests.
 * **Eigen3 ≥ 3.4 (optional):** only enabled with `-DVORK_ENABLE_MATH=ON` (default `OFF`); `find_package(Eigen3 3.4 REQUIRED NO_MODULE)` and linking `Eigen3::Eigen` into `vork_headers` happen only in that mode. `-DVORK_ENABLE_VISUALIZERS=ON` automatically enables `VORK_ENABLE_MATH` for Raylib visualizer support. With `VORK_ENABLE_MATH=OFF`, `include/vork/math/analysis.hpp` is not compiled, the math analyzer bindings are omitted from `vork.so`, and `vorkd`, `vork-cli`, `vork-http`, `vork-redis`, `vork_tests` and `vork.so` build with zero external C++ dependencies.
-* **Self-contained cryptography:** `vork::net` implements SHA-256, HMAC-SHA256, HKDF-SHA256, X25519 and ChaCha20-Poly1305 in C++23 with no OpenSSL/libsodium dependency. `VORK_CRYPTO_BACKEND=BUILTIN` is the default (and only) backend in v3.0.0-v3.2.0; the cache variable is the extension point for future compile-time backends.
+* **Self-contained cryptography:** `vork::net` implements SHA-256, HMAC-SHA256, HKDF-SHA256, X25519 and ChaCha20-Poly1305 in C++23 with no OpenSSL/libsodium dependency. `VORK_CRYPTO_BACKEND=BUILTIN` is the default (and only) backend in v3.0.0-v3.2.1; the cache variable is the extension point for future compile-time backends.
 * Layer 1/2 headers are *header-only* under `include/vork/`.
 
 ### Build and tests
@@ -157,7 +158,7 @@ The deployment assets add zero bytes to the C++ binaries. The multi-stage image 
 
 ```bash
 # Build the multi-binary OCI image (non-root UID/GID 10001)
-docker build -f deploy/docker/Dockerfile -t vork:3.2.0 .
+docker build -f deploy/docker/Dockerfile -t vork:3.2.1 .
 
 # Or run the full stack: vorkd + vork-http + vork-redis on an internal network
 VORK_HTTP_TOKEN="$(openssl rand -hex 32)" \
@@ -210,7 +211,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
   * `VORK_CLUSTER_SYNC_INTERVAL_MS` (5000) controls periodic anti-entropy; `VORK_CLUSTER_TOMBSTONE_TTL_MS` (86400000) controls tombstone retention.
   * `VORK_CLUSTER_WRITE_QUORUM` = `async` (default), `majority` or `quorum`; `VORK_CLUSTER_ACK_TIMEOUT_MS` (2000) bounds the majority wait.
 * **Diagnostics and control:** `CLUSTER_STATUS` / `vork-cli cluster status` / authenticated `GET /v1/cluster/status` report peers, queued/dropped messages and the metrics `mutations_sent`, `mutations_received`, `conflicts_resolved`, `anti_entropy_syncs`, `replication_lag_ms`, `tracked_keys` plus `write_mode` and `ack_timeout_ms`. `vork-cli cluster sync` and authenticated `POST /v1/cluster/sync` trigger an immediate anti-entropy round.
-* **Production hardening (v3.2.0):** Store the 32-byte vault master key in a `0600` file owned by the `vorkd` user and reference it with `--master-key-file /etc/vorkd/master.key` or `VORK_MASTER_KEY_FILE=/etc/vorkd/master.key` so saves use the authenticated `VORDB004` envelope. Bind cluster and gateway listeners to specific interfaces (`VORK_CLUSTER_BIND=<node-ip>:7946`, `VORK_CLUSTER_ADVERTISE=<node-ip>:7946`, `vork-http --host <bind-ip>`, `vork-redis --host <bind-ip>`) and keep `VORK_CLUSTER_KEY`, HTTP tokens and ACL `.x` files out of world-readable paths. Rotate keys online with `vork-cli vault rekey` and keep a verified backup + `VORKBKP1` manifest before maintenance.
+* **Production hardening (v3.2.x):** Store the 32-byte vault master key in a `0600` file owned by the `vorkd` user and reference it with `--master-key-file /etc/vorkd/master.key` or `VORK_MASTER_KEY_FILE=/etc/vorkd/master.key` so saves use the authenticated `VORDB004` envelope. Bind cluster and gateway listeners to specific interfaces (`VORK_CLUSTER_BIND=<node-ip>:7946`, `VORK_CLUSTER_ADVERTISE=<node-ip>:7946`, `vork-http --host <bind-ip>`, `vork-redis --host <bind-ip>`) and keep `VORK_CLUSTER_KEY`, HTTP tokens and ACL `.x` files out of world-readable paths. Rotate keys online with `vork-cli vault rekey` and keep a verified backup + `VORKBKP1` manifest before maintenance.
 
 ### Layer 3 — HTTP and Redis
 
@@ -226,7 +227,7 @@ The manifest creates a `PersistentVolumeClaim` (`vorkd-data`), headless `Service
 
 ### A. REST/JSON API (`vork-http` on `127.0.0.1:8085`)
 
-`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.2.0`).
+`GET /` shows the login shell; after authenticating with the token, the observability panel is served. `GET /v1/health` returns the service version (`3.2.1`).
 
 ```bash
 export VORK_HTTP_TOKEN=$(grep '^VORK_HTTP_TOKEN=' /etc/vorkd/http.token | cut -d= -f2)
@@ -406,9 +407,9 @@ See `ROADMAP.md` for details.
 * **Completed — `v3.0.0`:** encrypted inter-node transport (`vork/net`: X25519 + PSK, HKDF-SHA256, ChaCha20-Poly1305 frames), encrypted membership/gossip and LWW replication (`vork/cluster`), anti-entropy digest convergence with tombstone retention, optional majority/quorum writes with ACK timeouts, extended cluster diagnostics and `vork-cli cluster sync` / `POST /v1/cluster/sync`. CTest now runs 15 suites (adding `vork_net` and `vork_cluster`).
 * **Completed — `v3.1.0`:** zero-dependency TypeScript/JavaScript, Go and Rust SDKs over `vork-http` with Python SDK parity (`VorkClient`/`VorkStore`, typed values, queries, cache), cluster and overlay APIs, `vork_sdks` CTest integration and SDK source installation. CTest now runs 16 suites (adding `vork_sdks`).
 * **Completed — `v3.2.0`:** verified `.k` backups with `VORKBKP1` SHA-256 manifests, online/offline verification, `VORDB004` ChaCha20-Poly1305 master-key envelope, atomic hot rekey with optional safety backup, per-IPC-operation and per-HTTP-route latency metrics exposed via CLI/JSON/Prometheus, `k-visualize` remote viewer with headless ASCII fallback, SDK parity and the `vork_ops_backups` CTest suite (17 suites total).
-* **`v3.2.1` (planned):** zero-copy hot paths, tombstone purge/compaction and warning cleanup.
+* **Completed — `v3.2.1`:** reduced hot-path copies in `SecureChannel` framing, replication message encoding and backup verification, moved vault snapshotting/encryption and cluster dispatch out of `op_mtx`, periodic pruning of expired replication tombstones with resurrection-guard regression tests, and warning-free GCC/Clang `-Wall -Wextra -Wpedantic` builds across v3.x sources.
 * **`v3.3.0` (planned):** witness role without replicated data, `VORK_CLUSTER_SYNC_PREFIXES` prefix filters and encrypted WAL (`VORWAL02`).
-* **`v3.2.0+` (future):** further distributed operations and observability extensions.
+* **`v3.2.1+` (future):** further distributed operations and observability extensions.
 
 ---
 

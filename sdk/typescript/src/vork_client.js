@@ -1,6 +1,6 @@
 /**
  * vork_client.js — Lightweight SDK for the REST/JSON Plasma Membrane
- * (vork-http v3.2.0). Zero external dependencies (Node.js 18+ standard
+ * (vork-http v3.2.1). Zero external dependencies (Node.js 18+ standard
  * library only, using the built-in fetch API and node:fs for token files).
  */
 

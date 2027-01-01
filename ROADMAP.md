@@ -125,19 +125,20 @@
 - **Remote Visualizer:** `include/vork/core/visualize.hpp` and the `k-visualize` / `vork-cli visualize` alias poll HTTP nodes or the IPC daemon for telemetry, cluster topology (`ALIVE`/`SUSPECT`/`DEAD`), replication flow and latency percentiles; with `VORK_ENABLE_MATH` + raylib it renders a lightweight graphical window, otherwise it compiles with no graphics dependency and prints a clear ASCII fallback while nodes have no raylib/math requirement.
 - **Tests and Release:** Added `tests/test_ops_backups.cpp` (`vork_ops_backups`) covering hot backup under concurrent writes, positive/corrupt/truncated/wrong-key verification, rekey old-key rejection/new-key full-data reload, HTTP/IPC metrics percentiles and CLI latency output. SDKs updated across Python, TypeScript, Go and Rust; version unified at `3.2.0` (17 CTest suites).
 
+### `v3.2.1` — Hot-Path Cleanup, Tombstone Pruning and Warning Audit
+- **Zero-Copy Hot Paths:** `SecureChannel` reuses framing buffers instead of allocating per frame; `Replicator` encodes chunks and digests from `std::span` ranges without intermediate vector copies and forwards received mutations by span; backup manifest/key parsing uses `std::string_view` over raw bytes, duplicate payload SHA-256 hashing and temporary fingerprint buffers were removed, and `masterKeyFingerprint` hashes a stack array.
+- **Lock Scope Reduction:** Overlay vault snapshots materialize under `op_mtx` but serialize/encrypt outside it; `vorkd` stages local replication mutations under the vault lock and dispatches (encode, broadcast, quorum wait) after releasing `op_mtx`; `PURGE_TTL` batches staged cluster erases for dispatch after unlock.
+- **Automatic Tombstone Pruning:** Periodic `Replicator` anti-entropy cycles call `pruneExpiredTombstones()` even when no peers are alive, removing in-memory erase tombstones older than `VORK_CLUSTER_TOMBSTONE_TTL_MS` while keeping unexpired tombstones to block stale resurrection. Added direct `Replicator` and daemon-level TTL regression tests in `tests/test_cluster.cpp`.
+- **Warning and Version Audit:** Verified warning-free GCC/Clang `-Wall -Wextra -Wpedantic` builds for `src/net/`, `src/cluster/`, `src/storage/` and `src/core/`; unified version `3.2.1` across CMake, `/v1/health`, SDKs, documentation, deployment manifests and the regenerated architecture PDF (17 CTest suites).
+
 ---
 
 ## Upcoming Stages
-
-### `v3.2.1` — Hot-Path and Storage Cleanup (Planned)
-- **Zero-copy hot paths:** Extend `std::span` ingestion beyond binary cells to backup, replication and HTTP payload paths to reduce temporary allocations.
-- **Tombstone purge:** Add bounded tombstone compaction for cluster replication and overlay upper vaults while preserving anti-entropy safety.
-- **Warning cleanup:** Keep GCC/Clang `-Wall -Wextra -Wpedantic` and MSVC `/W4` builds clean across all targets.
 
 ### `v3.3.0` — Witness Nodes, Prefix Filters and Encrypted WAL (Planned)
 - **Witness role:** Read-only cluster member that participates in quorum/anti-entropy health without storing replicated vault data (`VORK_NODE_ROLE=witness`).
 - **Prefix filters:** `VORK_CLUSTER_SYNC_PREFIXES` restricts replication/anti-entropy digests to selected key prefixes for multi-tenant clusters.
 - **Encrypted WAL (`VORWAL02`):** Authenticated ChaCha20-Poly1305 WAL frames using the `VORDB004` master key/HKDF-SHA256, retaining `VORWAL01` read compatibility for migration.
 
-### `v3.2.0+` — Distributed Exterior (Future)
+### `v3.2.1+` — Distributed Exterior (Future)
 - **Further Operations:** Extended observability, backup retention policies and additional distributed administration workflows.

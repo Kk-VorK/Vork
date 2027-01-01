@@ -116,6 +116,9 @@ private:
     std::size_t max_frame_size_{kDefaultMaxFrameSize};
     std::array<std::uint8_t, kChaCha20KeySize> tx_key_{};
     std::array<std::uint8_t, kChaCha20KeySize> rx_key_{};
+    // Reused framing buffers: avoid per-frame heap allocations on hot paths.
+    std::vector<std::uint8_t> tx_frame_;
+    std::vector<std::uint8_t> rx_body_;
     std::uint64_t tx_seq_{0};
     std::uint64_t rx_seq_{0};
     std::atomic<bool> established_{false};

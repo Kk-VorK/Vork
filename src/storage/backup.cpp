@@ -290,38 +290,43 @@ std::optional<MasterKey> loadMasterKeyFile(const std::filesystem::path& path,
                             (ec ? ": " + ec.message() : std::string()));
         return std::nullopt;
     }
-    std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
-    security::secureZeroRAM(raw.data(), raw.size());
-    std::istringstream ifs(text);
-    std::string line;
-    std::string selected;
-    while (std::getline(ifs, line)) {
+    const std::string_view text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    std::string_view selected;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const std::size_t newline = text.find('\n', pos);
+        std::string_view line = newline == std::string_view::npos
+                                    ? text.substr(pos)
+                                    : text.substr(pos, newline - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         const auto trimmed = trimView(line);
-        if (trimmed.empty() || trimmed.front() == '#') continue;
-        if (trimmed.starts_with("VORK_MASTER_KEY=")) {
-            selected = std::string(trimmed.substr(16));
-        } else if (trimmed.starts_with("KLIB_MASTER_KEY=")) {
-            selected = std::string(trimmed.substr(16));
-        } else {
-            selected = std::string(trimmed);
+        if (!trimmed.empty() && trimmed.front() != '#') {
+            if (trimmed.starts_with("VORK_MASTER_KEY=") ||
+                trimmed.starts_with("KLIB_MASTER_KEY=")) {
+                selected = trimmed.substr(16);
+            } else {
+                selected = trimmed;
+            }
+            break;
         }
-        break;
+        if (newline == std::string_view::npos) break;
+        pos = newline + 1;
     }
-    security::secureZeroRAM(text.data(), text.size());
-    if (selected.empty()) {
-        setError(error, "master key file is empty");
+    const bool empty = trimView(selected).empty();
+    auto key = empty ? std::nullopt : parseMasterKey(selected);
+    security::secureZeroRAM(raw.data(), raw.size());
+    if (!key) {
+        setError(error, empty ? "master key file is empty" : "invalid master key file");
         return std::nullopt;
     }
-    auto key = parseMasterKey(selected);
-    security::secureZeroRAM(selected.data(), selected.size());
-    if (!key) setError(error, "invalid master key file");
     return key;
 }
 
 std::string masterKeyFingerprint(const MasterKey& key) {
     static constexpr std::string_view kPrefix = "vork-master-key-v1:";
-    std::vector<std::uint8_t> input(kPrefix.begin(), kPrefix.end());
-    input.insert(input.end(), key.bytes.begin(), key.bytes.end());
+    std::array<std::uint8_t, kPrefix.size() + 32> input{};
+    std::memcpy(input.data(), kPrefix.data(), kPrefix.size());
+    std::memcpy(input.data() + kPrefix.size(), key.bytes.data(), key.bytes.size());
     const auto digest = net::sha256(input);
     security::secureZeroRAM(input.data(), input.size());
     return hexEncode(digest);
@@ -511,7 +516,7 @@ bool writeBackupPayload(std::span<const std::uint8_t> payload,
     manifest.inner_format = verified.inner_format;
     manifest.encrypted = verified.encrypted;
     manifest.size_bytes = payload.size();
-    manifest.sha256 = sha256Hex(payload);
+    manifest.sha256 = verified.sha256;
     manifest.table_count = verified.table_count;
     manifest.key_count = verified.key_count;
     manifest.tombstone_count = verified.tombstone_count;
@@ -586,16 +591,16 @@ bool verifyBackupFile(const std::filesystem::path& backup_path,
     }
 
     out.manifest_present = true;
-    std::string manifest_text;
     if (!platform::read_file(manifest_path, raw, &ec)) {
         out.manifest_ok = false;
         out.error = "cannot read backup manifest '" + manifest_path.string() + "'";
         setError(error, out.error);
         return false;
     }
-    manifest_text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
     BackupManifest manifest;
-    if (!parseManifest(manifest_text, manifest)) {
+    if (!parseManifest(
+            std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()),
+            manifest)) {
         out.manifest_ok = false;
         out.error = "backup manifest is malformed";
         setError(error, out.error);

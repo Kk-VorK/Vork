@@ -725,7 +725,7 @@ struct ClusterNode::Impl {
     }
 
     void handleInboundFrame(const std::shared_ptr<PeerConnection>& conn,
-                            const std::vector<std::uint8_t>& payload) {
+                            std::span<const std::uint8_t> payload) {
         FrameHandler handler;
         PeerAliveHandler alive_cb;
         const auto now = Clock::now();
@@ -771,9 +771,9 @@ struct ClusterNode::Impl {
     }
 
     void readerLoop(const std::shared_ptr<PeerConnection>& conn) {
+        std::vector<std::uint8_t> payload;
         while (running.load(std::memory_order_acquire) &&
                !conn->closed.load(std::memory_order_acquire)) {
-            std::vector<std::uint8_t> payload;
             std::error_code ec;
             if (!conn->channel->recvFrame(payload, &ec)) break;
             handleInboundFrame(conn, payload);

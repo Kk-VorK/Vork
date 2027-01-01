@@ -4,7 +4,7 @@ x-vork-common: &vork-common
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
-  image: vork:3.2.0
+  image: vork:3.2.1
   restart: unless-stopped
   networks:
     - vork-net

@@ -1,5 +1,5 @@
 """
-vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.2.0)
+vork_client.py — Lightweight SDK for the REST/JSON Plasma Membrane (vork-http v3.2.1)
 Zero external dependencies (Python 3.11+ standard library only).
 """
 

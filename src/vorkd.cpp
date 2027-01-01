@@ -390,9 +390,13 @@ public:
                        std::string* error = nullptr) {
         std::vector<uint8_t> inner;
         if (vault.isOverlay()) {
-            std::lock_guard guard(vault.op_mtx);
             VorDB merged;
-            vault.overlay->materialize(merged);
+            {
+                // Serialize overlay reads only long enough to freeze the merged
+                // view; serialization and encryption happen outside op_mtx.
+                std::lock_guard guard(vault.op_mtx);
+                vault.overlay->materialize(merged);
+            }
             inner = merged.packDB();
         } else {
             inner = vault.db.packDB();
@@ -680,6 +684,30 @@ public:
         if (error) error->clear();
         if (!enabled() || !replicator_) return true;
         return replicator_->recordLocalErase(vault, table, key, error);
+    }
+
+    // Stage local mutation ordering under the caller's vault lock, then
+    // dispatch (encode/send/quorum wait) after releasing it.
+    bool stageLocalPut(std::string_view vault, std::string_view table,
+                       std::string_view key, const VorCell& value,
+                       cluster::LocalMutation& out) {
+        if (!enabled() || !replicator_) return false;
+        out = replicator_->stageLocalPut(vault, table, key, value);
+        return true;
+    }
+
+    bool stageLocalErase(std::string_view vault, std::string_view table,
+                         std::string_view key, cluster::LocalMutation& out) {
+        if (!enabled() || !replicator_) return false;
+        out = replicator_->stageLocalErase(vault, table, key);
+        return true;
+    }
+
+    bool dispatchLocal(cluster::LocalMutation staged,
+                       std::string* error = nullptr) {
+        if (error) error->clear();
+        if (!enabled() || !replicator_) return true;
+        return replicator_->dispatchLocal(std::move(staged), error);
     }
 
     bool triggerSync(std::uint64_t& targeted_peers) {
@@ -1184,6 +1212,8 @@ void handleKvPut(RequestContext& ctx) {
         return;
     }
     bool ok = false;
+    bool replicate = false;
+    cluster::LocalMutation staged;
     std::string cluster_error;
     {
         std::lock_guard op_guard(ctx.vault->op_mtx);
@@ -1194,11 +1224,14 @@ void handleKvPut(RequestContext& ctx) {
             ctx.vault->wal.recordPut(table, key, value);
             ctx.vault->dirty.store(true, std::memory_order_release);
             if (ctx.cluster && !ctx.vault->isOverlay()) {
-                if (!ctx.cluster->recordLocalPut(ctx.vault->view_name, table, key,
-                                                 value, &cluster_error)) {
-                    ok = false;
-                }
+                replicate = ctx.cluster->stageLocalPut(
+                    ctx.vault->view_name, table, key, value, staged);
             }
+        }
+    }
+    if (ok && replicate) {
+        if (!ctx.cluster->dispatchLocal(std::move(staged), &cluster_error)) {
+            ok = false;
         }
     }
     if (!ok && !cluster_error.empty()) {
@@ -1223,6 +1256,8 @@ void handleKvErase(RequestContext& ctx) {
         return;
     }
     bool ok = false;
+    bool replicate = false;
+    cluster::LocalMutation staged;
     std::string cluster_error;
     {
         std::lock_guard op_guard(ctx.vault->op_mtx);
@@ -1244,11 +1279,14 @@ void handleKvErase(RequestContext& ctx) {
             }
             ctx.vault->dirty.store(true, std::memory_order_release);
             if (ctx.cluster && !ctx.vault->isOverlay()) {
-                if (!ctx.cluster->recordLocalErase(ctx.vault->view_name, table, key,
-                                                   &cluster_error)) {
-                    ok = false;
-                }
+                replicate = ctx.cluster->stageLocalErase(
+                    ctx.vault->view_name, table, key, staged);
             }
+        }
+    }
+    if (ok && replicate) {
+        if (!ctx.cluster->dispatchLocal(std::move(staged), &cluster_error)) {
+            ok = false;
         }
     }
     if (!ok && !cluster_error.empty()) {
@@ -1391,6 +1429,7 @@ void handlePurgeTtl(RequestContext& ctx) {
         return;
     }
     std::size_t purged = 0;
+    std::vector<cluster::LocalMutation> staged_erases;
     {
         std::lock_guard op_guard(ctx.vault->op_mtx);
         if (ctx.vault->isOverlay()) {
@@ -1416,13 +1455,23 @@ void handlePurgeTtl(RequestContext& ctx) {
                 if (row.timestamp_ns >= limit_ns) continue;
                 if (!ctx.vault->db.erase(table, row.key)) continue;
                 ctx.vault->wal.recordErase(table, row.key);
-                if (ctx.cluster && !ctx.vault->isOverlay()) {
-                    ctx.cluster->recordLocalErase(ctx.vault->view_name, table, row.key);
+                if (ctx.cluster) {
+                    cluster::LocalMutation staged;
+                    if (ctx.cluster->stageLocalErase(
+                            ctx.vault->view_name, table, row.key, staged)) {
+                        staged_erases.push_back(std::move(staged));
+                    }
                 }
                 purged++;
             }
         }
         if (purged > 0) ctx.vault->dirty.store(true, std::memory_order_release);
+    }
+    // Encode/send and quorum waits run after op_mtx is released.
+    if (ctx.cluster) {
+        for (auto& staged : staged_erases) {
+            (void)ctx.cluster->dispatchLocal(std::move(staged));
+        }
     }
     ctx.writer.writeU64(static_cast<uint64_t>(purged));
     ctx.reply(OpCode::OK, std::move(ctx.writer).extract());

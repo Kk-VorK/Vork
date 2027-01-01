@@ -159,7 +159,7 @@ std::vector<std::uint8_t> Replicator::encodeMutation(const ReplicaMutation& m,
 }
 
 std::vector<std::uint8_t> Replicator::encodeSync(
-    const std::vector<ReplicaMutation>& entries) {
+    std::span<const ReplicaMutation> entries) {
     ipc::BufferWriter w;
     w.writeU8(kMsgSync);
     w.writeU32(static_cast<std::uint32_t>(entries.size()));
@@ -168,11 +168,11 @@ std::vector<std::uint8_t> Replicator::encodeSync(
 }
 
 std::vector<std::uint8_t> Replicator::encodeDigest(
-    const std::vector<DigestEntry>& entries,
+    std::span<const ReplicaMutation> entries,
     std::uint64_t snapshot_id,
     std::uint32_t total_chunks,
     std::uint32_t chunk_index) {
-    // DigestEntry shares the ReplicaMutation wire layout (without the value).
+    // Digest entries share the ReplicaMutation wire layout (without the value).
     ipc::BufferWriter w;
     w.writeU8(kMsgDigest);
     w.writeU64(snapshot_id);
@@ -190,7 +190,7 @@ std::vector<std::uint8_t> Replicator::encodeDigest(
 }
 
 std::vector<std::uint8_t> Replicator::encodeRequest(
-    const std::vector<MutationRef>& refs) {
+    std::span<const MutationRef> refs) {
     ipc::BufferWriter w;
     w.writeU8(kMsgRequest);
     w.writeU32(static_cast<std::uint32_t>(refs.size()));
@@ -209,10 +209,11 @@ std::vector<std::uint8_t> Replicator::encodeAck(std::uint64_t ack_id) {
     return std::move(w).extract();
 }
 
-void Replicator::cleanupTombstonesLocked(std::uint64_t now_wall_ns) {
-    if (tombstone_ttl_.count() <= 0) return;
+std::size_t Replicator::cleanupTombstonesLocked(std::uint64_t now_wall_ns) {
+    if (tombstone_ttl_.count() <= 0) return 0;
     const auto ttl_ns = static_cast<std::uint64_t>(tombstone_ttl_.count()) *
                         1'000'000ULL;
+    std::size_t pruned = 0;
     for (auto it = state_.begin(); it != state_.end();) {
         const auto& m = it->second.mutation;
         bool expired = false;
@@ -222,10 +223,18 @@ void Replicator::cleanupTombstonesLocked(std::uint64_t now_wall_ns) {
         }
         if (expired) {
             it = state_.erase(it);
+            ++pruned;
         } else {
             ++it;
         }
     }
+    return pruned;
+}
+
+std::size_t Replicator::pruneExpiredTombstones() {
+    const auto now_ns = nowWallNs();
+    std::lock_guard lock(mtx_);
+    return cleanupTombstonesLocked(now_ns);
 }
 
 std::vector<ReplicaMutation> Replicator::snapshotState() {
@@ -247,29 +256,25 @@ void Replicator::sendDigestToPeer(std::string_view peer_id,
                                   std::uint64_t snapshot_id) {
     if (peer_id.empty() || !send_) return;
 
-    std::vector<std::vector<DigestEntry>> chunks;
-    if (!snapshot.empty()) {
-        std::vector<DigestEntry> current;
+    const std::span<const ReplicaMutation> all(snapshot);
+    std::vector<std::pair<std::size_t, std::size_t>> chunks;
+    const auto addChunk = [&](std::size_t begin, std::size_t count) {
+        chunks.emplace_back(begin, count);
+    };
+    std::size_t index = 0;
+    while (index < snapshot.size()) {
+        const std::size_t begin = index;
+        std::size_t count = 0;
         std::size_t approx_bytes = 0;
-        for (const auto& m : snapshot) {
-            DigestEntry entry;
-            entry.op = m.op;
-            entry.vault = m.vault;
-            entry.table = m.table;
-            entry.key = m.key;
-            entry.version = m.version;
+        while (index < snapshot.size() && count < kMaxDigestChunkEntries) {
+            const auto& m = snapshot[index];
             const std::size_t estimate = approxMutationBytes(m);
-            if (!current.empty() &&
-                (current.size() >= kMaxDigestChunkEntries ||
-                 approx_bytes + estimate > kSyncChunkBytes)) {
-                chunks.push_back(std::move(current));
-                current.clear();
-                approx_bytes = 0;
-            }
-            current.push_back(std::move(entry));
+            if (count > 0 && approx_bytes + estimate > kSyncChunkBytes) break;
             approx_bytes += estimate;
+            ++index;
+            ++count;
         }
-        if (!current.empty()) chunks.push_back(std::move(current));
+        addChunk(begin, count);
     }
 
     if (chunks.empty()) {
@@ -289,8 +294,10 @@ void Replicator::sendDigestToPeer(std::string_view peer_id,
     const auto total_chunks = static_cast<std::uint32_t>(chunks.size());
     std::uint64_t accepted = 0;
     for (std::size_t i = 0; i < chunks.size(); ++i) {
-        const auto frame = encodeDigest(chunks[i], snapshot_id, total_chunks,
-                                        static_cast<std::uint32_t>(i));
+        const auto [begin, count] = chunks[i];
+        const auto frame = encodeDigest(
+            all.subspan(begin, count), snapshot_id, total_chunks,
+            static_cast<std::uint32_t>(i));
         if (send_(peer_id, frame)) ++accepted;
     }
     if (accepted > 0) {
@@ -303,24 +310,26 @@ void Replicator::sendDigestToPeer(std::string_view peer_id,
 void Replicator::sendSyncToPeer(std::string_view peer_id,
                                 const std::vector<ReplicaMutation>& mutations) {
     if (peer_id.empty() || mutations.empty() || !send_) return;
+    const std::span<const ReplicaMutation> all(mutations);
     std::size_t index = 0;
     std::uint64_t accepted_frames = 0;
     std::uint64_t sent_entries = 0;
     while (index < mutations.size()) {
-        std::vector<ReplicaMutation> chunk;
+        const std::size_t begin = index;
+        std::size_t count = 0;
         std::size_t approx_bytes = 0;
-        while (index < mutations.size() && chunk.size() < kSyncChunkEntries) {
+        while (index < mutations.size() && count < kSyncChunkEntries) {
             const auto& m = mutations[index];
             const std::size_t estimate = approxMutationBytes(m);
-            if (!chunk.empty() && approx_bytes + estimate > kSyncChunkBytes) break;
+            if (count > 0 && approx_bytes + estimate > kSyncChunkBytes) break;
             approx_bytes += estimate;
-            chunk.push_back(m);
             ++index;
+            ++count;
         }
-        const auto frame = encodeSync(chunk);
+        const auto frame = encodeSync(all.subspan(begin, count));
         if (send_(peer_id, frame)) {
             ++accepted_frames;
-            sent_entries += chunk.size();
+            sent_entries += count;
         }
     }
     if (accepted_frames > 0) {
@@ -333,15 +342,13 @@ void Replicator::sendSyncToPeer(std::string_view peer_id,
 void Replicator::sendRequestToPeer(std::string_view peer_id,
                                    const std::vector<MutationRef>& refs) {
     if (peer_id.empty() || refs.empty() || !send_) return;
+    const std::span<const MutationRef> all(refs);
     std::size_t index = 0;
     std::uint64_t accepted = 0;
     while (index < refs.size()) {
         const std::size_t count = std::min(kMaxRequestEntries, refs.size() - index);
-        std::vector<MutationRef> chunk(
-            refs.begin() + static_cast<std::ptrdiff_t>(index),
-            refs.begin() + static_cast<std::ptrdiff_t>(index + count));
+        const auto frame = encodeRequest(all.subspan(index, count));
         index += count;
-        const auto frame = encodeRequest(chunk);
         if (send_(peer_id, frame)) ++accepted;
     }
     if (accepted > 0) {
@@ -350,17 +357,44 @@ void Replicator::sendRequestToPeer(std::string_view peer_id,
     }
 }
 
-bool Replicator::recordLocal(ReplicaMutation mutation, std::string* error) {
+LocalMutation Replicator::stageLocal(ReplicaMutation mutation) {
+    LocalMutation staged;
+    std::lock_guard lock(mtx_);
+    mutation.version = clock_.now();
+    state_[stateKey(mutation.vault, mutation.table, mutation.key)] = Entry{mutation};
+    staged.message_id = next_ack_id_++;
+    staged.mutation = std::move(mutation);
+    return staged;
+}
+
+LocalMutation Replicator::stageLocalPut(std::string_view vault,
+                                        std::string_view table,
+                                        std::string_view key,
+                                        const VorCell& value) {
+    ReplicaMutation mutation;
+    mutation.op = ReplicaOp::Put;
+    mutation.vault = std::string(vault);
+    mutation.table = std::string(table);
+    mutation.key = std::string(key);
+    mutation.value = value;
+    return stageLocal(std::move(mutation));
+}
+
+LocalMutation Replicator::stageLocalErase(std::string_view vault,
+                                          std::string_view table,
+                                          std::string_view key) {
+    ReplicaMutation mutation;
+    mutation.op = ReplicaOp::Erase;
+    mutation.vault = std::string(vault);
+    mutation.table = std::string(table);
+    mutation.key = std::string(key);
+    return stageLocal(std::move(mutation));
+}
+
+bool Replicator::dispatchLocal(LocalMutation staged, std::string* error) {
     if (error) error->clear();
 
-    std::uint64_t msg_id = 0;
-    {
-        std::lock_guard lock(mtx_);
-        mutation.version = clock_.now();
-        state_[stateKey(mutation.vault, mutation.table, mutation.key)] = Entry{mutation};
-        msg_id = next_ack_id_++;
-    }
-
+    const std::uint64_t msg_id = staged.message_id;
     const bool quorum = write_mode_ == WriteMode::Majority;
     std::size_t required_peer_acks = 0;
     if (quorum) {
@@ -382,7 +416,7 @@ bool Replicator::recordLocal(ReplicaMutation mutation, std::string* error) {
         pending_acks_[msg_id] = std::move(pending);
     }
 
-    const auto frame = encodeMutation(mutation, msg_id);
+    const auto frame = encodeMutation(staged.mutation, msg_id);
     std::vector<std::string> peers;
     if (alive_peers_) peers = alive_peers_();
     std::uint64_t accepted = 0;
@@ -430,25 +464,16 @@ bool Replicator::recordLocalPut(std::string_view vault,
                                 std::string_view key,
                                 const VorCell& value,
                                 std::string* error) {
-    ReplicaMutation mutation;
-    mutation.op = ReplicaOp::Put;
-    mutation.vault = std::string(vault);
-    mutation.table = std::string(table);
-    mutation.key = std::string(key);
-    mutation.value = value;
-    return recordLocal(std::move(mutation), error);
+    auto staged = stageLocalPut(vault, table, key, value);
+    return dispatchLocal(std::move(staged), error);
 }
 
 bool Replicator::recordLocalErase(std::string_view vault,
                                   std::string_view table,
                                   std::string_view key,
                                   std::string* error) {
-    ReplicaMutation mutation;
-    mutation.op = ReplicaOp::Erase;
-    mutation.vault = std::string(vault);
-    mutation.table = std::string(table);
-    mutation.key = std::string(key);
-    return recordLocal(std::move(mutation), error);
+    auto staged = stageLocalErase(vault, table, key);
+    return dispatchLocal(std::move(staged), error);
 }
 
 void Replicator::onPeerAlive(std::string_view peer_id) {
@@ -463,6 +488,9 @@ void Replicator::onPeerAlive(std::string_view peer_id) {
 }
 
 std::size_t Replicator::triggerAntiEntropy() {
+    // Periodic replication cycles also compact expired tombstones even when
+    // no peers are currently alive (snapshotState prunes again when needed).
+    (void)pruneExpiredTombstones();
     if (!alive_peers_ || !send_) return 0;
     std::vector<std::string> peers = alive_peers_();
     if (peers.empty()) return 0;
@@ -591,7 +619,8 @@ void Replicator::processIncomingMutations(std::vector<ReplicaMutation> incoming,
     const auto peers = alive_peers_();
     if (peers.empty()) return;
 
-    const auto forward = [&](const std::vector<ReplicaMutation>& chunk) {
+    const std::span<const ReplicaMutation> winner_span(winners);
+    const auto forward = [&](std::span<const ReplicaMutation> chunk) {
         const auto frame = encodeSync(chunk);
         std::uint64_t accepted = 0;
         for (const auto& peer : peers) {
@@ -607,17 +636,18 @@ void Replicator::processIncomingMutations(std::vector<ReplicaMutation> incoming,
 
     std::size_t index = 0;
     while (index < winners.size()) {
-        std::vector<ReplicaMutation> chunk;
+        const std::size_t begin = index;
+        std::size_t count = 0;
         std::size_t approx_bytes = 0;
-        while (index < winners.size() && chunk.size() < kSyncChunkEntries) {
+        while (index < winners.size() && count < kSyncChunkEntries) {
             const auto& m = winners[index];
             const std::size_t estimate = approxMutationBytes(m);
-            if (!chunk.empty() && approx_bytes + estimate > kSyncChunkBytes) break;
+            if (count > 0 && approx_bytes + estimate > kSyncChunkBytes) break;
             approx_bytes += estimate;
-            chunk.push_back(m);
             ++index;
+            ++count;
         }
-        forward(chunk);
+        forward(winner_span.subspan(begin, count));
     }
 }
 
@@ -640,7 +670,10 @@ bool Replicator::handleFrame(std::string_view from_peer,
             std::lock_guard lock(mtx_);
             ++mutations_received_;
         }
-        processIncomingMutations({std::move(mutation)}, from_peer);
+        std::vector<ReplicaMutation> incoming;
+        incoming.reserve(1);
+        incoming.push_back(std::move(mutation));
+        processIncomingMutations(std::move(incoming), from_peer);
         if (msg_id != 0 && send_) {
             const auto ack = encodeAck(msg_id);
             (void)send_(from_peer, ack);

@@ -55,6 +55,14 @@ struct ReplicationStats {
     std::uint64_t replication_lag_ms{0};
 };
 
+// Local mutation staged in replicator state (timestamp assigned in order)
+// while the caller still serializes vault mutations. Dispatch afterwards, once
+// external vault locks are released, to encode/send and wait for quorum ACKs.
+struct LocalMutation {
+    ReplicaMutation mutation;
+    std::uint64_t message_id{0};
+};
+
 class Replicator {
 public:
     using ApplyFn = std::function<bool(const ReplicaMutation&)>;
@@ -87,6 +95,25 @@ public:
                           std::string_view table,
                           std::string_view key,
                           std::string* error = nullptr);
+
+    // Non-blocking first stage for callers holding an external vault lock:
+    // assigns the HLC version and records state, returning a mutation that can
+    // be dispatched after releasing the external lock.
+    [[nodiscard]] LocalMutation stageLocalPut(std::string_view vault,
+                                              std::string_view table,
+                                              std::string_view key,
+                                              const VorCell& value);
+    [[nodiscard]] LocalMutation stageLocalErase(std::string_view vault,
+                                                std::string_view table,
+                                                std::string_view key);
+
+    // Encodes and broadcasts a staged mutation, waiting for quorum ACKs when
+    // configured. Safe to call without holding any vault lock.
+    bool dispatchLocal(LocalMutation staged, std::string* error = nullptr);
+
+    // Removes in-memory erase tombstones older than tombstone_ttl_ and returns
+    // the number of pruned entries. Called by periodic/anti-entropy cycles.
+    std::size_t pruneExpiredTombstones();
 
     // Called when a peer connection becomes active; sends an anti-entropy
     // digest to that peer so late joiners and reconnecting peers converge.
@@ -148,17 +175,18 @@ private:
     [[nodiscard]] static std::vector<std::uint8_t> encodeMutation(
         const ReplicaMutation& m, std::uint64_t ack_id);
     [[nodiscard]] static std::vector<std::uint8_t> encodeSync(
-        const std::vector<ReplicaMutation>& entries);
+        std::span<const ReplicaMutation> entries);
     [[nodiscard]] static std::vector<std::uint8_t> encodeDigest(
-        const std::vector<DigestEntry>& entries,
+        std::span<const ReplicaMutation> entries,
         std::uint64_t snapshot_id,
         std::uint32_t total_chunks,
         std::uint32_t chunk_index);
     [[nodiscard]] static std::vector<std::uint8_t> encodeRequest(
-        const std::vector<MutationRef>& refs);
+        std::span<const MutationRef> refs);
     [[nodiscard]] static std::vector<std::uint8_t> encodeAck(std::uint64_t ack_id);
 
-    void cleanupTombstonesLocked(std::uint64_t now_wall_ns);
+    [[nodiscard]] LocalMutation stageLocal(ReplicaMutation mutation);
+    std::size_t cleanupTombstonesLocked(std::uint64_t now_wall_ns);
     std::vector<ReplicaMutation> snapshotState();
     void sendDigestToPeer(std::string_view peer_id,
                           const std::vector<ReplicaMutation>& snapshot,
@@ -174,7 +202,6 @@ private:
     bool processRequest(std::string_view from_peer,
                         const std::vector<MutationRef>& refs);
     bool handleAck(std::string_view from_peer, std::uint64_t ack_id);
-    bool recordLocal(ReplicaMutation mutation, std::string* error);
 
     mutable std::mutex mtx_;
     HlcClock clock_;

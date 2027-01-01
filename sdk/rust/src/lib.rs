@@ -1,4 +1,4 @@
-//! Zero-dependency Rust SDK for the `vork-http` REST/JSON bridge (v3.2.0).
+//! Zero-dependency Rust SDK for the `vork-http` REST/JSON bridge (v3.2.1).
 //!
 //! The client speaks plain HTTP/1.1 over `std::net::TcpStream` (TLS is not
 //! supported by this zero-dependency build) and uses a small built-in JSON
@@ -19,7 +19,7 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8085";
 /// The default Bearer token file path.
 pub const DEFAULT_TOKEN_FILE: &str = "/etc/vorkd/http.token";
 /// The SDK version.
-pub const VERSION: &str = "3.2.0";
+pub const VERSION: &str = "3.2.1";
 
 pub use client::{sdk_version, VorkClient};
 pub use error::VorkError;

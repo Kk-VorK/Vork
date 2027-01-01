@@ -1,5 +1,6 @@
 #pragma once
 #include <vork/math/complex.hpp>
+#include "time.hpp"
 #include <array>
 #include <cmath>
 #include <functional>

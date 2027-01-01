@@ -139,9 +139,9 @@ public:
 
 } // namespace vork::sys
 
-// Backward-compatibility aliases: allows continuing to use vork::Instant, vork::Time and vork::Date
+// Backward-compatibility aliases for Instant and Date; sys::Time remains under vork::sys
+// because vork::Time is the math temporal manifold (Time<M>).
 namespace vork {
 using sys::Date;
 using sys::Instant;
-using sys::Time;
 } // namespace vork

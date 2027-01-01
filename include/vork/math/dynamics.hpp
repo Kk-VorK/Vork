@@ -1,6 +1,7 @@
 #pragma once
 #include <vork/math/ode.hpp>
 #include <vork/math/analysis.hpp>
+#include "time.hpp"
 #include <cmath>
 #include <format>
 #include <stdexcept>
@@ -18,13 +19,13 @@ struct PhaseOrbit {
     R<N> initial_condition;
     std::vector<ODEState<N>> states;
 
-    // Converts the orbit to the SpacetimePoint<N> manifold using angular frequency omega
+    // Converts the orbit to the SpacetimePoint<N, 3> manifold using angular frequency omega
     std::vector<SpacetimePoint<N>> toSpacetime(Real omega = Real(1.0)) const {
         std::vector<SpacetimePoint<N>> out;
         out.reserve(states.size());
         for (const auto& s : states) {
             Tau tau(Real(omega.value() * s.t.value()));
-            out.emplace_back(s.x, s.t, tau);
+            out.emplace_back(s.x, Time<3>(s.t, tau));
         }
         return out;
     }

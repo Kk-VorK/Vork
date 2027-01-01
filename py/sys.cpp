@@ -9,13 +9,13 @@ namespace py = pybind11;
 void init_sys_bindings(py::module_& m) {
     m.doc() = "C++20 modular library: Time, Hardware and Moments";
 
-    py::class_<vork::Time>(m, "Time")
+    py::class_<vork::sys::Time>(m, "Time")
         .def(py::init<int, int, int>())
-        .def_static("from_seconds", &vork::Time::fromSeconds)
-        .def_property_readonly("hours", &vork::Time::hours)
-        .def_property_readonly("minutes", &vork::Time::minutes)
-        .def_property_readonly("seconds", &vork::Time::seconds)
-        .def("__str__", &vork::Time::toString);
+        .def_static("from_seconds", &vork::sys::Time::fromSeconds)
+        .def_property_readonly("hours", &vork::sys::Time::hours)
+        .def_property_readonly("minutes", &vork::sys::Time::minutes)
+        .def_property_readonly("seconds", &vork::sys::Time::seconds)
+        .def("__str__", &vork::sys::Time::toString);
 
     py::class_<vork::Date>(m, "Date")
         .def(py::init<int, int, int>())
@@ -24,7 +24,7 @@ void init_sys_bindings(py::module_& m) {
         .def_property_readonly("year", &vork::Date::year)
         .def("__str__", &vork::Date::toString);
 
-    py::class_<vork::Instant, vork::Time, vork::Date>(m, "Instant")
+    py::class_<vork::Instant, vork::sys::Time, vork::Date>(m, "Instant")
         .def_static("now", &vork::Instant::now, py::arg("label") = "now")
         .def_property_readonly("compact", &vork::Instant::compact)
         .def_property_readonly("label", &vork::Instant::label)

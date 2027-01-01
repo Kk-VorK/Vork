@@ -7,6 +7,7 @@
 #include "vork/fs/vault.hpp"
 #include "vork/ipc/client.hpp"
 #include "vork/math/space.hpp"
+#include "vork/math/time.hpp"
 #include "vork/sys/moment.hpp"
 
 namespace py = pybind11;

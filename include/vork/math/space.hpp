@@ -156,54 +156,6 @@ using R2 = R<2>;
 using R3 = R<3>;
 using R4 = R<4>;
 
-// ============================================================================
-// 3. CYCLIC PARAMETER TAU [0, 2*pi) AND SPACE-TIME MANIFOLD (R^3 x T x Tau)
-// ============================================================================
-class Tau {
-private:
-    Real value_{0.0};
-    static constexpr double TWO_PI = 2.0 * std::numbers::pi;
-
-    static double wrap(double val) {
-        double res = std::fmod(val, TWO_PI);
-        if (res < 0.0) res += TWO_PI;
-        return res;
-    }
-
-public:
-    Tau() = default;
-    explicit Tau(Real rad) : value_(wrap(rad.value())) {}
-
-    Real value() const { return value_; }
-    Real cos() const { return Real(std::cos(value_.value())); }
-    Real sin() const { return Real(std::sin(value_.value())); }
-
-    Tau operator+(const Tau& other) const { return Tau(value_ + other.value_); }
-    Tau operator+(Real delta_rad) const { return Tau(value_ + delta_rad); }
-
-    std::string toString() const { return std::format("tau={:.4f} rad", value_.value()); }
-};
-
-// Generic manifold R^N x T x Tau (default N=3)
-template <std::size_t N = 3>
-struct SpacetimePoint {
-    R<N> r{};      // Position in the Cartesian product R^N
-    Real t{0.0};   // Temporal real line T
-    Tau tau{};     // Cyclic phase in [0, 2*pi)
-
-    SpacetimePoint() = default;
-    SpacetimePoint(R<N> pos, Real time_t, Tau phase_tau)
-        : r(pos), t(time_t), tau(phase_tau) {}
-
-    // Projection onto the complex temporal plane (t * cos(tau), t * sin(tau))
-    Real temporalReal() const { return t * tau.cos(); }
-    Real temporalImag() const { return t * tau.sin(); }
-
-    std::string toString() const {
-        return std::format("[{} | T={} | {}]", r.toString(), t.toString(), tau.toString());
-    }
-};
-
 // Spatial Customs rule: reject NaN and infinities
 template <std::size_t N>
 struct VorTraits<R<N>> {
@@ -227,27 +179,6 @@ struct VorTraits<R<N>> {
     }
 };
 
-// Temporal Customs rule
-template <std::size_t N>
-struct VorTraits<SpacetimePoint<N>> {
-    static bool validate(const SpacetimePoint<N>& p) {
-        return VorTraits<R<N>>::validate(p.r) &&
-               !std::isnan(p.t.value()) && !std::isinf(p.t.value());
-    }
-    static std::vector<uint8_t> toBytes(const SpacetimePoint<N>& p) {
-        std::vector<uint8_t> buf(sizeof(SpacetimePoint<N>));
-        std::memcpy(buf.data(), &p, sizeof(SpacetimePoint<N>));
-        return buf;
-    }
-    static SpacetimePoint<N> fromBytes(const std::vector<uint8_t>& buf) {
-        SpacetimePoint<N> p{};
-        if (buf.size() >= sizeof(SpacetimePoint<N>)) {
-            std::memcpy(&p, buf.data(), sizeof(SpacetimePoint<N>));
-        }
-        return p;
-    }
-};
-
 inline std::ostream& operator<<(std::ostream& os, const Real& x) {
     return os << x.toString();
 }
@@ -255,15 +186,6 @@ inline std::ostream& operator<<(std::ostream& os, const Real& x) {
 template <std::size_t N>
 inline std::ostream& operator<<(std::ostream& os, const R<N>& v) {
     return os << v.toString();
-}
-
-inline std::ostream& operator<<(std::ostream& os, const Tau& tau) {
-    return os << tau.toString();
-}
-
-template <std::size_t N>
-inline std::ostream& operator<<(std::ostream& os, const SpacetimePoint<N>& p) {
-    return os << p.toString();
 }
 
 } // namespace vork

@@ -54,7 +54,10 @@ set(VORK_MATH_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/analysis.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/fields.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/fractal.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/probability.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/space.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/time.hpp"
 )
 file(GLOB_RECURSE VORK_MATH_HEADERS_DISCOVERED CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/vork/math/*.hpp"
@@ -300,6 +303,13 @@ set_tests_properties(vork_sdks PROPERTIES TIMEOUT 600)
 # OPTIONAL MATH HEADER COMPILE CHECK (requires VORK_ENABLE_MATH=ON)
 # ==============================================================================
 if(VORK_ENABLE_MATH)
+    add_executable(vork_math_tests
+        tests/test_main.cpp
+        tests/test_fractal_probability.cpp
+    )
+    target_link_libraries(vork_math_tests PRIVATE vork_headers)
+    add_test(NAME vork_math COMMAND vork_math_tests math)
+
     set(VORK_MATH_HEADER_CHECK_SOURCES)
     foreach(math_header IN LISTS VORK_MATH_HEADERS)
         file(RELATIVE_PATH math_header_rel

@@ -7,7 +7,8 @@
 // ============================================================================
 
 // --- LAYER 1: Fundamental Fields, Vector Spaces and Base Manifolds ---
-#include <vork/math/space.hpp>              // Real, R<N>, Tau, SpacetimePoint<N>
+#include <vork/math/space.hpp>              // Real, R<N>
+#include <vork/math/time.hpp>               // Tau, Time<M>, SpacetimePoint<N, M>
 #include <vork/math/complex.hpp>            // Complex, C<N>, complexification of R<N>
 
 // --- LAYER 2: Group Theory and Continuous Symmetries ---
@@ -29,6 +30,10 @@
 #include <vork/math/dynamics.hpp>           // DynamicalSystem<N>, orbits, Lyapunov, Poincare, HamiltonianSystem
 #include <vork/math/optimization.hpp>       // Optimizer<N>, Hessian matrix, Armijo, multidimensional Newton
 #include <vork/math/variational.hpp>        // LagrangianSystem<N>, action S[gamma], Legendre, Euler-Lagrange
+
+// --- LAYER 6: Fractal Geometry, Probability, Statistics and Stochastic Processes ---
+#include <vork/math/fractal.hpp>            // ComplexFractal, IteratedFunctionSystem, FractalDimension<N>
+#include <vork/math/probability.hpp>        // Statistics, distributions, Monte Carlo, SDEs, MarkovChain<N>
 
 namespace vork::math {
     inline constexpr const char* VERSION = "1.0.0";

@@ -5,6 +5,7 @@
 #include <pybind11/complex.h>
 
 #include <vork/math/space.hpp>
+#include <vork/math/time.hpp>
 #ifdef VORK_ENABLE_MATH
 #include <vork/math/analysis.hpp>
 #endif
@@ -95,8 +96,8 @@ void init_math_bindings(py::module_& m) {
             return vork::SpacetimePoint<3>(r, vork::Real(t), tau);
         }), py::arg("r"), py::arg("t"), py::arg("tau"))
         .def_readwrite("r", &vork::SpacetimePoint<3>::r)
-        .def_property_readonly("t", [](const vork::SpacetimePoint<3>& p) { return p.t.value(); })
-        .def_readwrite("tau", &vork::SpacetimePoint<3>::tau)
+        .def_property_readonly("t", [](const vork::SpacetimePoint<3>& p) { return p.time.tx().value(); })
+        .def_property_readonly("tau", [](const vork::SpacetimePoint<3>& p) { return p.time.phase(); })
         .def("__str__", &vork::SpacetimePoint<3>::toString);
 
 #ifdef VORK_ENABLE_MATH

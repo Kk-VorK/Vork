@@ -1,6 +1,7 @@
 #pragma once
 #include <vork/math/groups.hpp>
 #include <vork/math/space.hpp>
+#include "time.hpp"
 #include <vork/math/complex.hpp>
 #include <Eigen/Dense>
 #include <cmath>
@@ -252,14 +253,15 @@ public:
         return LorentzBoost(mat);
     }
 
-    // Applies the Lorentz transformation preserving the interval c^2*t^2 - ||r||^2
+    // Applies the Lorentz transformation preserving the interval c^2*t_x^2 - ||r||^2
     SpacetimePoint<3> actOn(const SpacetimePoint<3>& p, double c = 1.0) const {
-        Eigen::Vector4d x4(c * p.t.value(), p.r.x().value(), p.r.y().value(), p.r.z().value());
+        Eigen::Vector4d x4(c * p.time.tx().value(), p.r.x().value(), p.r.y().value(), p.r.z().value());
         Eigen::Vector4d x4_prime = Lambda_ * x4;
 
         Real t_prime(x4_prime[0] / c);
         R<3> r_prime(x4_prime[1], x4_prime[2], x4_prime[3]);
-        return SpacetimePoint<3>(r_prime, t_prime, p.tau);
+        R<3> time_vec(t_prime, p.time.ty(), p.time.tz());
+        return SpacetimePoint<3>(r_prime, Time<3>(time_vec, p.time.phase()));
     }
 
     bool operator==(const LorentzBoost& other) const {

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <vork/math/space.hpp>
+#include "time.hpp"
 
 namespace vork {
 
@@ -111,7 +112,7 @@ public:
 
     // Evaluates the spatial position at instant (t, tau) and returns the complete SpacetimePoint
     SpacetimePoint<N> at(Real t, Tau tau) const {
-        return SpacetimePoint<N>(func_(t, tau), t, tau);
+        return SpacetimePoint<N>(func_(t, tau), Time<3>(t, tau));
     }
 
     // Samples a discretized temporal evolution
